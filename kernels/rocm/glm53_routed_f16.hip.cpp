@@ -606,72 +606,71 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
     }
   }
 
-  /* Transpose each 16-slot tile through `act` (now idle) so every slot writes
-   * coalesced 128-bit float4 (or 64-bit half4) vectors instead of scattered
-   * 4-byte stores across 16 distinct slots per wave. */
-  constexpr int kBlockRows = 8 * kWaveRows;  // 128 (pair) or 256 (single)
-  constexpr int kStagePitch = kBlockRows + 4;
-  static_assert(16 * kStagePitch * sizeof(float) <= sizeof(act));
-  float* stage = reinterpret_cast<float*>(act);
-  const uint32_t r_block = blockIdx.x * kBlockRows;
-  typedef _Float16 half4_t __attribute__((ext_vector_type(4)));
+  if constexpr (kPair) {
 #pragma unroll
-  for (int t = 0; t < 4; ++t) {
-    if (t >= live) break;
-    __syncthreads();
-    const int32_t lane_slot = slot_of[t * 16 + lane % 16];
-    const float rw = (kPair && lane_slot >= 0) ? route_w[lane_slot] : 0.0f;
+    for (int t = 0; t < 4; ++t) {
+      if (t >= live) continue;
+      const int32_t slot = slot_of[t * 16 + lane % 16];
+      if (slot < 0) continue;
+      const float rw = route_w[slot];
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-      const uint32_t r_loc = wave * kWaveRows + 2 * e + lane / 16;
-      if constexpr (kPair) {
+      for (int e = 0; e < 8; ++e) {
+        const uint32_t r = r_wave + 2 * e + lane / 16;
+        if (r >= m) continue;
         float g = finite_or_zero(acc[0][t][e]), u = finite_or_zero(acc[1][t][e]);
         if (limit > 1.0e-6f) {
           g = __builtin_fminf(g, limit);
           u = __builtin_fminf(__builtin_fmaxf(u, -limit), limit);
         }
-        stage[(lane % 16) * kStagePitch + r_loc] =
-            g / (1.0f + __builtin_amdgcn_exp2f(0x1.715476p+0f * -g)) * u * rw;
-      } else {
+        const float v = g / (1.0f + __builtin_amdgcn_exp2f(0x1.715476p+0f * -g)) * u * rw;
+        if constexpr (kHalfOut)
+          static_cast<_Float16*>(y)[(uint64_t)slot * m + r] = static_cast<_Float16>(v);
+        else
+          static_cast<float*>(y)[(uint64_t)slot * m + r] = v;
+      }
+    }
+  } else {
+    /* Transpose each 16-slot down-projection tile through `act` (now idle) so
+     * every slot writes coalesced 128-bit float4 vectors. */
+    constexpr int kBlockRows = 8 * kWaveRows;  // 256
+    constexpr int kStagePitch = kBlockRows + 4;
+    static_assert(16 * kStagePitch * sizeof(float) <= sizeof(act));
+    float* stage = reinterpret_cast<float*>(act);
+    const uint32_t r_block = blockIdx.x * kBlockRows;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      if (t >= live) break;
+      __syncthreads();
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const uint32_t r_loc = wave * kWaveRows + 2 * e + lane / 16;
 #pragma unroll
         for (int p = 0; p < 2; ++p)
           stage[(lane % 16) * kStagePitch + r_loc + 16 * p] = finite_or_zero(acc[p][t][e]);
       }
-    }
-    __syncthreads();
-    constexpr int kVecsPerSlot = kBlockRows / 4;  // 32 (pair) or 64 (single)
-    constexpr int kSlotsPerIter = 256 / kVecsPerSlot;  // 8 (pair) or 4 (single)
-    const uint32_t col = (tid % kVecsPerSlot) * 4;
-    const uint32_t s_base = tid / kVecsPerSlot;
-    if (r_block + col + 4 <= m) {
+      __syncthreads();
+      constexpr int kVecsPerSlot = kBlockRows / 4;      // 64
+      constexpr int kSlotsPerIter = 256 / kVecsPerSlot;  // 4
+      const uint32_t col = (tid % kVecsPerSlot) * 4;
+      const uint32_t s_base = tid / kVecsPerSlot;
+      if (r_block + col + 4 <= m) {
 #pragma unroll
-      for (int it = 0; it < 16 / kSlotsPerIter; ++it) {
-        const uint32_t s = it * kSlotsPerIter + s_base;
-        const int32_t slot = slot_of[t * 16 + s];
-        if (slot < 0) continue;
-        const float4 v = *reinterpret_cast<const float4*>(stage + s * kStagePitch + col);
-        const uint64_t off = (uint64_t)slot * m + r_block + col;
-        if constexpr (kPair && kHalfOut) {
-          *reinterpret_cast<half4_t*>(static_cast<_Float16*>(y) + off) =
-              half4_t{static_cast<_Float16>(v.x), static_cast<_Float16>(v.y),
-                      static_cast<_Float16>(v.z), static_cast<_Float16>(v.w)};
-        } else {
-          *reinterpret_cast<float4*>(static_cast<float*>(y) + off) = v;
+        for (int it = 0; it < 16 / kSlotsPerIter; ++it) {
+          const uint32_t s = it * kSlotsPerIter + s_base;
+          const int32_t slot = slot_of[t * 16 + s];
+          if (slot < 0) continue;
+          const float4 v = *reinterpret_cast<const float4*>(stage + s * kStagePitch + col);
+          *reinterpret_cast<float4*>(static_cast<float*>(y) + (uint64_t)slot * m + r_block + col) = v;
         }
-      }
-    } else if (r_block + col < m) {
+      } else if (r_block + col < m) {
 #pragma unroll
-      for (int it = 0; it < 16 / kSlotsPerIter; ++it) {
-        const uint32_t s = it * kSlotsPerIter + s_base;
-        const int32_t slot = slot_of[t * 16 + s];
-        if (slot < 0) continue;
-        for (uint32_t c = 0; c < 4 && r_block + col + c < m; ++c) {
-          const float v = stage[s * kStagePitch + col + c];
-          const uint64_t off = (uint64_t)slot * m + r_block + col + c;
-          if constexpr (kPair && kHalfOut)
-            static_cast<_Float16*>(y)[off] = static_cast<_Float16>(v);
-          else
-            static_cast<float*>(y)[off] = v;
+        for (int it = 0; it < 16 / kSlotsPerIter; ++it) {
+          const uint32_t s = it * kSlotsPerIter + s_base;
+          const int32_t slot = slot_of[t * 16 + s];
+          if (slot < 0) continue;
+          for (uint32_t c = 0; c < 4 && r_block + col + c < m; ++c)
+            static_cast<float*>(y)[(uint64_t)slot * m + r_block + col + c] =
+                stage[s * kStagePitch + col + c];
         }
       }
     }

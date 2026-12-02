@@ -26,6 +26,23 @@ int glm53_layernorm(const float* x, const float* w, const float* b, float* out,
 int glm53_matvec_small(int type, const void* W, const float* x, float* out,
                        uint32_t M, uint32_t K, uint32_t n, hipStream_t stream);
 
+// Fused hc_pre + RMSNorm (and optional FP16 copy x_half when non-null):
+// computes cur = sum_s pre[s] * h[s], then xn = rmsnorm(cur, norm_w, eps),
+// and if x_half != nullptr also writes FP16(xn) to x_half.
+int glm53_hc_pre_norm_half(const float* h, const float* pre,
+                           const float* norm_w, float* xn, uint16_t* x_half,
+                           uint32_t dim, uint32_t n, float eps,
+                           hipStream_t stream);
+
+// Same as glm53_kda_out, writing FP16 directly into out_half.
+int glm53_kda_out_half(const float* o, const float* gate, const float* w,
+                       uint16_t* out_half, uint32_t rows, float eps,
+                       hipStream_t stream);
+
+// Same as glm53_swiglu, writing FP16 directly into out_half.
+int glm53_swiglu_half(const float* gate, const float* up, uint16_t* out_half,
+                      uint32_t count, float limit, hipStream_t stream);
+
 // mHC coefficients from mixes [n][24]: pre [n][4], post [n][4] and the
 // Sinkhorn-normalized comb [n][16] (comb[dst + 4 * src]).
 int glm53_hc_coeffs(const float* mixes, const float* scale, const float* base,

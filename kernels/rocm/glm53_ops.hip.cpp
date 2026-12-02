@@ -1741,6 +1741,70 @@ unsigned Blocks(uint32_t count) {
   return (count + kBlock - 1) / kBlock;
 }
 
+// Fused hc_pre + RMSNorm + optional FP16 output in one block per token.
+__global__ void HcPreNormHalfKernel(const float* __restrict__ h,
+                                    const float* __restrict__ pre,
+                                    const float* __restrict__ norm_w,
+                                    float* __restrict__ xn,
+                                    uint16_t* __restrict__ x_half, uint32_t dim,
+                                    float eps) {
+  __shared__ float red[32];
+  const size_t t = blockIdx.x;
+  const float* ht = h + t * kHc * dim;
+  const float p0 = pre[t * kHc + 0];
+  const float p1 = pre[t * kHc + 1];
+  const float p2 = pre[t * kHc + 2];
+  const float p3 = pre[t * kHc + 3];
+  float* xnt = xn + t * dim;
+  float ss = 0.0F;
+  for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
+    const float v = p0 * ht[i] + p1 * ht[dim + i] + p2 * ht[2 * dim + i] +
+                    p3 * ht[3 * dim + i];
+    xnt[i] = v;
+    ss += v * v;
+  }
+  ss = BlockSum(ss, red);
+  const float inv = 1.0F / sqrtf(ss / static_cast<float>(dim) + eps);
+  auto* xht = x_half != nullptr ? reinterpret_cast<_Float16*>(x_half + t * dim)
+                                : nullptr;
+  for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
+    const float v = xnt[i] * inv * norm_w[i];
+    xnt[i] = v;
+    if (xht != nullptr)
+      xht[i] = static_cast<_Float16>(v);
+  }
+}
+
+__global__ void KdaOutHalfKernel(const float* __restrict__ o,
+                                 const float* __restrict__ gate,
+                                 const float* __restrict__ w,
+                                 uint16_t* __restrict__ out_half, float eps) {
+  __shared__ float red[32];
+  const size_t i = static_cast<size_t>(blockIdx.x) * kKdaDim + threadIdx.x;
+  const float v = o[i];
+  const float ss = BlockSum(v * v, red);
+  const float inv = 1.0F / sqrtf(ss / kKdaDim + eps);
+  reinterpret_cast<_Float16*>(out_half)[i] =
+      static_cast<_Float16>(v * inv * w[threadIdx.x] * Sigmoid(gate[i]));
+}
+
+__global__ void SwigluHalfKernel(const float* __restrict__ gate,
+                                 const float* __restrict__ up,
+                                 uint16_t* __restrict__ out_half,
+                                 uint32_t count, float limit) {
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  float g = gate[i];
+  float u = up[i];
+  if (limit > 0.0F) {
+    g = fminf(g, limit);
+    u = fminf(fmaxf(u, -limit), limit);
+  }
+  reinterpret_cast<_Float16*>(out_half)[i] =
+      static_cast<_Float16>(g * Sigmoid(g) * u);
+}
+
 }  // namespace
 
 extern "C" {
@@ -2119,6 +2183,35 @@ int glm53_draft_argmax(const float* logits, uint32_t n, int compute_prob,
                                                              b_idx);
   DraftArgmaxStage2Kernel<<<1, 256, 0, stream>>>(
       b_max, b_idx, logits, n, compute_prob, out_idx, out_prob);
+  return LaunchStatus();
+}
+
+int glm53_hc_pre_norm_half(const float* h, const float* pre,
+                           const float* norm_w, float* xn, uint16_t* x_half,
+                           uint32_t dim, uint32_t n, float eps,
+                           hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  HcPreNormHalfKernel<<<n, kBlock, 0, stream>>>(h, pre, norm_w, xn, x_half, dim,
+                                                eps);
+  return LaunchStatus();
+}
+
+int glm53_kda_out_half(const float* o, const float* gate, const float* w,
+                       uint16_t* out_half, uint32_t rows, float eps,
+                       hipStream_t stream) {
+  if (rows == 0)
+    return 0;
+  KdaOutHalfKernel<<<rows, kKdaDim, 0, stream>>>(o, gate, w, out_half, eps);
+  return LaunchStatus();
+}
+
+int glm53_swiglu_half(const float* gate, const float* up, uint16_t* out_half,
+                      uint32_t count, float limit, hipStream_t stream) {
+  if (count == 0)
+    return 0;
+  SwigluHalfKernel<<<Blocks(count), kBlock, 0, stream>>>(gate, up, out_half,
+                                                         count, limit);
   return LaunchStatus();
 }
 

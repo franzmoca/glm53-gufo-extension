@@ -134,11 +134,12 @@ __global__ void __launch_bounds__(256)
   __shared__ float sBeta[kBT];         //    256 B
   __shared__ float sAi[4][kBC][kBC];   //  4,096 B (diagonal inverses)
   __shared__ float sOff[6][kBC][kBC];  //  6,144 B (off-diag Akk, then Ai)
-  // Scratch union (16,512 B): FP32 diag tiles, FP16 inter tiles, or inv temps.
+  // Scratch union (16,512 B): FP32 diag half-tiles, FP16 inter tiles, or inv.
   __shared__ union {
     struct {
-      float q[kBC][kKD + 1];
-      float k[kBC][kKD + 1];
+      float qa[kBC][65];
+      float ka[kBC][65];
+      float kb[kBC][65];
     } diag;
     struct {
       __attribute__((aligned(16))) uint16_t qa[kBC][kKD];
@@ -189,30 +190,51 @@ __global__ void __launch_bounds__(256)
   }
   __syncthreads();
 
-  // 2. Four 16x16 diagonal blocks: exact FP32 dot + forward substitution.
+  // 2. Four 16x16 diagonal blocks: factored FP32 dot (exp2(g_i - g_j) =
+  // exp2(g_i - g_mid) * exp2(g_mid - g_j), |g - g_mid| <= 58 < FP32 range)
+  // followed by parallel 4-block forward substitution.
   for (int b = 0; b < 4; ++b) {
     const uint32_t tb = t0 + b * kBC;
-    for (int e = tid; e < kBC * kKD; e += 256) {
-      const int s = e / kKD;
-      const int d = e % kKD;
-      const bool ok = tb + s < n;
-      const size_t idx = ((static_cast<size_t>(tb) + s) * heads + h) * kKD + d;
-      scratch.diag.q[s][d] = ok ? q[idx] : 0.0F;
-      scratch.diag.k[s][d] = ok ? k[idx] : 0.0F;
-    }
-    __syncthreads();
-
+    const int gi = b * kBC + r16;
+    const int g_mid_row = b * kBC + (kBC / 2);
     float aq = 0.0F;
     float ak = 0.0F;
-    const int gi = b * kBC + r16;
-    const int gj = b * kBC + c16;
-    if (c16 <= r16 && tb + r16 < n) {
-      for (int d = 0; d < kKD; ++d) {
-        const float e = Ex2(sG[gi][d] - sG[gj][d]);
-        const float ke = scratch.diag.k[c16][d] * e;
-        aq += scratch.diag.q[r16][d] * ke;
-        ak += scratch.diag.k[r16][d] * ke;
+#pragma unroll
+    for (int hd = 0; hd < 2; ++hd) {
+      const int d0 = hd * 64;
+      for (int e = tid; e < kBC * 64; e += 256) {
+        const int s = e >> 6;
+        const int d_loc = e & 63;
+        const int d = d0 + d_loc;
+        const bool ok = tb + s < n;
+        if (ok) {
+          const size_t idx =
+              ((static_cast<size_t>(tb) + s) * heads + h) * kKD + d;
+          const float dg = sG[b * kBC + s][d] - sG[g_mid_row][d];
+          const float ep = Ex2(dg);
+          const float em = Ex2(-dg);
+          const float qv = q[idx];
+          const float kv = k[idx];
+          scratch.diag.qa[s][d_loc] = qv * ep;
+          scratch.diag.ka[s][d_loc] = kv * ep;
+          scratch.diag.kb[s][d_loc] = kv * em;
+        } else {
+          scratch.diag.qa[s][d_loc] = 0.0F;
+          scratch.diag.ka[s][d_loc] = 0.0F;
+          scratch.diag.kb[s][d_loc] = 0.0F;
+        }
       }
+      __syncthreads();
+
+      if (c16 <= r16 && tb + r16 < n) {
+#pragma unroll 8
+        for (int d = 0; d < 64; ++d) {
+          const float kbv = scratch.diag.kb[c16][d];
+          aq += scratch.diag.qa[r16][d] * kbv;
+          ak += scratch.diag.ka[r16][d] * kbv;
+        }
+      }
+      __syncthreads();
     }
     if (tb + r16 < n) {
       const size_t out_row =
@@ -221,23 +243,25 @@ __global__ void __launch_bounds__(256)
     }
     // Store strictly lower Akk_bb into sAi[b] temporarily for forward subst.
     sAi[b][r16][c16] = (c16 < r16 && tb + r16 < n) ? ak * sBeta[gi] : 0.0F;
-    __syncthreads();
-
-    // Forward substitution: 16 threads invert (I + Akk_bb) column by column.
-    if (tid < kBC) {
-      const int col = tid;
-      float vcol[kBC];
-      for (int row = 0; row < kBC; ++row) {
-        float acc = 0.0F;
-        for (int p = col; p < row; ++p)
-          acc += sAi[b][row][p] * vcol[p];
-        vcol[row] = (row == col ? 1.0F : 0.0F) - (row > col ? acc : 0.0F);
-      }
-      for (int row = 0; row < kBC; ++row)
-        sAi[b][row][col] = vcol[row];
-    }
-    __syncthreads();
   }
+  __syncthreads();
+
+  // Parallel forward substitution: 64 threads (4 blocks x 16 cols) invert
+  // all four (I + Akk_bb) diagonal blocks simultaneously.
+  if (tid < 4 * kBC) {
+    const int b = tid / kBC;
+    const int col = tid % kBC;
+    float vcol[kBC];
+    for (int row = 0; row < kBC; ++row) {
+      float acc = 0.0F;
+      for (int p = col; p < row; ++p)
+        acc += sAi[b][row][p] * vcol[p];
+      vcol[row] = (row == col ? 1.0F : 0.0F) - (row > col ? acc : 0.0F);
+    }
+    for (int row = 0; row < kBC; ++row)
+      sAi[b][row][col] = vcol[row];
+  }
+  __syncthreads();
 
   // 3. Six off-diagonal 16x16 blocks via FP16 WMMA.
   // Pair index mapping: (1,0)->0, (2,0)->1, (2,1)->2, (3,0)->3, (3,1)->4,

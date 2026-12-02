@@ -258,6 +258,7 @@ private:
   std::vector<unsigned> expert_rows_;
   bool mtp_enabled_ = false;
   bool save_snaps_ = false;
+  bool x_half_ready_ = false;
   bool use_d_pos_ = false;
   bool use_graph_ = true;
   bool graph_warmed_ = false;

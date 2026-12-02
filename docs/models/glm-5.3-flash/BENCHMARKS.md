@@ -9,8 +9,8 @@ Target: Linux x86-64 AMD Strix Halo (`gfx1151`, 128 GB unified memory),
 
 | Mode | `pp2048` (tok/s) | `tg128` (tok/s) |
 | --- | ---: | ---: |
-| AR (`--speculative none`) | 478.7–515.6 | 19.39 |
-| MTP (`--speculative mtp`, 2 drafts) | 403.7–454.8 | 58.00 |
+| AR (`--speculative none`) | 520.4–549.0 | 19.60 |
+| MTP (`--speculative mtp`, 2 drafts) | 421.6–454.8 | 58.13 |
 
 ### Real-prompt served corpus (`result/bin/gufo serve llm`, greedy, 192 tok, `--think off`)
 
@@ -24,10 +24,11 @@ Exact greedy text match (`AR == MTP-2 == MTP-3`) on all 4 cases:
 | Math reasoning (192 tok) | 19.66 | 29.87 | 1.52× | 29.81 | 1.52× |
 | **Served prefill (markdown)** | 2,796 tok: **459.1 tok/s** | 13,196 tok: **454.8 tok/s** | — | — | — |
 
-### Long-prompt prefill (`glm53_decode_probe`, chunk 2,048, AR)
+### Long-prompt prefill (`glm53_decode_probe`, AR)
 
-| Prompt length | Time (s) | Prefill (tok/s) |
-| --- | ---: | ---: |
-| 2,048 | 4.18 | 489.4 |
-| 8,192 | 17.42 | 470.3 |
-| 16,384 | 35.95 | 455.7 |
+| Prompt length | Chunk | Time (s) | Prefill (tok/s) |
+| --- | ---: | ---: | ---: |
+| 2,048 | 2,048 | 3.79 | 540.2 |
+| 8,192 | 2,048 | 16.03 | 511.1 |
+| 8,192 | 4,096 | 15.71 | 521.4 |
+| 16,384 | 2,048 | 35.95 | 455.7 |

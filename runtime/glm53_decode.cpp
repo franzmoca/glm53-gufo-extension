@@ -571,8 +571,17 @@ bool Decoder::HcPre(const DeviceTensor& fn, const DeviceTensor& scale,
                                          c.rms_eps, stream_) == 0) &&
             Matvec(fn, flat_, mixes_) &&
             glm53_hc_coeffs(mixes_, F32(scale), F32(base), pre_, post_, comb_,
-                            c.hc_eps, c.hc_sinkhorn_iters, n_, stream_) == 0 &&
-            glm53_hc_pre(h_, pre_, cur_, dm, n_, stream_) == 0;
+                            c.hc_eps, c.hc_sinkhorn_iters, n_, stream_) == 0;
+  if (!tap_) {
+    const bool write_half = n_ > kVerifyMax;
+    ok = ok && glm53_hc_pre_norm_half(h_, pre_, F32(norm), xn_,
+                                      write_half ? x_half_ : nullptr, dm, n_,
+                                      c.rms_eps, stream_) == 0;
+    x_half_ready_ = ok && write_half;
+    return ok;
+  }
+  x_half_ready_ = false;
+  ok = ok && glm53_hc_pre(h_, pre_, cur_, dm, n_, stream_) == 0;
   Emit(pre_name, il, cur_, dm);
   ok = ok &&
        glm53_rmsnorm(cur_, F32(norm), xn_, dm, n_, c.rms_eps, stream_) == 0;
@@ -589,8 +598,10 @@ bool Decoder::Kda(const LayerWeights& L, std::uint32_t slot, int il) {
   const std::size_t conv_snap_stride =
       static_cast<std::size_t>(kVerifyMax - 1) * 3 * di;
   const bool prefill_half = n_ > kVerifyMax;
+  const bool need_x_half = prefill_half && !x_half_ready_;
+  x_half_ready_ = false;
   bool ok =
-      (!prefill_half ||
+      (!need_x_half ||
        glm53_to_half(xn_, x_half_, static_cast<std::uint64_t>(n_) * c.d_model,
                      stream_) == 0) &&
       (n_ <= kVerifyMax && L.attn_q.type == L.attn_k.type &&
@@ -640,11 +651,17 @@ bool Decoder::Kda(const LayerWeights& L, std::uint32_t slot, int il) {
                                 c.n_head, n_, stream_) == 0;
     }
     Emit("kda_scan_out", il, o_, di);
+    const bool out_half =
+        prefill_half && !tap_ && DenseF16(L.attn_output.type, c.d_model, di);
     ok = ok && MatvecHalf(L.ssm_g_a, x_half_, xn_, lr_) &&
          Matvec(L.ssm_g_b, lr_, g2_) &&
-         glm53_kda_out(o_, g2_, F32(L.ssm_norm), gated_, c.n_head * n_,
-                       c.rms_eps, stream_) == 0 &&
-         Matvec(L.attn_output, gated_, out_);
+         (out_half
+              ? glm53_kda_out_half(o_, g2_, F32(L.ssm_norm), mid_half_,
+                                   c.n_head * n_, c.rms_eps, stream_) == 0 &&
+                    MatvecHalf(L.attn_output, mid_half_, gated_, out_)
+              : glm53_kda_out(o_, g2_, F32(L.ssm_norm), gated_, c.n_head * n_,
+                              c.rms_eps, stream_) == 0 &&
+                    Matvec(L.attn_output, gated_, out_));
   }
   Emit("kda_out", il, out_, c.d_model);
   return ok;
@@ -729,20 +746,31 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
   float* cache = mla_cache_[slot];
   std::uint16_t* cache_f16 = mla_cache_f16_[slot];
   const bool prefill_half = n_ > kVerifyMax;
+  const bool need_x_half = prefill_half && !x_half_ready_;
+  x_half_ready_ = false;
   bool ok =
-      (!prefill_half ||
+      (!need_x_half ||
        glm53_to_half(xn_, x_half_, static_cast<std::uint64_t>(n_) * c.d_model,
                      stream_) == 0) &&
       MatvecHalf(L.attn_q_a, x_half_, xn_, lr_) &&
       glm53_rmsnorm(lr_, F32(L.attn_q_a_norm), lr_, c.q_lora_rank, n_,
                     c.rms_eps, stream_) == 0;
   Emit("q_resid", il, lr_, c.q_lora_rank);
+  const bool q_b_out_half =
+      prefill_half && !tap_ &&
+      DenseF16(L.attn_q_b.type, c.n_head * hd, c.q_lora_rank) &&
+      DenseF16(L.attn_k_b.type, lat, hd);
   ok = ok &&
        (!prefill_half ||
         glm53_to_half(lr_, mid_half_,
                       static_cast<std::uint64_t>(n_) * c.q_lora_rank,
                       stream_) == 0) &&
-       MatvecHalf(L.attn_q_b, mid_half_, lr_, qa_) &&
+       (q_b_out_half
+            ? glm53_dense_f16(L.attn_q_b.type, L.attn_q_b.ptr, mid_half_, qa_,
+                              c.n_head * hd, n_, c.q_lora_rank, 1,
+                              GLM53_DENSE_X_HALF | GLM53_DENSE_OUT_HALF,
+                              stream_) == 0
+            : MatvecHalf(L.attn_q_b, mid_half_, lr_, qa_)) &&
        MatvecHalf(L.attn_kv_a_mqa, x_half_, xn_, kv_);
   if (use_d_pos_ && n_ == 1) {
     ok = ok && glm53_rmsnorm(kv_, F32(L.attn_kv_a_norm), kv_, lat, 1, c.rms_eps,
@@ -757,11 +785,18 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
                        stream_) == 0;
     Emit("kv_cmpr", il, rows, lat);
   }
-  ok = ok && Grouped(L.attn_k_b, qa_, qabs_, static_cast<int>(lat),
-                     static_cast<int>(hd), static_cast<int>(c.n_head));
+  ok = ok && (q_b_out_half
+                  ? glm53_dense_f16(L.attn_k_b.type, L.attn_k_b.ptr, qa_, qabs_,
+                                    lat, n_, hd, c.n_head, GLM53_DENSE_X_HALF,
+                                    stream_) == 0
+                  : Grouped(L.attn_k_b, qa_, qabs_, static_cast<int>(lat),
+                            static_cast<int>(hd), static_cast<int>(c.n_head)));
   Emit("q_absorbed", il, qabs_, static_cast<std::size_t>(c.n_head) * lat);
   ok = ok && Indexer(L, slot, il);
   const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
+  const bool v_b_out_half =
+      prefill_half && !tap_ && DenseF16(L.attn_v_b.type, hd, lat) &&
+      DenseF16(L.attn_output.type, c.d_model, c.n_head * hd);
   ok = ok &&
        (c.n_head == 64
             ? (n_ > kVerifyMax
@@ -773,10 +808,18 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
                          lat_, scores_, c.n_head, n_, 10, stream_) == 0)
             : glm53_mla_attn(qabs_, cache, cells_, n_cells_, max_cells_, scale,
                              scores_, lat_, c.n_head, n_, stream_) == 0) &&
-       Grouped(L.attn_v_b, lat_, vout_, static_cast<int>(hd),
-               static_cast<int>(lat), static_cast<int>(c.n_head));
+       (v_b_out_half
+            ? glm53_dense_f16(L.attn_v_b.type, L.attn_v_b.ptr, lat_, vout_, hd,
+                              n_, lat, c.n_head, GLM53_DENSE_OUT_HALF,
+                              stream_) == 0
+            : Grouped(L.attn_v_b, lat_, vout_, static_cast<int>(hd),
+                      static_cast<int>(lat), static_cast<int>(c.n_head)));
   Emit("kqv_out", il, vout_, static_cast<std::size_t>(c.n_head) * hd);
-  ok = ok && Matvec(L.attn_output, vout_, out_);
+  ok = ok && (v_b_out_half
+                  ? glm53_dense_f16(L.attn_output.type, L.attn_output.ptr,
+                                    vout_, out_, c.d_model, n_, c.n_head * hd,
+                                    1, GLM53_DENSE_X_HALF, stream_) == 0
+                  : Matvec(L.attn_output, vout_, out_));
   Emit("attn_out", il, out_, c.d_model);
   if (!ok)
     failed_ = true;
@@ -787,7 +830,9 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
   const bool prefill_half = n_ > kVerifyMax;
-  if (prefill_half &&
+  const bool need_x_half = prefill_half && !x_half_ready_;
+  x_half_ready_ = false;
+  if (need_x_half &&
       glm53_to_half(xn_, x_half_, static_cast<std::uint64_t>(n_) * dm,
                     stream_) != 0) {
     failed_ = true;
@@ -800,20 +845,26 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
                              GemvDenseType(L.ffn_gate.type) && dm % 256 == 0;
     const bool pair_dense =
         prefill_half && DenseF16Pair(L.ffn_gate, L.ffn_up, dm);
+    const bool down_half = prefill_half && DenseF16(L.ffn_down.type, dm, ff);
     const bool ok =
         (fused_dense
              ? glm53_gemv_swiglu(L.ffn_gate.type, L.ffn_gate.ptr, L.ffn_up.ptr,
                                  xn_, act_, ff, dm, L.clamp_shexp, 0, n_,
-                                 stream_) == 0
+                                 stream_) == 0 &&
+                   Matvec(L.ffn_down, act_, out_)
              : (pair_dense ? glm53_dense_f16_pair(
                                  L.ffn_gate.type, L.ffn_gate.ptr, gate_, ff,
                                  L.ffn_up.ptr, up_, ff, x_half_, n_, dm,
                                  GLM53_DENSE_X_HALF, stream_) == 0
                            : MatvecHalf(L.ffn_gate, x_half_, xn_, gate_) &&
                                  MatvecHalf(L.ffn_up, x_half_, xn_, up_)) &&
-                   glm53_swiglu(gate_, up_, act_, ff * n_, L.clamp_shexp,
-                                stream_) == 0) &&
-        Matvec(L.ffn_down, act_, out_);
+                   (down_half
+                        ? glm53_swiglu_half(gate_, up_, mid_half_, ff * n_,
+                                            L.clamp_shexp, stream_) == 0 &&
+                              MatvecHalf(L.ffn_down, mid_half_, act_, out_)
+                        : glm53_swiglu(gate_, up_, act_, ff * n_, L.clamp_shexp,
+                                       stream_) == 0 &&
+                              Matvec(L.ffn_down, act_, out_)));
     Emit("ffn_out", il, out_, dm);
     return ok;
   }
@@ -908,11 +959,14 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
   } else {
     const bool pair_sh =
         prefill_half && DenseF16Pair(L.ffn_gate_shexp, L.ffn_up_shexp, dm);
+    const bool sh_down_half =
+        prefill_half && DenseF16(L.ffn_down_shexp.type, dm, c.d_ff_shexp);
     ok = ok &&
          (fused_sh
               ? glm53_gemv_swiglu(L.ffn_gate_shexp.type, L.ffn_gate_shexp.ptr,
                                   L.ffn_up_shexp.ptr, xn_, act_, c.d_ff_shexp,
-                                  dm, L.clamp_shexp, 0, n_, stream_) == 0
+                                  dm, L.clamp_shexp, 0, n_, stream_) == 0 &&
+                    Matvec(L.ffn_down_shexp, act_, shared_)
               : (pair_sh
                      ? glm53_dense_f16_pair(
                            L.ffn_gate_shexp.type, L.ffn_gate_shexp.ptr, gate_,
@@ -920,9 +974,15 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
                            x_half_, n_, dm, GLM53_DENSE_X_HALF, stream_) == 0
                      : MatvecHalf(L.ffn_gate_shexp, x_half_, xn_, gate_) &&
                            MatvecHalf(L.ffn_up_shexp, x_half_, xn_, up_)) &&
-                    glm53_swiglu(gate_, up_, act_, c.d_ff_shexp * n_,
-                                 L.clamp_shexp, stream_) == 0) &&
-         Matvec(L.ffn_down_shexp, act_, shared_);
+                    (sh_down_half
+                         ? glm53_swiglu_half(gate_, up_, mid_half_,
+                                             c.d_ff_shexp * n_, L.clamp_shexp,
+                                             stream_) == 0 &&
+                               MatvecHalf(L.ffn_down_shexp, mid_half_, act_,
+                                          shared_)
+                         : glm53_swiglu(gate_, up_, act_, c.d_ff_shexp * n_,
+                                        L.clamp_shexp, stream_) == 0 &&
+                               Matvec(L.ffn_down_shexp, act_, shared_)));
   }
   Emit("ffn_shexp", il, shared_, dm);
   ok = ok &&

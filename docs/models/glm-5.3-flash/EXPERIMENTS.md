@@ -222,3 +222,32 @@ extensions (`ds41`, `hy4`, `gemma4`, `ling32`) identified four concrete bottlene
    - AR decode: **19.46–19.90 tok/s**; MTP-2: **25.91–32.28 tok/s** (1.33×–1.63×,
      mean ~29.5 tok/s = **1.50×** AR); MTP-3 (`min_p=0.5`): up to **33.05 tok/s** (1.66×).
    - Served markdown prefill: **459.1 tok/s** (2,796 tok), **454.8 tok/s** (13,196 tok).
+
+
+## E9: End-to-end FP16 prefill pipeline (MLA, KDA, FFN, HcPreNorm), routed kPair revert, and factored KDA intra-chunk
+
+1. **Reverted LDS transpose on `routed_f16` `kPair` only (`glm53_routed_f16.hip.cpp`)**:
+   - Kept coalesced `float4` LDS stores on `!kPair` down projections (`405 ms`)
+     while reverting `kPair` (`IQ2_XS` gate+up) back to direct stores, recovering
+     **−158 ms** (`910 ms → 752 ms`).
+2. **Direct FP16 activation pipeline across MLA, KDA, FFN, and mHC (`glm53_ops.hip.cpp`, `glm53_decode.cpp`)**:
+   - Added `glm53_hc_pre_norm_half` (fuses `HcPre` + `RmsNorm` + `x_half_`
+     output, also cutting 90 launches/tok in AR decode).
+   - Added `glm53_kda_out_half` and `glm53_swiglu_half` so `attn_output`,
+     `ffn_down`, and `ffn_down_shexp` receive `GLM53_DENSE_X_HALF` directly.
+   - Chained `GLM53_DENSE_OUT_HALF` → `GLM53_DENSE_X_HALF` across MLA
+     (`attn_q_b → attn_k_b` and `attn_v_b → attn_output`) with zero extra
+     conversion passes.
+3. **Factored diagonal `exp2` + parallel 4-block inverse in `KdaIntraWmmaKernel` (`glm53_kda_wmma.hip.cpp`)**:
+   - Factored `exp2(g_i - g_j) = exp2(g_i - g_mid) * exp2(g_mid - g_j)` across
+     two 64-dim halves (16× fewer `exp2f` calls, pure FMA dot products, zero
+     extra LDS) and parallelized all 4 diagonal forward substitutions across 64
+     threads (`321 ms → 302 ms`, `glm53flash.kda_chunk` passes).
+4. **Negative result tested & reverted**: `Q8NarrowMKernel<24>` (scalar `int8`
+   loads for `hc_fn`) took `404 ms` vs `dense_f16_kernel<Q8>`'s `158 ms` and
+   was removed.
+
+- **FP64 oracle (`t128.txt`, `chunk=128`)**: mean KL **0.03232**, top-1 **89.1%**.
+- **Timings (quiet host, `UD-Q2_K_XL`)**:
+  - `gufo bench` AR: `pp2048` **549.0 tok/s** (520.4 immediately post-build), `tg128` **19.60 tok/s**; MTP `tg128` **58.13 tok/s**.
+  - `glm53_decode_probe` real markdown: `t2048` **540.2 tok/s** (was 489.4), `t8k` **511.1 tok/s** at `chunk=2048` / **521.4 tok/s** at `chunk=4096` (was 470.3).
