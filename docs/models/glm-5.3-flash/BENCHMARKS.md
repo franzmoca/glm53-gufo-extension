@@ -5,12 +5,12 @@ Target: Linux x86-64 AMD Strix Halo (`gfx1151`, 128 GB unified memory),
 
 ## Resident `UD-Q2_K_XL` (101.2 GiB)
 
-### `gufo bench -p 2048 -n 128 -d 0`
+### `result/bin/gufo bench -p 2048 -n 128 -d 0` (`nix build`)
 
 | Mode | `pp2048` (tok/s) | `tg128` (tok/s) |
 | --- | ---: | ---: |
-| AR (`--speculative off`) | 506.5 | 15.63 |
-| MTP (`--speculative mtp`, `--mtp-drafts 2`) | 453.5 | 35.74 |
+| AR (`--speculative none`) | 463.1 | 19.06 |
+| MTP (`--speculative mtp`, 2 drafts) | 400.7 | 55.39 |
 
 ### Long-prompt prefill (`glm53_decode_probe`, chunk 2,048, AR)
 
