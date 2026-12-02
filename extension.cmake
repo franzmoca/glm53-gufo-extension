@@ -37,7 +37,7 @@ if(ENGINE_ENABLE_HIP)
   add_library(gufo_glm53flash_mmq STATIC ${GLM53FLASH_MMQ_SOURCES})
   # One object per batched weight type outside llama.cpp's default set, from
   # one source.
-  foreach(glm53_mmq_type Q5_K Q6_K IQ1_S IQ1_M IQ2_XS IQ2_S)
+  foreach(glm53_mmq_type Q5_K Q6_K IQ1_S IQ1_M IQ2_XS IQ2_S Q3_K IQ3_XXS IQ4_XS)
     set(glm53_mmq_type_source
       "${CMAKE_CURRENT_BINARY_DIR}/glm53_mmq_types_${glm53_mmq_type}.hip.cpp")
     file(GENERATE OUTPUT ${glm53_mmq_type_source} CONTENT

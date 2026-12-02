@@ -1739,7 +1739,12 @@ extern "C" int glm53_mmq_moe_vec_typed(int type, const void* W, const float* X,
   X(GGML_TYPE_IQ1_M)            \
   X(GGML_TYPE_IQ2_XXS)          \
   X(GGML_TYPE_IQ2_XS)           \
-  X(GGML_TYPE_IQ2_S)
+  X(GGML_TYPE_IQ2_S)            \
+  X(GGML_TYPE_Q2_K)             \
+  X(GGML_TYPE_Q3_K)             \
+  X(GGML_TYPE_Q4_K)             \
+  X(GGML_TYPE_IQ3_XXS)          \
+  X(GGML_TYPE_IQ4_XS)
 
 extern "C" int glm53_mmq_dense_typed(int type, const void* W, const float* X,
                                     float* out, int M, int N, int K,

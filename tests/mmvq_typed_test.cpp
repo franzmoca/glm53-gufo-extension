@@ -1,4 +1,5 @@
-// The vendored mmvq matvecs (dense and routed) against a CPU reference that
+// The vendored mmvq matvecs and batched MMQ matmuls (dense and routed)
+// against a CPU reference that
 // dequantizes with Gufo's ggml routines, for every weight type the GLM-5.3
 // Flash UD-Q2_K_XL and UD-Q3_K_XL builds use.
 #include <hip/hip_runtime.h>
@@ -51,7 +52,8 @@ uint16_t RandomHalf(std::mt19937& rng) {
 std::vector<uint8_t> RandomBlocks(const TypeCase& t, std::size_t blocks,
                                   std::mt19937& rng) {
   std::vector<uint8_t> data(blocks * t.block_bytes);
-  for (auto& byte : data) byte = static_cast<uint8_t>(rng());
+  for (auto& byte : data)
+    byte = static_cast<uint8_t>(rng());
   for (std::size_t b = 0; b < blocks; ++b) {
     uint8_t* block = data.data() + b * t.block_bytes;
     const uint16_t d = RandomHalf(rng);
@@ -64,10 +66,11 @@ std::vector<uint8_t> RandomBlocks(const TypeCase& t, std::size_t blocks,
   return data;
 }
 
-template <typename T>
+template<typename T>
 T* Device(const std::vector<T>& host) {
   void* p = nullptr;
-  if (hipMalloc(&p, host.size() * sizeof(T)) != hipSuccess) return nullptr;
+  if (hipMalloc(&p, host.size() * sizeof(T)) != hipSuccess)
+    return nullptr;
   (void)hipMemcpy(p, host.data(), host.size() * sizeof(T),
                   hipMemcpyHostToDevice);
   return static_cast<T*>(p);
@@ -76,8 +79,7 @@ T* Device(const std::vector<T>& host) {
 std::vector<float> Host(const float* device, std::size_t n) {
   std::vector<float> out(n);
   (void)hipDeviceSynchronize();
-  (void)hipMemcpy(out.data(), device, n * sizeof(float),
-                  hipMemcpyDeviceToHost);
+  (void)hipMemcpy(out.data(), device, n * sizeof(float), hipMemcpyDeviceToHost);
   return out;
 }
 
@@ -101,16 +103,19 @@ double RowDot(const TypeCase& t, const uint8_t* w, int r, int k,
       static_cast<std::size_t>(k / t.block_values) * t.block_bytes;
   t.dequant(w + r * row_bytes, row.data(), k);
   double sum = 0;
-  for (int i = 0; i < k; ++i) sum += static_cast<double>(row[i]) * x[i];
+  for (int i = 0; i < k; ++i)
+    sum += static_cast<double>(row[i]) * x[i];
   return sum;
 }
 
-void CheckDense(const TypeCase& t, std::mt19937& rng) {
-  constexpr int M = 96, K = 1024, N = 3;
-  const auto w = RandomBlocks(t, static_cast<std::size_t>(M) * K / t.block_values, rng);
+void CheckDense(const TypeCase& t, std::mt19937& rng, int N) {
+  constexpr int M = 96, K = 1024;
+  const auto w =
+      RandomBlocks(t, static_cast<std::size_t>(M) * K / t.block_values, rng);
   std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
   std::vector<float> x(N * K);
-  for (auto& v : x) v = dist(rng);
+  for (auto& v : x)
+    v = dist(rng);
   std::vector<double> want(N * M);
   for (int n = 0; n < N; ++n) {
     for (int r = 0; r < M; ++r) {
@@ -122,32 +127,39 @@ void CheckDense(const TypeCase& t, std::mt19937& rng) {
   float* dy = nullptr;
   (void)hipMalloc(&dy, want.size() * sizeof(float));
   const int status =
-      glm53_mmq_dense_vec_typed(t.type, dw, dx, dy, M, N, K, nullptr);
+      N <= 8 ? glm53_mmq_dense_vec_typed(t.type, dw, dx, dy, M, N, K, nullptr)
+             : glm53_mmq_dense_typed(t.type, dw, dx, dy, M, N, K, nullptr);
   const double error =
       status == 0 ? RelativeError(Host(dy, want.size()), want) : INFINITY;
   const bool ok = error < 2e-2;
-  std::printf("%s %-8s dense  rel_err=%.2e\n", ok ? "PASS" : "FAIL", t.name,
-              error);
-  if (!ok) ++g_failures;
+  std::printf("%s %-8s dense  N=%-3d rel_err=%.2e\n", ok ? "PASS" : "FAIL",
+              t.name, N, error);
+  if (!ok)
+    ++g_failures;
   (void)hipFree(dw);
   (void)hipFree(dx);
   (void)hipFree(dy);
 }
 
-void CheckRouted(const TypeCase& t, std::mt19937& rng) {
-  constexpr int kExperts = 7, kUsed = 3, M = 64, K = 512, kTokens = 2;
+void CheckRouted(const TypeCase& t, std::mt19937& rng, int kTokens) {
+  constexpr int kExperts = 7, kUsed = 3, M = 64, K = 512;
   const std::size_t expert_blocks =
       static_cast<std::size_t>(M) * K / t.block_values;
   const auto w = RandomBlocks(t, kExperts * expert_blocks, rng);
   std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
   std::vector<float> x(kTokens * K);
-  for (auto& v : x) v = dist(rng);
-  const std::vector<int32_t> ids{4, 0, 6, 2, 4, 1};
+  for (auto& v : x)
+    v = dist(rng);
+  std::vector<int32_t> ids(kTokens * kUsed);
+  for (int tok = 0; tok < kTokens; ++tok) {  // distinct experts per token
+    for (int s = 0; s < kUsed; ++s)
+      ids[tok * kUsed + s] = (tok + 2 * s) % kExperts;
+  }
   std::vector<double> want(kTokens * kUsed * M);
   for (int tok = 0; tok < kTokens; ++tok) {
     for (int s = 0; s < kUsed; ++s) {
-      const uint8_t* we = w.data() + ids[tok * kUsed + s] * expert_blocks *
-                                         t.block_bytes;
+      const uint8_t* we =
+          w.data() + ids[tok * kUsed + s] * expert_blocks * t.block_bytes;
       for (int r = 0; r < M; ++r) {
         want[(tok * kUsed + s) * M + r] =
             RowDot(t, we, r, K, x.data() + tok * K);
@@ -159,14 +171,18 @@ void CheckRouted(const TypeCase& t, std::mt19937& rng) {
   auto* dids = Device(ids);
   float* dy = nullptr;
   (void)hipMalloc(&dy, want.size() * sizeof(float));
-  const int status = glm53_mmq_moe_vec_typed(t.type, dw, dx, dids, dy, M, K,
-                                             kTokens, kExperts, kUsed, nullptr);
+  const int status =
+      kTokens <= 2 ? glm53_mmq_moe_vec_typed(t.type, dw, dx, dids, dy, M, K,
+                                             kTokens, kExperts, kUsed, nullptr)
+                   : glm53_mmq_moe_typed(t.type, dw, dx, dids, dy, M, K,
+                                         kTokens, kExperts, kUsed, nullptr);
   const double error =
       status == 0 ? RelativeError(Host(dy, want.size()), want) : INFINITY;
   const bool ok = error < 2e-2;
-  std::printf("%s %-8s routed rel_err=%.2e\n", ok ? "PASS" : "FAIL", t.name,
-              error);
-  if (!ok) ++g_failures;
+  std::printf("%s %-8s routed T=%-3d rel_err=%.2e\n", ok ? "PASS" : "FAIL",
+              t.name, kTokens, error);
+  if (!ok)
+    ++g_failures;
   (void)hipFree(dw);
   (void)hipFree(dx);
   (void)hipFree(dids);
@@ -187,8 +203,10 @@ int main() {
   }
   std::mt19937 rng(53);
   for (const auto& t : kTypes) {
-    CheckDense(t, rng);
-    CheckRouted(t, rng);
+    CheckDense(t, rng, 3);
+    CheckDense(t, rng, 40);
+    CheckRouted(t, rng, 2);
+    CheckRouted(t, rng, 12);
   }
   if (g_failures != 0) {
     std::printf("%d failures\n", g_failures);
