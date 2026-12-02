@@ -109,8 +109,11 @@ bool ParseConfig(const core::GgufReader& r, Config* c, std::string* error) {
   }
   c->swiglu_clamp_exp =
       NumberArray<float>(r, Key("swiglu_clamp_exp"), blocks, 0.0F);
+  // The shared-expert (and dense FFN) clamp defaults to the routed one.
   c->swiglu_clamp_shexp =
-      NumberArray<float>(r, Key("swiglu_clamp_shexp"), blocks, 0.0F);
+      r.FindMetadata(Key("swiglu_clamp_shexp")) != nullptr
+          ? NumberArray<float>(r, Key("swiglu_clamp_shexp"), blocks, 0.0F)
+          : c->swiglu_clamp_exp;
   return true;
 }
 

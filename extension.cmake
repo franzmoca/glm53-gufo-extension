@@ -66,6 +66,8 @@ gufo_extension_target(
   NAME gufo_glm53flash_hip
   SOURCES
     runtime/glm53_model.cpp
+    runtime/glm53_decode.cpp
+    kernels/rocm/glm53_ops.hip.cpp
   LINK_LIBRARIES
     gufo_glm53flash
     gufo_glm53flash_mmq
@@ -74,6 +76,11 @@ gufo_extension_target(
     gufo_ext_hip
 )
 if(TARGET gufo_glm53flash_hip)
+  set_source_files_properties(
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_ops.hip.cpp
+    TARGET_DIRECTORY gufo_glm53flash_hip PROPERTIES LANGUAGE HIP)
+  target_include_directories(gufo_glm53flash_hip PUBLIC
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm)
   target_compile_options(gufo_glm53flash_hip PRIVATE
     -O3 $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-command-line-argument>)
 endif()
@@ -102,6 +109,17 @@ if(TARGET glm53flash_load_probe)
   set_target_properties(glm53flash_load_probe PROPERTIES
     EXCLUDE_FROM_ALL TRUE OUTPUT_NAME glm53_load_probe)
   add_dependencies(glm53flash_probes glm53flash_load_probe)
+endif()
+
+gufo_extension_target(
+  NAME glm53flash_decode_probe
+  SOURCES tools/probe/decode_probe.cpp
+  LINK_LIBRARIES gufo_glm53flash_hip gufo_glm53flash gufo_ext_hip gufo_ext_core gufo_ext_runtime
+)
+if(TARGET glm53flash_decode_probe)
+  set_target_properties(glm53flash_decode_probe PROPERTIES
+    EXCLUDE_FROM_ALL TRUE OUTPUT_NAME glm53_decode_probe)
+  add_dependencies(glm53flash_probes glm53flash_decode_probe)
 endif()
 
 # Tests. Host contracts need no GPU.

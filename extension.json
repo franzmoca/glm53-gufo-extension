@@ -64,6 +64,13 @@
         "hip"
       ],
       "role": "test"
+    },
+    "glm53flash_decode_probe": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
     }
   },
   "licenses": [
