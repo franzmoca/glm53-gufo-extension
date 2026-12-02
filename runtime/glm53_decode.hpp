@@ -1,9 +1,10 @@
 #ifndef GLM53FLASH_RUNTIME_GLM53_DECODE_HPP_
 #define GLM53FLASH_RUNTIME_GLM53_DECODE_HPP_
 
-// Single-sequence, one-token-per-step forward of the GLM-5.3 Flash trunk
-// over resident weights. MLA layers attend the k-pool indexer's selection:
-// the top indexer_top_k / kpool complete pools and the incomplete last one.
+// Single-sequence forward of the GLM-5.3 Flash trunk over resident weights,
+// one token (decode) or a chunk of consecutive tokens (prefill) at a time.
+// MLA layers attend the k-pool indexer's selection: the top indexer_top_k /
+// kpool complete pools and the incomplete last one.
 
 #include <hip/hip_runtime_api.h>
 
@@ -29,23 +30,36 @@ public:
   Decoder(const Decoder&) = delete;
   Decoder& operator=(const Decoder&) = delete;
 
+  /// `max_chunk` bounds the tokens per forward (scratch scales with it).
   static std::unique_ptr<Decoder> Create(const Model& model,
                                          std::uint32_t max_context,
-                                         std::string* error);
+                                         std::string* error,
+                                         std::uint32_t max_chunk = 256);
 
   /// Runs `token` at the next position; the logits stay on the device.
   bool Step(std::int32_t token, std::string* error);
-  /// Copies the last step's logits (n_vocab floats).
+  /// Runs `count` tokens at the next positions, in chunks of max_chunk.
+  bool Prefill(const std::int32_t* tokens, std::size_t count,
+               std::string* error);
+  /// Copies the logits of the last token run, or of every token of the last
+  /// chunk when all_logits is set (token-major, n_vocab floats each).
   bool Logits(std::vector<float>* out, std::string* error) const;
 
+  /// Taps receive token-major data for every token of the chunk.
   void set_tap(Tap tap) { tap_ = std::move(tap); }
+  void set_all_logits(bool all) { all_logits_ = all; }
   [[nodiscard]] std::uint32_t position() const noexcept { return pos_; }
 
 private:
   explicit Decoder(const Model& model) : model_(model) {}
 
   float* Alloc(std::size_t floats);
+  bool Forward(const std::int32_t* tokens, std::uint32_t n);
   bool Matvec(const DeviceTensor& w, const float* x, float* y);
+  bool Grouped(const DeviceTensor& w, const float* x, float* y, int M, int K,
+               int groups);
+  bool Routed(const DeviceTensor& w, const float* x, const std::int32_t* ids,
+              float* y, int M, int K, int tokens, int used);
   bool HcPre(const DeviceTensor& fn, const DeviceTensor& scale,
              const DeviceTensor& base, const DeviceTensor& norm, int il,
              const char* pre_name, const char* norm_name);
@@ -59,6 +73,11 @@ private:
   hipStream_t stream_ = nullptr;
   std::uint32_t max_context_ = 0;
   std::uint32_t pos_ = 0;
+  std::uint32_t max_chunk_ = 1;
+  std::uint32_t n_ = 1;            // tokens in the current chunk
+  std::uint32_t logit_rows_ = 1;   // rows held in logits_
+  std::uint32_t pool_stride_ = 0;  // pool_scores_ row stride
+  bool all_logits_ = false;
   Tap tap_;
   bool failed_ = false;
   std::vector<void*> owned_;
@@ -75,7 +94,7 @@ private:
   std::vector<float*> idx_gates_;   // [max_context][indexer_head_dim]
   std::vector<float*> idx_pooled_;  // [max_context / kpool][indexer_head_dim]
 
-  // Scratch
+  // Scratch, max_chunk_ rows each
   float *x_ = nullptr, *h_ = nullptr, *flat_ = nullptr, *mixes_ = nullptr;
   float *pre_ = nullptr, *post_ = nullptr, *comb_ = nullptr;
   float *cur_ = nullptr, *xn_ = nullptr, *out_ = nullptr;

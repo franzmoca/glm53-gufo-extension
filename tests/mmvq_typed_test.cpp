@@ -108,14 +108,26 @@ double RowDot(const TypeCase& t, const uint8_t* w, int r, int k,
   return sum;
 }
 
-void CheckDense(const TypeCase& t, std::mt19937& rng, int N) {
+// Activations like a transformer's: a common offset and a few outlier
+// channels on top of the noise, when `skewed`.
+std::vector<float> Activations(std::mt19937& rng, int n, int k, bool skewed) {
+  std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+  std::vector<float> x(static_cast<std::size_t>(n) * k);
+  for (int i = 0; i < n * k; ++i) {
+    const int c = i % k;
+    x[i] = dist(rng);
+    if (skewed)
+      x[i] += 0.75F + (c % 97 == 5 ? 30.0F * dist(rng) : 0.0F);
+  }
+  return x;
+}
+
+void CheckDense(const TypeCase& t, std::mt19937& rng, int N,
+                bool skewed = false) {
   constexpr int M = 96, K = 1024;
   const auto w =
       RandomBlocks(t, static_cast<std::size_t>(M) * K / t.block_values, rng);
-  std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
-  std::vector<float> x(N * K);
-  for (auto& v : x)
-    v = dist(rng);
+  const std::vector<float> x = Activations(rng, N, K, skewed);
   std::vector<double> want(N * M);
   for (int n = 0; n < N; ++n) {
     for (int r = 0; r < M; ++r) {
@@ -132,8 +144,8 @@ void CheckDense(const TypeCase& t, std::mt19937& rng, int N) {
   const double error =
       status == 0 ? RelativeError(Host(dy, want.size()), want) : INFINITY;
   const bool ok = error < 2e-2;
-  std::printf("%s %-8s dense  N=%-3d rel_err=%.2e\n", ok ? "PASS" : "FAIL",
-              t.name, N, error);
+  std::printf("%s %-8s dense  N=%-3d%s rel_err=%.2e\n", ok ? "PASS" : "FAIL",
+              t.name, N, skewed ? " skewed" : "", error);
   if (!ok)
     ++g_failures;
   (void)hipFree(dw);
@@ -205,6 +217,8 @@ int main() {
   for (const auto& t : kTypes) {
     CheckDense(t, rng, 3);
     CheckDense(t, rng, 40);
+    CheckDense(t, rng, 3, true);
+    CheckDense(t, rng, 40, true);
     CheckRouted(t, rng, 2);
     CheckRouted(t, rng, 12);
   }

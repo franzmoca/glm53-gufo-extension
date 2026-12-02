@@ -9,6 +9,7 @@ max KL(ref || probe) per position and top-1 agreement.
 
 import argparse
 import os
+import sys
 import re
 
 import numpy as np
@@ -34,9 +35,10 @@ def main():
             if os.path.exists(os.path.join(path, "tokens.txt")) else None
         return n
 
-    tokens = min(n for n in (rows(args.ref), rows(args.probe)) if n)
-    if args.tokens:
-        tokens = min(tokens, args.tokens)
+    known = [n for n in (rows(args.ref), rows(args.probe)) if n]
+    if not known and not args.tokens:
+        sys.exit("no tokens.txt in either dump: pass --tokens N")
+    tokens = min(known + ([args.tokens] if args.tokens else []))
 
     def load(path, name):
         x = np.fromfile(os.path.join(path, name + ".bin"), np.float32)

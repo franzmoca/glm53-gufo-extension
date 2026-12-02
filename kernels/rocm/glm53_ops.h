@@ -1,9 +1,10 @@
 #ifndef GLM53FLASH_KERNELS_ROCM_GLM53_OPS_H_
 #define GLM53FLASH_KERNELS_ROCM_GLM53_OPS_H_
 
-// Decode kernels for GLM-5.3 Flash. Every entry point launches on `stream`
-// and returns 0, or nonzero for an unsupported shape or a launch error.
-// Activations are FP32; `rows` counts tokens.
+// Kernels for GLM-5.3 Flash over `n` consecutive tokens (n = 1 in decode).
+// Every entry point launches on `stream` and returns 0, or nonzero for an
+// unsupported shape or a launch error. Activations are FP32 and token-major:
+// a tensor described as [n][...] holds token i's values at row i.
 
 #include <hip/hip_runtime_api.h>
 
@@ -19,95 +20,106 @@ int glm53_rmsnorm(const float* x, const float* w, float* out, uint32_t dim,
 int glm53_layernorm(const float* x, const float* w, const float* b, float* out,
                     uint32_t dim, uint32_t rows, float eps, hipStream_t stream);
 
-// out[M] = W[M, K] x[K] for F32 (type 0) or Q8_0 (type 8) weights with K a
-// multiple of 32. For the small projections the mmvq path does not take.
+// out [n][M] = x [n][K] W[M, K]^T for F32 (type 0) or Q8_0 (type 8) weights
+// with K a multiple of 32: the small projections mmvq/MMQ do not take.
 int glm53_matvec_small(int type, const void* W, const float* x, float* out,
-                       uint32_t M, uint32_t K, hipStream_t stream);
+                       uint32_t M, uint32_t K, uint32_t n, hipStream_t stream);
 
-// mHC coefficients from mixes[24]: pre[4], post[4] and the Sinkhorn
-// normalized comb[16] (comb[dst + 4 * src]).
+// mHC coefficients from mixes [n][24]: pre [n][4], post [n][4] and the
+// Sinkhorn-normalized comb [n][16] (comb[dst + 4 * src]).
 int glm53_hc_coeffs(const float* mixes, const float* scale, const float* base,
                     float* pre, float* post, float* comb, float eps,
-                    uint32_t iters, hipStream_t stream);
+                    uint32_t iters, uint32_t n, hipStream_t stream);
 
-// out[dim] = sum_s pre[s] * h[s, dim].
+// out [n][dim] = sum_s pre[s] * h[s] for h [n][4][dim].
 int glm53_hc_pre(const float* h, const float* pre, float* out, uint32_t dim,
-                 hipStream_t stream);
+                 uint32_t n, hipStream_t stream);
 
-// out[d, dim] = post[d] * x + sum_s comb[d + 4 s] * residual[s, dim].
-// out may alias residual.
+// out [n][d][dim] = post[d] * x + sum_s comb[d + 4 s] * residual[s]; out may
+// alias residual.
 int glm53_hc_post(const float* x, const float* residual, const float* post,
-                  const float* comb, float* out, uint32_t dim,
+                  const float* comb, float* out, uint32_t dim, uint32_t n,
                   hipStream_t stream);
 
-// out[dim] = mean over the 4 streams of h.
-int glm53_hc_mean(const float* h, float* out, uint32_t dim, hipStream_t stream);
+// out [n][dim] = mean over the 4 streams of h [n][4][dim].
+int glm53_hc_mean(const float* h, float* out, uint32_t dim, uint32_t n,
+                  hipStream_t stream);
 
-// h[s, dim] = x for every stream s.
-int glm53_hc_init(const float* x, float* h, uint32_t dim, hipStream_t stream);
+// h [n][4][dim] = x [n][dim] for every stream.
+int glm53_hc_init(const float* x, float* h, uint32_t dim, uint32_t n,
+                  hipStream_t stream);
 
-// Causal depthwise conv (kernel 4) over [state(3), x] then SiLU; the state
-// shifts by one token. state [3][channels] oldest first, w [channels][4].
-int glm53_conv_step(const float* x, float* state, const float* w, float* out,
-                    uint32_t channels, hipStream_t stream);
+// Causal depthwise conv (kernel 4) then SiLU over x [n][channels], continuing
+// from state [3][channels] (oldest first), which ends holding the last three
+// inputs. w [channels][4].
+int glm53_conv(const float* x, float* state, const float* w, float* out,
+               uint32_t channels, uint32_t n, hipStream_t stream);
 
-// KDA inputs per head: L2-normalize q and k (eps 1e-6), the decay
-// g = lower_bound * sigmoid(-(f + dt_b) * a[h]) and beta = sigmoid(beta).
+// KDA inputs per token and head: L2-normalize q and k [n][heads][128]
+// (eps 1e-6), the decay g = lower_bound * sigmoid(-(f + dt_b) * a[h]) and
+// beta [n][heads] = sigmoid(beta).
 int glm53_kda_prep(float* q, float* k, const float* f, const float* dt_b,
                    const float* a, float* g, float* beta, uint32_t heads,
-                   float lower_bound, hipStream_t stream);
+                   uint32_t n, float lower_bound, hipStream_t stream);
 
-// One KDA recurrence step: state [heads][128][128] (state[j][i] = S[i][j]),
-// out[heads][128] scaled by 1/sqrt(128).
-int glm53_kda_step(float* state, const float* q, const float* k, const float* v,
+// The KDA recurrence over n tokens in order: state [heads][128][128]
+// (state[j][i] = S[i][j]), out [n][heads][128] scaled by 1/sqrt(128).
+int glm53_kda_scan(float* state, const float* q, const float* k, const float* v,
                    const float* g, const float* beta, float* out,
-                   uint32_t heads, hipStream_t stream);
+                   uint32_t heads, uint32_t n, hipStream_t stream);
 
-// out = rmsnorm(o per head, w[128]) * sigmoid(gate).
+// out = rmsnorm(o, w[128]) * sigmoid(gate) per row of 128 (rows = n * heads).
 int glm53_kda_out(const float* o, const float* gate, const float* w, float* out,
-                  uint32_t heads, float eps, hipStream_t stream);
+                  uint32_t rows, float eps, hipStream_t stream);
 
-// Absorbed-MLA attention over the cache rows listed in cells[*n_cells]
-// (device count): q [heads][512], cache [*][512], out [heads][512] =
-// softmax(scale q . c) c. scores is a [heads][max_cells] scratch.
+// Absorbed-MLA attention: query i (q [n][heads][512]) attends the cache rows
+// cells[i][0 .. n_cells[i]) of cache [*][512]: out [n][heads][512] =
+// softmax(scale q . c) c. scores is an [n][heads][max_cells] scratch.
 int glm53_mla_attn(const float* q, const float* cache, const int32_t* cells,
                    const uint32_t* n_cells, uint32_t max_cells, float scale,
-                   float* scores, float* out, uint32_t heads,
+                   float* scores, float* out, uint32_t heads, uint32_t n,
                    hipStream_t stream);
 
-// k-pool indexer. Pools pool `pool` (cells kpool*pool ...) of the per-token
-// keys [*][dim] and gate logits [*][dim]: pooled[pool][c] = sum_j
-// softmax_j(gate[j][c] + ape[j][c]) key[j][c].
+// k-pool indexer. Pools pools [first, first + count) (pool p holds cells
+// kpool*p ...) of the per-token keys [*][dim] and gate logits [*][dim]:
+// pooled[p][c] = sum_j softmax_j(gate[j][c] + ape[j][c]) key[j][c].
 int glm53_kpool_pool(const float* keys, const float* gates, const float* ape,
-                     float* pooled, uint32_t pool, uint32_t kpool, uint32_t dim,
-                     hipStream_t stream);
+                     float* pooled, uint32_t first, uint32_t count,
+                     uint32_t kpool, uint32_t dim, hipStream_t stream);
 
-// scores[p] = scale * sum_h relu(q[h] . pooled[p]) * w[h] for p < n_pool.
+// scores[i][p] = scale * sum_h relu(q[i][h] . pooled[p]) * w[i][h] for
+// p < n_pool; q [n][heads][dim], w [n][heads], scores rows `stride` apart.
 int glm53_kpool_scores(const float* q, const float* w, const float* pooled,
                        uint32_t n_pool, uint32_t heads, uint32_t dim,
-                       float scale, float* scores, hipStream_t stream);
+                       float scale, float* scores, uint32_t stride, uint32_t n,
+                       hipStream_t stream);
 
-// Writes the attended cells: every cell of the top `top` pools by score
-// (all n_pool pools when n_pool <= top, scores then unread), then cells
-// [tail_begin, tail_end). *n_cells receives the count.
-int glm53_kpool_select(const float* scores, uint32_t n_pool, uint32_t top,
-                       uint32_t kpool, uint32_t tail_begin, uint32_t tail_end,
-                       int32_t* cells, uint32_t* n_cells, hipStream_t stream);
+// The cells query i (at position pos0 + i) attends: every cell of its top
+// `top` complete pools by scores[i] (all of them while they number <= top,
+// scores then unread), then, if `tail`, the cells of its incomplete pool up
+// to itself. cells [n][max_cells], n_cells [n].
+int glm53_kpool_select(const float* scores, uint32_t stride, uint32_t pos0,
+                       uint32_t top, uint32_t kpool, int tail, int32_t* cells,
+                       uint32_t max_cells, uint32_t* n_cells, uint32_t n,
+                       hipStream_t stream);
 
-// Sigmoid router: top-k of sigmoid(logits) + bias, weights the unbiased
-// sigmoids, normalized to sum 1 if `norm`, times `scale`.
+// Sigmoid router per token: top-k of sigmoid(logits) + bias, weights the
+// unbiased sigmoids, normalized to sum 1 if `norm`, times `scale`.
+// logits [n][n_expert], ids and weights [n][k].
 int glm53_moe_route(const float* logits, const float* bias, int32_t* ids,
                     float* weights, uint32_t n_expert, uint32_t k, int norm,
-                    float scale, hipStream_t stream);
+                    float scale, uint32_t n, hipStream_t stream);
 
-// out = silu(min(gate, limit)) * clamp(up, -limit, limit); limit <= 0 means
-// no clamp.
-int glm53_swiglu(const float* gate, const float* up, float* out, uint32_t n,
+// out = silu(min(gate, limit)) * clamp(up, -limit, limit) over `count`
+// values; limit <= 1e-6 means no clamp.
+int glm53_swiglu(const float* gate, const float* up, float* out, uint32_t count,
                  float limit, hipStream_t stream);
 
-// out[dim] = shared[dim] + sum_s weights[s] * y[s, dim].
+// out [n][dim] = shared + sum_s weights[s] * y[s] for y [n][k][dim],
+// weights [n][k]; shared [n][dim] may be null.
 int glm53_moe_combine(const float* y, const float* weights, const float* shared,
-                      float* out, uint32_t k, uint32_t dim, hipStream_t stream);
+                      float* out, uint32_t k, uint32_t dim, uint32_t n,
+                      hipStream_t stream);
 
 }  // extern "C"
 

@@ -1,7 +1,8 @@
-// Runs a prompt through the GLM-5.3 Flash decoder one token at a time and
-// greedy-decodes a continuation.
+// Runs a prompt through the GLM-5.3 Flash decoder, one token at a time or
+// in chunks of --chunk tokens, and greedy-decodes a continuation.
 //
 //   glm53_decode_probe MODEL.gguf "prompt" [--generate N] [--tap]
+//                      [--chunk N] [--context N]
 //                      [--tokens FILE] [--dump DIR [--dump-regex RE]]
 //
 // --tokens reads the prompt ids (one per line) instead of encoding PROMPT.
@@ -46,6 +47,8 @@ int main(int argc, char** argv) {
     return 2;
   }
   int generate = 16;
+  int chunk = 1;
+  int context = 4096;
   bool tap = false;
   const char* tokens_file = nullptr;
   std::string dump_dir;
@@ -53,6 +56,10 @@ int main(int argc, char** argv) {
   for (int i = 3; i < argc; ++i) {
     if (std::strcmp(argv[i], "--generate") == 0 && i + 1 < argc) {
       generate = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) {
+      chunk = std::max(1, std::atoi(argv[++i]));
+    } else if (std::strcmp(argv[i], "--context") == 0 && i + 1 < argc) {
+      context = std::atoi(argv[++i]);
     } else if (std::strcmp(argv[i], "--tap") == 0) {
       tap = true;
     } else if (std::strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) {
@@ -71,7 +78,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "load failed: %s\n", error.c_str());
     return 1;
   }
-  auto dec = Decoder::Create(*model, 4096, &error);
+  auto dec = Decoder::Create(*model, static_cast<std::uint32_t>(context),
+                             &error, static_cast<std::uint32_t>(chunk));
   if (!dec) {
     std::fprintf(stderr, "decoder failed: %s\n", error.c_str());
     return 1;
@@ -133,9 +141,11 @@ int main(int argc, char** argv) {
         std::max_element(logits.begin(), logits.end()) - logits.begin());
   };
   const auto t0 = std::chrono::steady_clock::now();
-  for (auto t : prompt) {
-    if (!dec->Step(t, &error)) {
-      std::fprintf(stderr, "step failed: %s\n", error.c_str());
+  dec->set_all_logits(!dump_dir.empty());
+  for (std::size_t at = 0; at < prompt.size(); at += chunk) {
+    const std::size_t n = std::min<std::size_t>(chunk, prompt.size() - at);
+    if (!dec->Prefill(prompt.data() + at, n, &error)) {
+      std::fprintf(stderr, "prefill failed: %s\n", error.c_str());
       return 1;
     }
     if (!dump_dir.empty()) {
@@ -155,6 +165,9 @@ int main(int argc, char** argv) {
   dec->set_tap(nullptr);
   if (!dec->Logits(&logits, &error))
     return 1;
+  logits.erase(logits.begin(),
+               logits.end() - model->config().n_vocab);  // the last row
+  dec->set_all_logits(false);
 
   if (tap) {
     for (const auto& key : order) {
