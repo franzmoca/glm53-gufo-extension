@@ -69,6 +69,8 @@ gufo_extension_target(
     runtime/glm53_decode.cpp
     kernels/rocm/glm53_ops.hip.cpp
     kernels/rocm/glm53_dense_f16.hip.cpp
+    kernels/rocm/glm53_expert_gemv.hip.cpp
+    kernels/rocm/glm53_gemv.hip.cpp
     kernels/rocm/glm53_kda_wmma.hip.cpp
     kernels/rocm/glm53_mla_wmma.hip.cpp
     kernels/rocm/glm53_routed_f16.hip.cpp
@@ -83,10 +85,17 @@ if(TARGET gufo_glm53flash_hip)
   set_source_files_properties(
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_ops.hip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_dense_f16.hip.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_expert_gemv.hip.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_gemv.hip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_kda_wmma.hip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_mla_wmma.hip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_routed_f16.hip.cpp
     TARGET_DIRECTORY gufo_glm53flash_hip PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_expert_gemv.hip.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_gemv.hip.cpp
+    TARGET_DIRECTORY gufo_glm53flash_hip PROPERTIES
+    COMPILE_OPTIONS "-ffast-math;-fno-finite-math-only")
   set_source_files_properties(
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_kda_wmma.hip.cpp
     TARGET_DIRECTORY gufo_glm53flash_hip PROPERTIES

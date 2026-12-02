@@ -25,7 +25,7 @@ constexpr uint32_t kLatent = 512;
 bool CheckCase(uint32_t n, uint32_t cache_rows, uint32_t max_cells,
                const std::vector<uint32_t>& h_ncells,
                const std::vector<int32_t>& h_cells, float scale,
-               float max_rel_tol) {
+               float max_rel_tol, uint32_t splits = 0) {
   std::mt19937 rng(42 + n * 13 + max_cells);
   std::normal_distribution<float> dist(0.0F, 0.25F);
 
@@ -54,8 +54,12 @@ bool CheckCase(uint32_t n, uint32_t cache_rows, uint32_t max_cells,
   (void)hipMalloc(&d_cache_f16, h_cache.size() * sizeof(uint16_t));
   (void)hipMalloc(&d_cells, h_cells.size() * sizeof(int32_t));
   (void)hipMalloc(&d_ncells, h_ncells.size() * sizeof(uint32_t));
-  (void)hipMalloc(&d_scores,
-                  static_cast<size_t>(n) * kHeads * max_cells * sizeof(float));
+  const size_t scores_floats = std::max<size_t>(
+      static_cast<size_t>(n) * kHeads * max_cells,
+      splits > 0 ? static_cast<size_t>(
+                       glm53_mla_attn_wmma_splitk_scratch_floats(n, splits))
+                 : 0);
+  (void)hipMalloc(&d_scores, scores_floats * sizeof(float));
   (void)hipMalloc(&d_out_ref, o_bytes);
   (void)hipMalloc(&d_out_wmma, o_bytes);
 
@@ -70,7 +74,12 @@ bool CheckCase(uint32_t n, uint32_t cache_rows, uint32_t max_cells,
   // Reference: n == 1 path per query or tiled FP32 path.
   int rc = glm53_mla_attn(d_q, d_cache, d_cells, d_ncells, max_cells, scale,
                           d_scores, d_out_ref, kHeads, n, stream);
-  int rc2 = glm53_mla_attn_wmma(d_q, d_cache_f16, d_cells, d_ncells, max_cells,
+  int rc2 =
+      splits > 0
+          ? glm53_mla_attn_wmma_splitk(d_q, d_cache_f16, d_cells, d_ncells,
+                                       max_cells, scale, d_out_wmma, d_scores,
+                                       kHeads, n, splits, stream)
+          : glm53_mla_attn_wmma(d_q, d_cache_f16, d_cells, d_ncells, max_cells,
                                 scale, d_out_wmma, kHeads, n, stream);
   (void)hipStreamSynchronize(stream);
 
@@ -224,6 +233,26 @@ int main() {
             static_cast<int32_t>((t * 17 + c * 3) % 4096);
     }
     ok = ok && CheckCase(n, 4096, max_c, ncells, cells, scale, 2e-3F);
+  }
+
+  // Case 4: split-K decode (n=1, nv=7 and nv=2051) and verify (n=3, nv=2051).
+  ok = ok && CheckCase(1, 16, 16, {7},
+                       {0, 2, 4, 6, 8, 10, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+                       scale, 2e-3F, 16);
+  {
+    const uint32_t max_c = 2052;
+    std::vector<int32_t> cells(3 * max_c, 0);
+    for (uint32_t t = 0; t < 3; ++t) {
+      for (uint32_t c = 0; c < 2051; ++c)
+        cells[static_cast<size_t>(t) * max_c + c] =
+            static_cast<int32_t>((t * 17 + c * 3) % 4096);
+    }
+    ok = ok &&
+         CheckCase(1, 4096, max_c, {2051},
+                   std::vector<int32_t>(cells.begin(), cells.begin() + max_c),
+                   scale, 2e-3F, 16);
+    ok = ok &&
+         CheckCase(3, 4096, max_c, {2048, 2050, 2051}, cells, scale, 2e-3F, 16);
   }
 
   if (std::getenv("GLM53_MLA_BENCH") != nullptr)

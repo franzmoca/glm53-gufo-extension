@@ -57,13 +57,16 @@ __device__ __forceinline__ h16 MakeH16(uint4 a, uint4 b) {
   return f;
 }
 
+template<bool kSplitK>
 __global__ void __launch_bounds__(512)
     __attribute__((amdgpu_waves_per_eu(1, 4)))
     MlaAttnWmmaKernel(const float* __restrict__ q_all,
                       const _Float16* __restrict__ cache,
                       const int32_t* __restrict__ cells_all,
                       const uint32_t* __restrict__ n_cells, uint32_t max_cells,
-                      float scale, float* __restrict__ out_all) {
+                      float scale, float* __restrict__ out_all,
+                      float* __restrict__ part_m, float* __restrict__ part_l,
+                      uint32_t splits) {
   __shared__ __attribute__((aligned(16))) char Kn[16 * kKPitch];
   __shared__ __attribute__((aligned(16))) char Vt[kLatent * kVPitch];
   __shared__ __attribute__((aligned(16))) float Sp[4 * 4 * 16 * 16];
@@ -77,10 +80,32 @@ __global__ void __launch_bounds__(512)
   const int qq = w >> 2;
 
   const uint32_t t = blockIdx.x;
+  const int sp = kSplitK ? static_cast<int>(blockIdx.y) : 0;
   const int32_t* cells = cells_all + static_cast<size_t>(t) * max_cells;
   const int nv = static_cast<int>(n_cells[t]);
-  const int ntiles = (nv + 15) >> 4;
+  const int total_tiles = (nv + 15) >> 4;
   const int head = mt * 16 + n_lane;
+  int tau_begin = 0;
+  int tau_end = total_tiles;
+  if constexpr (kSplitK) {
+    const int s_int = static_cast<int>(splits);
+    const int per_split = (total_tiles + s_int - 1) / s_int;
+    tau_begin = sp * per_split;
+    tau_end = tau_begin + per_split;
+    if (tau_end > total_tiles)
+      tau_end = total_tiles;
+    if (tau_begin >= tau_end) {
+      if (qq == 0 && hh == 0) {
+        const size_t idx =
+            (static_cast<size_t>(t) * splits + static_cast<size_t>(sp)) *
+                kHeads +
+            head;
+        part_m[idx] = -1e30F;
+        part_l[idx] = 0.0F;
+      }
+      return;
+    }
+  }
   const float* qp =
       q_all + (static_cast<size_t>(t) * kHeads + head) * kLatent + 128 * qq;
 
@@ -149,8 +174,8 @@ __global__ void __launch_bounds__(512)
     }
   };
 
-  if (ntiles > 0) {
-    gload(0);
+  if (tau_begin < tau_end) {
+    gload(tau_begin);
     wK();
   }
   __syncthreads();
@@ -158,8 +183,8 @@ __global__ void __launch_bounds__(512)
   const char* kb = Kn + n_lane * kKPitch + 2 * 128 * qq;
   float* spw = Sp + ((mt * 4 + qq) * 16 + hh) * 16 + n_lane;
 
-  for (int tau = 0; tau < ntiles; ++tau) {
-    const bool more = tau + 1 < ntiles;
+  for (int tau = tau_begin; tau < tau_end; ++tau) {
+    const bool more = tau + 1 < tau_end;
     wV();
     if (more)
       gload(tau + 1);
@@ -268,16 +293,63 @@ __global__ void __launch_bounds__(512)
   }
 
   ls += PermF(ls);
-  const float inv = 1.0F / fmaxf(ls, 1e-30F);
-  float* op =
-      out_all + (static_cast<size_t>(t) * kHeads + head) * kLatent + 128 * qq;
+  if constexpr (kSplitK) {
+    const size_t slot =
+        static_cast<size_t>(t) * splits + static_cast<size_t>(sp);
+    float* op = out_all + (slot * kHeads + head) * kLatent + 128 * qq;
 #pragma unroll
-  for (int tt = 0; tt < 8; ++tt) {
+    for (int tt = 0; tt < 8; ++tt) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      op[16 * tt + 2 * i + hh] = acc[tt][i] * inv;
+      for (int i = 0; i < 8; ++i) {
+        op[16 * tt + 2 * i + hh] = acc[tt][i];
+      }
+    }
+    if (qq == 0 && hh == 0) {
+      part_m[slot * kHeads + head] = m;
+      part_l[slot * kHeads + head] = ls;
+    }
+  } else {
+    const float inv = 1.0F / fmaxf(ls, 1e-30F);
+    float* op =
+        out_all + (static_cast<size_t>(t) * kHeads + head) * kLatent + 128 * qq;
+#pragma unroll
+    for (int tt = 0; tt < 8; ++tt) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        op[16 * tt + 2 * i + hh] = acc[tt][i] * inv;
+      }
     }
   }
+}
+
+__global__ void MlaAttnSplitReduceKernel(const float* __restrict__ part_o,
+                                         const float* __restrict__ part_m,
+                                         const float* __restrict__ part_l,
+                                         float* __restrict__ out_all,
+                                         uint32_t splits) {
+  const uint32_t h = blockIdx.x;
+  const uint32_t t = blockIdx.y;
+  const uint32_t d = threadIdx.x;
+  const size_t base = static_cast<size_t>(t) * splits;
+  float m_max = -1e30F;
+  for (uint32_t s = 0; s < splits; ++s) {
+    const float ms = part_m[(base + s) * kHeads + h];
+    if (ms > m_max)
+      m_max = ms;
+  }
+  float l_tot = 0.0F;
+  float acc = 0.0F;
+  for (uint32_t s = 0; s < splits; ++s) {
+    const size_t idx = (base + s) * kHeads + h;
+    const float ls = part_l[idx];
+    if (ls > 0.0F) {
+      const float w = __builtin_amdgcn_exp2f(part_m[idx] - m_max);
+      l_tot += w * ls;
+      acc += w * part_o[idx * kLatent + d];
+    }
+  }
+  out_all[(static_cast<size_t>(t) * kHeads + h) * kLatent + d] =
+      acc / fmaxf(l_tot, 1e-30F);
 }
 
 }  // namespace
@@ -291,8 +363,35 @@ extern "C" int glm53_mla_attn_wmma(const float* q, const uint16_t* cache_f16,
     return 0;
   if (heads != kHeads)
     return 1;
-  MlaAttnWmmaKernel<<<n, 512, 0, stream>>>(
+  MlaAttnWmmaKernel<false><<<n, 512, 0, stream>>>(
       q, reinterpret_cast<const _Float16*>(cache_f16), cells, n_cells,
-      max_cells, scale, out);
+      max_cells, scale, out, nullptr, nullptr, 1);
+  return hipGetLastError() == hipSuccess ? 0 : 1;
+}
+
+extern "C" uint64_t glm53_mla_attn_wmma_splitk_scratch_floats(uint32_t n,
+                                                              uint32_t splits) {
+  const uint64_t slots = static_cast<uint64_t>(n) * splits * kHeads;
+  return slots * (kLatent + 2);
+}
+
+extern "C" int glm53_mla_attn_wmma_splitk(
+    const float* q, const uint16_t* cache_f16, const int32_t* cells,
+    const uint32_t* n_cells, uint32_t max_cells, float scale, float* out,
+    float* scratch, uint32_t heads, uint32_t n, uint32_t splits,
+    hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  if (heads != kHeads || splits == 0 || scratch == nullptr)
+    return 1;
+  const size_t slots = static_cast<size_t>(n) * splits * kHeads;
+  float* part_o = scratch;
+  float* part_m = part_o + slots * kLatent;
+  float* part_l = part_m + slots;
+  MlaAttnWmmaKernel<true><<<dim3(n, splits), 512, 0, stream>>>(
+      q, reinterpret_cast<const _Float16*>(cache_f16), cells, n_cells,
+      max_cells, scale, part_o, part_m, part_l, splits);
+  MlaAttnSplitReduceKernel<<<dim3(kHeads, n), kLatent, 0, stream>>>(
+      part_o, part_m, part_l, out, splits);
   return hipGetLastError() == hipSuccess ? 0 : 1;
 }

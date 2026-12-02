@@ -58,6 +58,7 @@ struct DecoderScratch {
   std::uint16_t *x_half = nullptr, *mid_half = nullptr;
   std::int32_t *plan_rows = nullptr, *plan_bounds = nullptr;
   std::int32_t* plan_tiles = nullptr;
+  std::int32_t* expert_plan = nullptr;
   float* ones = nullptr;
 
   // Verify / MTP scratch (allocated when enable_verify is true).
@@ -243,6 +244,7 @@ private:
   std::uint16_t *x_half_ = nullptr, *mid_half_ = nullptr;
   std::int32_t *plan_rows_ = nullptr, *plan_bounds_ = nullptr;
   std::int32_t* plan_tiles_ = nullptr;
+  std::int32_t* expert_plan_ = nullptr;
   float* ones_ = nullptr;  // unit combine weights, max_chunk_ * k
   std::vector<float> embed_host_;
   std::vector<std::int32_t> ids_host_;

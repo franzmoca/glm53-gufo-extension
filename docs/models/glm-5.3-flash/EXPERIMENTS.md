@@ -127,3 +127,26 @@ FP64 oracle gate on 2,820 markdown tokens (`compare_dump.py --split 2051`):
    - `gufo bench -p 2048 -n 128 -d 0` (`UD-Q2_K_XL` resident):
      - AR (`--speculative off`): `pp2048` **506.5 tok/s**, `tg128` **15.63 tok/s** (up from 13.87 tok/s)
      - MTP (`--speculative mtp`, 2 drafts): `pp2048` **453.5 tok/s**, `tg128` **35.74 tok/s** (2.29× AR)
+
+## E6: FP32-activation decode GEMVs and split-K WMMA MLA decode
+
+1. **Dense & routed-expert decode GEMVs (`glm53_gemv.hip.cpp`, `glm53_expert_gemv.hip.cpp`, `glm53_gemv_tasks.hpp`)**:
+   - Ported `ds41-gufo-extension`'s `gfx1151` FP32-activation GEMVs for `n <= 8`
+     (`Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` dense + paired Q/K + fused dense/shared
+     SwiGLU; `Q2_K`, `Q4_K`, `IQ2_XS`, `IQ3_XXS` routed experts with fused
+     gate+up+SwiGLU and device-planned grouped verify).
+   - Eliminates `quantize_q8_1` overhead in decode and verify while keeping
+     FP32 activation precision (`t128` vs FP64 oracle: `n = 1` mean KL **0.0416**,
+     `pos0` KL **1e-6**; `n = 3` mean KL **0.0416**, `pos0` KL **1e-6**, vs
+     prefill `wmma_long` mean KL **0.0398**, `pos0` KL **4.4e-5**).
+   - `gufo bench -p 2048 -n 128 -d 0` after GEMVs: AR `tg128` **15.63 → 17.19 tok/s**,
+     MTP `tg128` **35.74 → 41.48 tok/s**.
+2. **Split-K WMMA FP16 MLA decode (`glm53_mla_attn_wmma_splitk` in `glm53_mla_wmma.hip.cpp`)**:
+   - Splits each decode/verify query's attended cells across 16 workgroups
+     (all 64 heads together, reading the FP16 latent cache once instead of
+     128× in FP32) followed by a 64-block log-sum-exp combine.
+   - Unit test (`tests/mla_wmma_test.cpp`): `rel = 2.6e-4`, `max_abs = 6.4e-6`
+     at `n = 1` and `n = 3` (2,051 cells) vs FP32 reference.
+   - `gufo bench -p 2048 -n 128 -d 0` after split-K MLA:
+     - AR (`--speculative none`): `pp2048` **503.8 tok/s**, `tg128` **19.09 tok/s** (+37.6% over 13.87 baseline)
+     - MTP (`--speculative mtp`, 2 drafts): `pp2048` **451.9 tok/s**, `tg128` **55.34 tok/s** (2.90× AR)

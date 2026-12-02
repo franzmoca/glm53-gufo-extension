@@ -9,6 +9,7 @@
 #include <string>
 
 #include "glm53_dense_f16.h"
+#include "glm53_gemv.h"
 #include "glm53_kda_wmma.h"
 #include "glm53_mla_wmma.h"
 #include "glm53_mmq.h"
@@ -93,10 +94,13 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
   s->qabs = s->Alloc(T * heads * lat);
   s->kv = s->Alloc(T * lat);
   // Attended cells per query: top pools + at most kpool - 1 tail cells.
-  // scores is used by the exact n <= kVerifyMax decode/verify kernel.
+  // scores holds either exact FP32 scores or split-K WMMA partial buffers.
   s->max_cells = c.indexer_top_k + c.indexer_kpool;
-  s->scores =
-      s->Alloc(static_cast<std::size_t>(kVerifyMax) * heads * s->max_cells);
+  const std::size_t scores_floats = std::max<std::size_t>(
+      static_cast<std::size_t>(kVerifyMax) * heads * s->max_cells,
+      static_cast<std::size_t>(
+          glm53_mla_attn_wmma_splitk_scratch_floats(kVerifyMax, 16)));
+  s->scores = s->Alloc(scores_floats);
   s->ik = s->Alloc(T * ih);
   s->iq = s->Alloc(T * c.indexer_n_head * ih);
   s->iw = s->Alloc(T * c.indexer_n_head);
@@ -125,6 +129,10 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
   s->plan_bounds = reinterpret_cast<std::int32_t*>(s->Alloc(c.n_expert + 1));
   s->plan_tiles =
       reinterpret_cast<std::int32_t*>(s->Alloc(slots / 64 + c.n_expert));
+  const std::size_t verify_slots =
+      static_cast<std::size_t>(kVerifyMax) * c.n_expert_used;
+  s->expert_plan = reinterpret_cast<std::int32_t*>(
+      s->Alloc(GLM53_EXPERT_PLAN_INTS(verify_slots)));
   s->ones = s->Alloc(slots);
   if (s->ones != nullptr) {
     const std::vector<float> ones(slots, 1.0F);
@@ -297,6 +305,7 @@ std::unique_ptr<Decoder> Decoder::Create(
   d->plan_rows_ = s.plan_rows;
   d->plan_bounds_ = s.plan_bounds;
   d->plan_tiles_ = s.plan_tiles;
+  d->expert_plan_ = s.expert_plan;
   d->ones_ = s.ones;
   d->embed_host_.resize(T * dm);
   if (d->failed_) {
@@ -322,13 +331,24 @@ static bool DenseF16(int type, std::uint32_t M, std::uint32_t K) {
          K % 256 == 0;
 }
 
-// y [n_][M] = x [n_][K] W^T. One token keeps the mmvq path.
+static bool GemvDenseType(int type) {
+  return type == 8 || type == 12 || type == 13 || type == 14;
+}
+
+static bool GemvExpertType(int type) {
+  return type == 10 || type == 12 || type == 16 || type == 17 || type == 18 ||
+         type == 19 || type == 22 || type == 29;
+}
+
+// y [n_][M] = x [n_][K] W^T.
 bool Decoder::Matvec(const DeviceTensor& w, const float* x, float* y) {
   const auto K = static_cast<std::uint32_t>(w.dims[0]);
   const auto M = static_cast<std::uint32_t>(w.dims[1]);
   int status = 0;
   if (w.type == kTypeF32 || (w.type == kTypeQ8_0 && K % 256 != 0)) {
     status = glm53_matvec_small(w.type, w.ptr, x, y, M, K, n_, stream_);
+  } else if (n_ <= kVerifyMax && GemvDenseType(w.type) && K % 256 == 0) {
+    status = glm53_gemv(w.type, w.ptr, x, y, M, K, 0, 0, n_, K, M, stream_);
   } else if (n_ <= kVerifyMax) {
     status = glm53_mmq_dense_vec_typed(w.type, w.ptr, x, y, static_cast<int>(M),
                                        static_cast<int>(n_),
@@ -429,7 +449,13 @@ bool Decoder::Grouped(const DeviceTensor& w, const float* x, float* y, int M,
                       int K, int groups) {
   const int n = static_cast<int>(n_);
   int status = 0;
-  if (n_ <= kVerifyMax) {
+  if (n_ <= kVerifyMax && GemvDenseType(w.type) && K % 256 == 0) {
+    status = glm53_gemv(
+        w.type, w.ptr, x, y, static_cast<std::uint32_t>(groups * M),
+        static_cast<std::uint32_t>(K), static_cast<std::uint32_t>(M), 0, n_,
+        static_cast<std::uint64_t>(groups) * static_cast<std::uint64_t>(K),
+        static_cast<std::uint32_t>(groups * M), stream_);
+  } else if (n_ <= kVerifyMax) {
     status = glm53_mmq_grouped_vec_typed(w.type, w.ptr, x, y, M, n, K, groups,
                                          stream_);
   } else if (DenseF16(w.type, static_cast<std::uint32_t>(M),
@@ -489,7 +515,11 @@ bool Decoder::Kda(const LayerWeights& L, std::uint32_t slot, int il) {
   const std::size_t conv_snap_stride =
       static_cast<std::size_t>(kVerifyMax - 1) * 3 * di;
   bool ok =
-      Matvec(L.attn_q, xn_, q_) && Matvec(L.attn_k, xn_, k_) &&
+      (n_ <= kVerifyMax && L.attn_q.type == L.attn_k.type &&
+               GemvDenseType(L.attn_q.type) && c.d_model % 256 == 0
+           ? glm53_gemv_pair(L.attn_q.type, L.attn_q.ptr, q_, di, L.attn_k.ptr,
+                             k_, di, xn_, c.d_model, 0, n_, stream_) == 0
+           : Matvec(L.attn_q, xn_, q_) && Matvec(L.attn_k, xn_, k_)) &&
       Matvec(L.attn_v, xn_, v_) &&
       (snap ? glm53_conv_snap(q_, conv, conv_snap, F32(L.conv_q), qc_, di, n_,
                               stream_) == 0
@@ -628,15 +658,19 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
   Emit("q_absorbed", il, qabs_, static_cast<std::size_t>(c.n_head) * lat);
   ok = ok && Indexer(L, slot, il);
   const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
-  ok =
-      ok &&
-      (n_ > kVerifyMax && c.n_head == 64
-           ? glm53_mla_attn_wmma(qabs_, cache_f16, cells_, n_cells_, max_cells_,
-                                 scale, lat_, c.n_head, n_, stream_) == 0
-           : glm53_mla_attn(qabs_, cache, cells_, n_cells_, max_cells_, scale,
-                            scores_, lat_, c.n_head, n_, stream_) == 0) &&
-      Grouped(L.attn_v_b, lat_, vout_, static_cast<int>(hd),
-              static_cast<int>(lat), static_cast<int>(c.n_head));
+  ok = ok &&
+       (c.n_head == 64
+            ? (n_ > kVerifyMax
+                   ? glm53_mla_attn_wmma(qabs_, cache_f16, cells_, n_cells_,
+                                         max_cells_, scale, lat_, c.n_head, n_,
+                                         stream_) == 0
+                   : glm53_mla_attn_wmma_splitk(
+                         qabs_, cache_f16, cells_, n_cells_, max_cells_, scale,
+                         lat_, scores_, c.n_head, n_, 16, stream_) == 0)
+            : glm53_mla_attn(qabs_, cache, cells_, n_cells_, max_cells_, scale,
+                             scores_, lat_, c.n_head, n_, stream_) == 0) &&
+       Grouped(L.attn_v_b, lat_, vout_, static_cast<int>(hd),
+               static_cast<int>(lat), static_cast<int>(c.n_head));
   Emit("kqv_out", il, vout_, static_cast<std::size_t>(c.n_head) * hd);
   ok = ok && Matvec(L.attn_output, vout_, out_);
   Emit("attn_out", il, out_, c.d_model);
@@ -650,9 +684,17 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
   const std::uint32_t dm = c.d_model;
   if (L.is_dense_ffn) {
     const std::uint32_t ff = c.d_ff;
+    const bool fused_dense = n_ <= kVerifyMax &&
+                             L.ffn_gate.type == L.ffn_up.type &&
+                             GemvDenseType(L.ffn_gate.type) && dm % 256 == 0;
     const bool ok =
-        Matvec(L.ffn_gate, xn_, gate_) && Matvec(L.ffn_up, xn_, up_) &&
-        glm53_swiglu(gate_, up_, act_, ff * n_, L.clamp_shexp, stream_) == 0 &&
+        (fused_dense
+             ? glm53_gemv_swiglu(L.ffn_gate.type, L.ffn_gate.ptr, L.ffn_up.ptr,
+                                 xn_, act_, ff, dm, L.clamp_shexp, 0, n_,
+                                 stream_) == 0
+             : Matvec(L.ffn_gate, xn_, gate_) && Matvec(L.ffn_up, xn_, up_) &&
+                   glm53_swiglu(gate_, up_, act_, ff * n_, L.clamp_shexp,
+                                stream_) == 0) &&
         Matvec(L.ffn_down, act_, out_);
     Emit("ffn_out", il, out_, dm);
     return ok;
@@ -666,10 +708,49 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
             glm53_moe_route(router_, F32(L.exp_probs_b), ids_, weights_,
                             c.n_expert, k, c.expert_weights_norm ? 1 : 0,
                             c.expert_weights_scale, n_, stream_) == 0;
-  // The y_ rows' weights for the combine: the FP16 pair applies them itself.
+  // The y_ rows' weights for the combine: fused gate/up kernels apply them.
   const float* combine_w = weights_;
   if (ok && n_ > kVerifyMax && RoutedF16Pair(L)) {
     ok = RoutedF16(L);
+    combine_w = ones_;
+  } else if (ok && n_ <= kVerifyMax &&
+             L.ffn_gate_exps.type == L.ffn_up_exps.type &&
+             GemvExpertType(L.ffn_gate_exps.type) && dm % 256 == 0 &&
+             n_ * k <= GLM53_EXPERT_PLAN_SLOTS) {
+    const std::uint32_t slots = n_ * k;
+    const std::uint64_t gate_bytes = L.ffn_gate_exps.bytes / c.n_expert;
+    const std::uint64_t down_bytes = L.ffn_down_exps.bytes / c.n_expert;
+    const bool down_gemv =
+        GemvExpertType(L.ffn_down_exps.type) && c.d_ff_exp % 256 == 0;
+    if (n_ == 1) {
+      ok = glm53_gemv_experts_swiglu(
+               L.ffn_gate_exps.type, L.ffn_gate_exps.ptr, L.ffn_up_exps.ptr,
+               gate_bytes, ids_, slots, xn_, dm, k, weights_, L.clamp_exp, act_,
+               c.d_ff_exp, dm, nullptr, nullptr, 1, stream_) == 0;
+      if (ok && down_gemv) {
+        ok = glm53_gemv_experts(L.ffn_down_exps.type, L.ffn_down_exps.ptr,
+                                down_bytes, ids_, slots, act_, c.d_ff_exp, 1,
+                                y_, dm, c.d_ff_exp, nullptr, 1, stream_) == 0;
+      } else if (ok) {
+        ok = Routed(L.ffn_down_exps, act_, ids_, y_, idm, fe,
+                    static_cast<int>(slots), 1);
+      }
+    } else {
+      ok = glm53_expert_plan(ids_, slots, expert_plan_, stream_) == 0 &&
+           glm53_gemv_experts_grouped(
+               L.ffn_gate_exps.type, L.ffn_gate_exps.ptr, L.ffn_up_exps.ptr,
+               weights_, L.clamp_exp, gate_bytes, expert_plan_, slots, n_, xn_,
+               dm, k, act_, c.d_ff_exp, dm, nullptr, nullptr, 1, stream_) == 0;
+      if (ok && down_gemv) {
+        ok = glm53_gemv_experts_grouped(
+                 L.ffn_down_exps.type, L.ffn_down_exps.ptr, nullptr, nullptr,
+                 0.0F, down_bytes, expert_plan_, slots, n_, act_, c.d_ff_exp, 1,
+                 y_, dm, c.d_ff_exp, nullptr, nullptr, 1, stream_) == 0;
+      } else if (ok) {
+        ok = Routed(L.ffn_down_exps, act_, ids_, y_, idm, fe,
+                    static_cast<int>(slots), 1);
+      }
+    }
     combine_w = ones_;
   } else {
     ok = ok && (n_ <= kVerifyMax || BoundRoutedGrid()) &&
@@ -685,11 +766,19 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
                                  stream_) == 0;
     Emit("ffn_moe_out", il, out_, dm);
   }
-  ok = ok && Matvec(L.ffn_gate_shexp, xn_, gate_) &&
-       Matvec(L.ffn_up_shexp, xn_, up_) &&
-       glm53_swiglu(gate_, up_, act_, c.d_ff_shexp * n_, L.clamp_shexp,
-                    stream_) == 0 &&
-       Matvec(L.ffn_down_shexp, act_, shared_);
+  const bool fused_sh = n_ <= kVerifyMax &&
+                        L.ffn_gate_shexp.type == L.ffn_up_shexp.type &&
+                        GemvDenseType(L.ffn_gate_shexp.type) && dm % 256 == 0;
+  ok =
+      ok &&
+      (fused_sh ? glm53_gemv_swiglu(L.ffn_gate_shexp.type, L.ffn_gate_shexp.ptr,
+                                    L.ffn_up_shexp.ptr, xn_, act_, c.d_ff_shexp,
+                                    dm, L.clamp_shexp, 0, n_, stream_) == 0
+                : Matvec(L.ffn_gate_shexp, xn_, gate_) &&
+                      Matvec(L.ffn_up_shexp, xn_, up_) &&
+                      glm53_swiglu(gate_, up_, act_, c.d_ff_shexp * n_,
+                                   L.clamp_shexp, stream_) == 0) &&
+      Matvec(L.ffn_down_shexp, act_, shared_);
   Emit("ffn_shexp", il, shared_, dm);
   ok = ok &&
        glm53_moe_combine(y_, combine_w, shared_, out_, k, dm, n_, stream_) == 0;
