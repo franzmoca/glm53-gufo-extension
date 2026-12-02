@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "name": "glm53flash",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.43",
+  "entry": "glm53flash_register",
+  "registration_target": "gufo_glm53flash",
+  "depends": [],
+  "platforms": [
+    "linux"
+  ],
+  "packages": [
+    {
+      "name": "icu-uc",
+      "pkg_config": "icu-uc"
+    }
+  ],
+  "providers": [
+    {
+      "id": "glm53",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:glm5-next"
+      ],
+      "model_ids": [
+        "GLM 5.3 Flash"
+      ],
+      "target": "gufo_glm53flash",
+      "entry": "glm53flash_provider_register"
+    }
+  ],
+  "options": [],
+  "targets": {
+    "gufo_glm53flash": {
+      "requires": []
+    },
+    "glm53flash_tokenize_probe": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "glm53flash_chat_template_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    }
+  },
+  "licenses": [
+    "LICENSE",
+    "LICENSES/gufo.txt"
+  ]
+}

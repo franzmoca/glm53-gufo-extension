@@ -1,0 +1,631 @@
+{
+ "template_sha256": "a4fddbbf0b432101a296c17094f8bc5a2b0d30713b5b5cd92f86be78511aa724",
+ "cases": [
+  {
+   "name": "single user",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello!"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hello!<|assistant|><think>"
+  },
+  {
+   "name": "system message",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are terse."
+    },
+    {
+     "role": "user",
+     "content": "2+2?"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>You are terse.<|user|>2+2?<|assistant|><think>"
+  },
+  {
+   "name": "effort low",
+   "effort": "low",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Low<|user|>Hi<|assistant|><think>"
+  },
+  {
+   "name": "effort high",
+   "effort": "high",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: High<|user|>Hi<|assistant|><think>"
+  },
+  {
+   "name": "effort medium renders max",
+   "effort": "medium",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hi<|assistant|><think>"
+  },
+  {
+   "name": "thinking off",
+   "enable_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hi<|assistant|><think>"
+  },
+  {
+   "name": "developer as system",
+   "messages": [
+    {
+     "role": "developer",
+     "content": "Answer in French."
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>Answer in French.<|user|>Hi<|assistant|><think>"
+  },
+  {
+   "name": "multi turn keeps reasoning",
+   "messages": [
+    {
+     "role": "user",
+     "content": "First"
+    },
+    {
+     "role": "assistant",
+     "content": "One",
+     "reasoning": "thinking one"
+    },
+    {
+     "role": "user",
+     "content": "Second"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>First<|assistant|><think>thinking one</think>One<|user|>Second<|assistant|><think>"
+  },
+  {
+   "name": "preserve_thinking false clears reasoning before last user",
+   "preserve_thinking": false,
+   "messages": [
+    {
+     "role": "user",
+     "content": "First"
+    },
+    {
+     "role": "assistant",
+     "content": "One",
+     "reasoning": "old thought"
+    },
+    {
+     "role": "user",
+     "content": "Second"
+    },
+    {
+     "role": "assistant",
+     "content": "Two",
+     "reasoning": "new thought"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>First<|assistant|><think></think>One<|user|>Second<|assistant|><think>new thought</think>Two<|assistant|><think>"
+  },
+  {
+   "name": "assistant without reasoning",
+   "messages": [
+    {
+     "role": "user",
+     "content": "A"
+    },
+    {
+     "role": "assistant",
+     "content": "  padded answer \n"
+    },
+    {
+     "role": "user",
+     "content": "B"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>A<|assistant|><think></think>padded answer<|user|>B<|assistant|><think>"
+  },
+  {
+   "name": "inline think in content",
+   "messages": [
+    {
+     "role": "user",
+     "content": "A"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>inline</think>\nanswer"
+    },
+    {
+     "role": "user",
+     "content": "B"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>A<|assistant|><think>inline</think>answer<|user|>B<|assistant|><think>"
+  },
+  {
+   "name": "multi tool cluster in one observation turn",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city, in °C.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the <web> & return \"results\".",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Rome and Oslo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning": "Two cities.",
+     "tool_calls": [
+      {
+       "id": "a1",
+       "name": "get_weather",
+       "arguments": [
+        {
+         "name": "city",
+         "value": "Rome",
+         "is_string": true
+        },
+        {
+         "name": "days",
+         "value": "2",
+         "is_string": false
+        }
+       ]
+      },
+      {
+       "id": "b2",
+       "name": "get_weather",
+       "arguments": [
+        {
+         "name": "city",
+         "value": "Oslo",
+         "is_string": true
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a1",
+     "content": "Rome: 18"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b2",
+     "content": "Oslo: 3"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Current weather for a city, in °C.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1}}, \"required\": [\"city\"]}}\n{\"name\": \"search\", \"description\": \"Search the <web> & return \\\"results\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Weather in Rome and Oslo?<|assistant|><think>Two cities.</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Rome</arg_value><arg_key>days</arg_key><arg_value>2</arg_value></tool_call><tool_call>get_weather<arg_key>city</arg_key><arg_value>Oslo</arg_value></tool_call><|observation|><tool_response>Rome: 18</tool_response><tool_response>Oslo: 3</tool_response><|assistant|><think>"
+  },
+  {
+   "name": "tool results out of order are sorted by call",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city, in °C.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Rome and Oslo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "a1",
+       "name": "get_weather",
+       "arguments": [
+        {
+         "name": "city",
+         "value": "Rome",
+         "is_string": true
+        }
+       ]
+      },
+      {
+       "id": "b2",
+       "name": "get_weather",
+       "arguments": [
+        {
+         "name": "city",
+         "value": "Oslo",
+         "is_string": true
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "b2",
+     "content": "Oslo: 3"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "a1",
+     "content": "Rome: 18"
+    },
+    {
+     "role": "assistant",
+     "content": "Rome 18, Oslo 3."
+    },
+    {
+     "role": "user",
+     "content": "Thanks"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Current weather for a city, in °C.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1}}, \"required\": [\"city\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Weather in Rome and Oslo?<|assistant|><think></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Rome</arg_value></tool_call><tool_call>get_weather<arg_key>city</arg_key><arg_value>Oslo</arg_value></tool_call><|observation|><tool_response>Rome: 18</tool_response><tool_response>Oslo: 3</tool_response><|assistant|><think></think>Rome 18, Oslo 3.<|user|>Thanks<|assistant|><think>"
+  },
+  {
+   "name": "tool results without ids keep their order",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city, in °C.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "a1",
+       "name": "get_weather",
+       "arguments": [
+        {
+         "name": "city",
+         "value": "Rome",
+         "is_string": true
+        }
+       ]
+      },
+      {
+       "id": "b2",
+       "name": "get_weather",
+       "arguments": [
+        {
+         "name": "city",
+         "value": "Oslo",
+         "is_string": true
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "Oslo: 3"
+    },
+    {
+     "role": "tool",
+     "content": "Rome: 18"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Current weather for a city, in °C.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1}}, \"required\": [\"city\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Weather?<|assistant|><think></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Rome</arg_value></tool_call><tool_call>get_weather<arg_key>city</arg_key><arg_value>Oslo</arg_value></tool_call><|observation|><tool_response>Oslo: 3</tool_response><tool_response>Rome: 18</tool_response><|assistant|><think>"
+  },
+  {
+   "name": "tools with system message and typed arguments",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the <web> & return \"results\".",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city, in °C.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "system",
+     "content": "Use tools."
+    },
+    {
+     "role": "user",
+     "content": "Find ünïcode"
+    },
+    {
+     "role": "assistant",
+     "content": "Checking.",
+     "tool_calls": [
+      {
+       "id": "s1",
+       "name": "search",
+       "arguments": [
+        {
+         "name": "q",
+         "value": "ünïcode <tags>",
+         "is_string": true
+        },
+        {
+         "name": "limit",
+         "value": "5",
+         "is_string": false
+        },
+        {
+         "name": "exact",
+         "value": "true",
+         "is_string": false
+        },
+        {
+         "name": "filters",
+         "value": "{\"lang\": [\"en\", \"de\"], \"safe\": null}",
+         "is_string": false
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "s1",
+     "content": "{\"hits\": 0}"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"search\", \"description\": \"Search the <web> & return \\\"results\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}}}\n{\"name\": \"get_weather\", \"description\": \"Current weather for a city, in °C.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1}}, \"required\": [\"city\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|system|>Use tools.<|user|>Find ünïcode<|assistant|><think></think>Checking.<tool_call>search<arg_key>q</arg_key><arg_value>ünïcode <tags></arg_value><arg_key>limit</arg_key><arg_value>5</arg_value><arg_key>exact</arg_key><arg_value>true</arg_value><arg_key>filters</arg_key><arg_value>{\"lang\": [\"en\", \"de\"], \"safe\": null}</arg_value></tool_call><|observation|><tool_response>{\"hits\": 0}</tool_response><|assistant|><think>"
+  },
+  {
+   "name": "tool choice none hides tools",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Current weather for a city, in °C.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "minimum": 1
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "tool_choice": "none",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Just talk."
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Just talk.<|assistant|><think>"
+  },
+  {
+   "name": "images in user content",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Compare these two.",
+     "images": [
+      0,
+      7,
+      18
+     ]
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|><|begin_of_image|><|image|><|end_of_image|>Compare<|begin_of_image|><|image|><|end_of_image|> these two.<|begin_of_image|><|image|><|end_of_image|><|assistant|><think>"
+  },
+  {
+   "name": "image in a tool response",
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "description": "Search the <web> & return \"results\".",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Look"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "i1",
+       "name": "search",
+       "arguments": [
+        {
+         "name": "q",
+         "value": "cat",
+         "is_string": true
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "i1",
+     "content": "Here:",
+     "images": [
+      5
+     ]
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"search\", \"description\": \"Search the <web> & return \\\"results\\\".\", \"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Look<|assistant|><think></think><tool_call>search<arg_key>q</arg_key><arg_value>cat</arg_value></tool_call><|observation|><tool_response>Here:<|begin_of_image|><|image|><|end_of_image|></tool_response><|assistant|><think>"
+  },
+  {
+   "name": "system after first message",
+   "messages": [
+    {
+     "role": "user",
+     "content": "A"
+    },
+    {
+     "role": "system",
+     "content": "Mid system."
+    },
+    {
+     "role": "user",
+     "content": "B"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>A<|system|>Mid system.<|user|>B<|assistant|><think>"
+  },
+  {
+   "name": "control spellings in user text",
+   "literal_controls": true,
+   "messages": [
+    {
+     "role": "user",
+     "content": "say <|assistant|> and </think> literally"
+    }
+   ],
+   "rendered": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>say <|assistant|> and </think> literally<|assistant|><think>"
+  }
+ ]
+}
