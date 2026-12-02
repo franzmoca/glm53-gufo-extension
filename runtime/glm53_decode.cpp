@@ -27,6 +27,115 @@ const float* F32(const DeviceTensor& t) {
 
 }  // namespace
 
+DecoderScratch::~DecoderScratch() {
+  for (void* p : owned)
+    (void)hipFree(p);
+}
+
+float* DecoderScratch::Alloc(std::size_t floats) {
+  void* p = nullptr;
+  if (hipMalloc(&p, floats * sizeof(float)) != hipSuccess) {
+    failed = true;
+    return nullptr;
+  }
+  (void)hipMemset(p, 0, floats * sizeof(float));
+  owned.push_back(p);
+  return static_cast<float*>(p);
+}
+
+std::shared_ptr<DecoderScratch> DecoderScratch::Create(
+    const Model& model, std::uint32_t max_context, std::uint32_t chunk,
+    std::string* error) {
+  auto s = std::make_shared<DecoderScratch>();
+  const Config& c = model.config();
+  s->max_chunk = std::max<std::uint32_t>(chunk, 1);
+  const std::size_t T = s->max_chunk;
+  const std::size_t dm = c.d_model;
+  const std::size_t di = c.kda_d_inner();
+  const std::size_t heads = c.n_head;
+  const std::size_t lat = c.kv_lora_rank;
+  const std::size_t ih = c.indexer_head_dim;
+  const std::size_t ff = std::max<std::size_t>(
+      c.d_ff, static_cast<std::size_t>(c.n_expert_used) * c.d_ff_exp);
+  const std::size_t max_pools = max_context / c.indexer_kpool + 1;
+
+  s->x = s->Alloc(T * dm);
+  s->h = s->Alloc(T * kHc * dm);
+  s->flat = s->Alloc(T * kHc * dm);
+  s->mixes = s->Alloc(T * kMixes);
+  s->pre = s->Alloc(T * kHc);
+  s->post = s->Alloc(T * kHc);
+  s->comb = s->Alloc(T * kHc * kHc);
+  s->cur = s->Alloc(T * dm);
+  s->xn = s->Alloc(T * dm);
+  s->out = s->Alloc(T * dm);
+  s->q = s->Alloc(T * di);
+  s->k = s->Alloc(T * di);
+  s->v = s->Alloc(T * di);
+  s->qc = s->Alloc(T * di);
+  s->kc = s->Alloc(T * di);
+  s->vc = s->Alloc(T * di);
+  s->lr = s->Alloc(T * std::max<std::size_t>(c.q_lora_rank, 128));
+  s->f = s->Alloc(T * di);
+  s->g = s->Alloc(T * di);
+  s->g2 = s->Alloc(T * di);
+  s->beta = s->Alloc(T * heads);
+  s->o = s->Alloc(T * di);
+  s->gated = s->Alloc(T * di);
+  if (T > 1) {
+    const std::size_t bytes = glm53_kda_wmma_scratch_bytes(
+        static_cast<std::uint32_t>(heads), static_cast<std::uint32_t>(T));
+    s->kda_scratch = s->Alloc((bytes + sizeof(float) - 1) / sizeof(float));
+  }
+  s->qa = s->Alloc(T * heads * c.mla_head_dim);
+  s->qabs = s->Alloc(T * heads * lat);
+  s->kv = s->Alloc(T * lat);
+  // Attended cells per query: top pools + at most kpool - 1 tail cells.
+  // scores is only used by the n == 1 decode kernel (prefill uses WMMA).
+  s->max_cells = c.indexer_top_k + c.indexer_kpool;
+  s->scores = s->Alloc(heads * s->max_cells);
+  s->ik = s->Alloc(T * ih);
+  s->iq = s->Alloc(T * c.indexer_n_head * ih);
+  s->iw = s->Alloc(T * c.indexer_n_head);
+  s->pool_stride = static_cast<std::uint32_t>(max_pools);
+  s->pool_scores = s->Alloc(T * max_pools);
+  s->cells = reinterpret_cast<std::int32_t*>(s->Alloc(T * s->max_cells));
+  s->n_cells = reinterpret_cast<std::uint32_t*>(s->Alloc(T));
+  s->lat = s->Alloc(T * heads * lat);
+  s->vout = s->Alloc(T * heads * c.mla_head_dim);
+  s->router = s->Alloc(T * c.n_expert);
+  s->weights = s->Alloc(T * c.n_expert_used);
+  s->ids = reinterpret_cast<std::int32_t*>(s->Alloc(T * c.n_expert_used));
+  s->gate = s->Alloc(T * ff);
+  s->up = s->Alloc(T * ff);
+  s->act = s->Alloc(T * ff);
+  s->y = s->Alloc(T * c.n_expert_used * dm);
+  s->shared = s->Alloc(T * dm);
+  s->mean = s->Alloc(T * dm);
+  s->logits = s->Alloc(c.n_vocab);
+  s->logits_rows_cap = 1;
+  // FP16 routed prefill: halves are allocated as floats (twice the room).
+  const std::size_t slots = T * c.n_expert_used;
+  s->x_half = reinterpret_cast<std::uint16_t*>(s->Alloc(T * dm));
+  s->mid_half = reinterpret_cast<std::uint16_t*>(s->Alloc(slots * c.d_ff_exp));
+  s->plan_rows = reinterpret_cast<std::int32_t*>(s->Alloc(slots));
+  s->plan_bounds = reinterpret_cast<std::int32_t*>(s->Alloc(c.n_expert + 1));
+  s->plan_tiles =
+      reinterpret_cast<std::int32_t*>(s->Alloc(slots / 64 + c.n_expert));
+  s->ones = s->Alloc(slots);
+  if (s->ones != nullptr) {
+    const std::vector<float> ones(slots, 1.0F);
+    (void)hipMemcpy(s->ones, ones.data(), slots * sizeof(float),
+                    hipMemcpyHostToDevice);
+  }
+  if (s->failed) {
+    if (error)
+      *error = "glm53: scratch allocation failed";
+    return nullptr;
+  }
+  return s;
+}
+
 Decoder::~Decoder() {
   for (void* p : owned_)
     (void)hipFree(p);
@@ -45,10 +154,9 @@ float* Decoder::Alloc(std::size_t floats) {
   return static_cast<float*>(p);
 }
 
-std::unique_ptr<Decoder> Decoder::Create(const Model& model,
-                                         std::uint32_t max_context,
-                                         std::string* error,
-                                         std::uint32_t max_chunk) {
+std::unique_ptr<Decoder> Decoder::Create(
+    const Model& model, std::uint32_t max_context, std::string* error,
+    std::uint32_t max_chunk, std::shared_ptr<DecoderScratch> shared_scratch) {
   std::unique_ptr<Decoder> d(new Decoder(model));
   const Config& c = model.config();
   if (glm53_mmq_init(0) != 0 ||
@@ -61,14 +169,20 @@ std::unique_ptr<Decoder> Decoder::Create(const Model& model,
   glm53_pool_set_stream(d->stream_);
   d->max_context_ = max_context;
   d->max_chunk_ = std::max<std::uint32_t>(max_chunk, 1);
+  if (shared_scratch) {
+    d->scratch_ = std::move(shared_scratch);
+  } else {
+    d->scratch_ =
+        DecoderScratch::Create(model, max_context, d->max_chunk_, error);
+    if (!d->scratch_)
+      return nullptr;
+  }
   const std::size_t T = d->max_chunk_;
   const std::size_t dm = c.d_model;
   const std::size_t di = c.kda_d_inner();
   const std::size_t heads = c.n_head;
   const std::size_t lat = c.kv_lora_rank;
   const std::size_t ih = c.indexer_head_dim;
-  const std::size_t ff = std::max<std::size_t>(
-      c.d_ff, static_cast<std::size_t>(c.n_expert_used) * c.d_ff_exp);
   const std::size_t max_pools = max_context / c.indexer_kpool + 1;
 
   d->slot_.resize(c.n_layer);
@@ -88,73 +202,61 @@ std::unique_ptr<Decoder> Decoder::Create(const Model& model,
           d->Alloc(heads * c.kda_head_dim * c.kda_head_dim));
     }
   }
-  d->x_ = d->Alloc(T * dm);
-  d->h_ = d->Alloc(T * kHc * dm);
-  d->flat_ = d->Alloc(T * kHc * dm);
-  d->mixes_ = d->Alloc(T * kMixes);
-  d->pre_ = d->Alloc(T * kHc);
-  d->post_ = d->Alloc(T * kHc);
-  d->comb_ = d->Alloc(T * kHc * kHc);
-  d->cur_ = d->Alloc(T * dm);
-  d->xn_ = d->Alloc(T * dm);
-  d->out_ = d->Alloc(T * dm);
-  d->q_ = d->Alloc(T * di);
-  d->k_ = d->Alloc(T * di);
-  d->v_ = d->Alloc(T * di);
-  d->qc_ = d->Alloc(T * di);
-  d->kc_ = d->Alloc(T * di);
-  d->vc_ = d->Alloc(T * di);
-  d->lr_ = d->Alloc(T * std::max<std::size_t>(c.q_lora_rank, 128));
-  d->f_ = d->Alloc(T * di);
-  d->g_ = d->Alloc(T * di);
-  d->g2_ = d->Alloc(T * di);
-  d->beta_ = d->Alloc(T * heads);
-  d->o_ = d->Alloc(T * di);
-  d->gated_ = d->Alloc(T * di);
-  if (T > 1) {
-    const std::size_t bytes = glm53_kda_wmma_scratch_bytes(
-        static_cast<std::uint32_t>(heads), static_cast<std::uint32_t>(T));
-    d->kda_scratch_ = d->Alloc((bytes + sizeof(float) - 1) / sizeof(float));
-  }
-  d->qa_ = d->Alloc(T * heads * c.mla_head_dim);
-  d->qabs_ = d->Alloc(T * heads * lat);
-  d->kv_ = d->Alloc(T * lat);
-  // Attended cells per query: the top pools plus at most kpool - 1 tail cells.
-  d->max_cells_ = c.indexer_top_k + c.indexer_kpool;
-  d->scores_ = d->Alloc(T * heads * d->max_cells_);
-  d->ik_ = d->Alloc(T * ih);
-  d->iq_ = d->Alloc(T * c.indexer_n_head * ih);
-  d->iw_ = d->Alloc(T * c.indexer_n_head);
-  d->pool_stride_ = static_cast<std::uint32_t>(max_pools);
-  d->pool_scores_ = d->Alloc(T * max_pools);
-  d->cells_ = reinterpret_cast<std::int32_t*>(d->Alloc(T * d->max_cells_));
-  d->n_cells_ = reinterpret_cast<std::uint32_t*>(d->Alloc(T));
-  d->lat_ = d->Alloc(T * heads * lat);
-  d->vout_ = d->Alloc(T * heads * c.mla_head_dim);
-  d->router_ = d->Alloc(T * c.n_expert);
-  d->weights_ = d->Alloc(T * c.n_expert_used);
-  d->ids_ = reinterpret_cast<std::int32_t*>(d->Alloc(T * c.n_expert_used));
-  d->gate_ = d->Alloc(T * ff);
-  d->up_ = d->Alloc(T * ff);
-  d->act_ = d->Alloc(T * ff);
-  d->y_ = d->Alloc(T * c.n_expert_used * dm);
-  d->shared_ = d->Alloc(T * dm);
-  d->mean_ = d->Alloc(T * dm);
-  d->logits_ = d->Alloc(T * c.n_vocab);
-  // FP16 routed prefill: halves are allocated as floats (twice the room).
-  const std::size_t slots = T * c.n_expert_used;
-  d->x_half_ = reinterpret_cast<std::uint16_t*>(d->Alloc(T * dm));
-  d->mid_half_ = reinterpret_cast<std::uint16_t*>(d->Alloc(slots * c.d_ff_exp));
-  d->plan_rows_ = reinterpret_cast<std::int32_t*>(d->Alloc(slots));
-  d->plan_bounds_ = reinterpret_cast<std::int32_t*>(d->Alloc(c.n_expert + 1));
-  d->plan_tiles_ =
-      reinterpret_cast<std::int32_t*>(d->Alloc(slots / 64 + c.n_expert));
-  d->ones_ = d->Alloc(slots);
-  if (d->ones_ != nullptr) {
-    const std::vector<float> ones(slots, 1.0F);
-    (void)hipMemcpy(d->ones_, ones.data(), slots * sizeof(float),
-                    hipMemcpyHostToDevice);
-  }
+  DecoderScratch& s = *d->scratch_;
+  d->x_ = s.x;
+  d->h_ = s.h;
+  d->flat_ = s.flat;
+  d->mixes_ = s.mixes;
+  d->pre_ = s.pre;
+  d->post_ = s.post;
+  d->comb_ = s.comb;
+  d->cur_ = s.cur;
+  d->xn_ = s.xn;
+  d->out_ = s.out;
+  d->q_ = s.q;
+  d->k_ = s.k;
+  d->v_ = s.v;
+  d->qc_ = s.qc;
+  d->kc_ = s.kc;
+  d->vc_ = s.vc;
+  d->lr_ = s.lr;
+  d->f_ = s.f;
+  d->g_ = s.g;
+  d->g2_ = s.g2;
+  d->beta_ = s.beta;
+  d->o_ = s.o;
+  d->gated_ = s.gated;
+  d->kda_scratch_ = s.kda_scratch;
+  d->qa_ = s.qa;
+  d->qabs_ = s.qabs;
+  d->kv_ = s.kv;
+  d->max_cells_ = s.max_cells;
+  d->scores_ = s.scores;
+  d->ik_ = s.ik;
+  d->iq_ = s.iq;
+  d->iw_ = s.iw;
+  d->pool_stride_ = s.pool_stride;
+  d->pool_scores_ = s.pool_scores;
+  d->cells_ = s.cells;
+  d->n_cells_ = s.n_cells;
+  d->lat_ = s.lat;
+  d->vout_ = s.vout;
+  d->router_ = s.router;
+  d->weights_ = s.weights;
+  d->ids_ = s.ids;
+  d->gate_ = s.gate;
+  d->up_ = s.up;
+  d->act_ = s.act;
+  d->y_ = s.y;
+  d->shared_ = s.shared;
+  d->mean_ = s.mean;
+  d->logits_ = s.logits;
+  d->x_half_ = s.x_half;
+  d->mid_half_ = s.mid_half;
+  d->plan_rows_ = s.plan_rows;
+  d->plan_bounds_ = s.plan_bounds;
+  d->plan_tiles_ = s.plan_tiles;
+  d->ones_ = s.ones;
   d->embed_host_.resize(T * dm);
   if (d->failed_) {
     if (error)
@@ -507,6 +609,8 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
 }
 
 bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
+  if (write_hook_ != nullptr && n > 0)
+    write_hook_(write_hook_data_, pos_, pos_ + n);
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
   n_ = n;
@@ -551,6 +655,16 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
   Emit("result_norm", -1, xn_, dm);
   // The LM head over every row, or the last one only.
   const std::uint32_t rows = all_logits_ ? n : 1;
+  if (rows > scratch_->logits_rows_cap) {
+    scratch_->logits =
+        scratch_->Alloc(static_cast<std::size_t>(max_chunk_) * c.n_vocab);
+    if (scratch_->logits == nullptr) {
+      failed_ = true;
+      return false;
+    }
+    scratch_->logits_rows_cap = max_chunk_;
+    logits_ = scratch_->logits;
+  }
   n_ = rows;
   ok = ok && Matvec(model_.output(),
                     xn_ + static_cast<std::size_t>(n - rows) * dm, logits_);
@@ -558,9 +672,93 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
   n_ = n;
   logit_rows_ = rows;
   ok = ok && !failed_ && hipStreamSynchronize(stream_) == hipSuccess;
-  if (ok)
+  if (ok) {
     pos_ += n;
+    history_.insert(history_.end(), tokens, tokens + n);
+    last_logits_.resize(c.n_vocab);
+    const float* last_row =
+        logits_ + static_cast<std::size_t>(logit_rows_ - 1) * c.n_vocab;
+    if (hipMemcpy(last_logits_.data(), last_row, c.n_vocab * sizeof(float),
+                  hipMemcpyDeviceToHost) != hipSuccess) {
+      failed_ = true;
+      return false;
+    }
+  }
   return ok;
+}
+
+bool Decoder::Reset(std::string* error) {
+  const Config& c = model_.config();
+  const std::size_t conv_bytes =
+      static_cast<std::size_t>(3) * 3 * c.kda_d_inner() * sizeof(float);
+  const std::size_t state_bytes = static_cast<std::size_t>(c.n_head) *
+                                  c.kda_head_dim * c.kda_head_dim *
+                                  sizeof(float);
+  for (float* p : conv_state_) {
+    if (hipMemsetAsync(p, 0, conv_bytes, stream_) != hipSuccess) {
+      if (error)
+        *error = "glm53: failed to clear conv state";
+      return false;
+    }
+  }
+  for (float* p : kda_state_) {
+    if (hipMemsetAsync(p, 0, state_bytes, stream_) != hipSuccess) {
+      if (error)
+        *error = "glm53: failed to clear KDA state";
+      return false;
+    }
+  }
+  if (hipStreamSynchronize(stream_) != hipSuccess) {
+    if (error)
+      *error = "glm53: reset stream sync failed";
+    return false;
+  }
+  pos_ = 0;
+  failed_ = false;
+  history_.clear();
+  last_logits_.clear();
+  return true;
+}
+
+std::int32_t* Decoder::BeginRestore(std::uint32_t n) {
+  history_.assign(n, 0);
+  pos_ = n;
+  failed_ = false;
+  return history_.data();
+}
+
+bool Decoder::FinishRestore(std::string* error) {
+  const Config& c = model_.config();
+  const std::uint32_t lat = c.kv_lora_rank;
+  const std::uint32_t ih = c.indexer_head_dim;
+  const std::uint32_t kp = c.indexer_kpool;
+  const std::uint32_t n_pools = pos_ / kp;
+  for (std::uint32_t il = 0; il < c.n_layer; ++il) {
+    if (!c.is_mla[il])
+      continue;
+    const std::uint32_t slot = slot_[il];
+    const LayerWeights& L = model_.layers()[il];
+    if (pos_ > 0 &&
+        glm53_to_half(mla_cache_[slot], mla_cache_f16_[slot],
+                      static_cast<std::uint64_t>(pos_) * lat, stream_) != 0) {
+      if (error)
+        *error = "glm53: restore FP16 MLA cache rebuild failed";
+      return false;
+    }
+    if (n_pools > 0 &&
+        glm53_kpool_pool(idx_keys_[slot], idx_gates_[slot], F32(L.idx_pool_ape),
+                         idx_pooled_[slot], 0, n_pools, kp, ih, stream_) != 0) {
+      if (error)
+        *error = "glm53: restore indexer pool rebuild failed";
+      return false;
+    }
+  }
+  if (hipStreamSynchronize(stream_) != hipSuccess) {
+    if (error)
+      *error = "glm53: restore stream sync failed";
+    return false;
+  }
+  return true;
 }
 
 bool Decoder::Step(std::int32_t token, std::string* error) {

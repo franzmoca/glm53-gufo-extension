@@ -25,7 +25,7 @@
       "model_ids": [
         "GLM 5.3 Flash"
       ],
-      "target": "gufo_glm53flash",
+      "target": "gufo_glm53flash_text",
       "entry": "glm53flash_provider_register"
     }
   ],
@@ -54,6 +54,11 @@
       "role": "test"
     },
     "gufo_glm53flash_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "gufo_glm53flash_text": {
       "requires": [
         "hip"
       ]

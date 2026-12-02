@@ -19,6 +19,45 @@
 
 namespace gufo::models::glm53 {
 
+struct DecoderScratch {
+  ~DecoderScratch();
+  static std::shared_ptr<DecoderScratch> Create(const Model& model,
+                                                std::uint32_t max_context,
+                                                std::uint32_t max_chunk,
+                                                std::string* error);
+
+  float* Alloc(std::size_t floats);
+
+  std::uint32_t max_chunk = 1;
+  std::uint32_t pool_stride = 0;
+  std::uint32_t max_cells = 0;
+  bool failed = false;
+  std::vector<void*> owned;
+
+  float *x = nullptr, *h = nullptr, *flat = nullptr, *mixes = nullptr;
+  float *pre = nullptr, *post = nullptr, *comb = nullptr;
+  float *cur = nullptr, *xn = nullptr, *out = nullptr;
+  float *q = nullptr, *k = nullptr, *v = nullptr;
+  float *qc = nullptr, *kc = nullptr, *vc = nullptr;
+  float *lr = nullptr, *f = nullptr, *g = nullptr, *g2 = nullptr;
+  float *beta = nullptr, *o = nullptr, *gated = nullptr;
+  void* kda_scratch = nullptr;
+  float *qa = nullptr, *qabs = nullptr, *kv = nullptr, *scores = nullptr;
+  float *lat = nullptr, *vout = nullptr;
+  float *ik = nullptr, *iq = nullptr, *iw = nullptr, *pool_scores = nullptr;
+  std::int32_t* cells = nullptr;
+  std::uint32_t* n_cells = nullptr;
+  float *router = nullptr, *weights = nullptr;
+  std::int32_t* ids = nullptr;
+  float *gate = nullptr, *up = nullptr, *act = nullptr, *y = nullptr;
+  float *shared = nullptr, *mean = nullptr, *logits = nullptr;
+  std::size_t logits_rows_cap = 0;
+  std::uint16_t *x_half = nullptr, *mid_half = nullptr;
+  std::int32_t *plan_rows = nullptr, *plan_bounds = nullptr;
+  std::int32_t* plan_tiles = nullptr;
+  float* ones = nullptr;
+};
+
 class Decoder {
 public:
   /// Called with a device pointer to `count` floats after each named step;
@@ -31,10 +70,12 @@ public:
   Decoder& operator=(const Decoder&) = delete;
 
   /// `max_chunk` bounds the tokens per forward (scratch scales with it).
-  static std::unique_ptr<Decoder> Create(const Model& model,
-                                         std::uint32_t max_context,
-                                         std::string* error,
-                                         std::uint32_t max_chunk = 256);
+  /// `shared_scratch` may be shared across serial sessions to avoid
+  /// duplicating prefill buffers.
+  static std::unique_ptr<Decoder> Create(
+      const Model& model, std::uint32_t max_context, std::string* error,
+      std::uint32_t max_chunk = 256,
+      std::shared_ptr<DecoderScratch> shared_scratch = nullptr);
 
   /// Runs `token` at the next position; the logits stay on the device.
   bool Step(std::int32_t token, std::string* error);
@@ -49,6 +90,49 @@ public:
   void set_tap(Tap tap) { tap_ = std::move(tap); }
   void set_all_logits(bool all) { all_logits_ = all; }
   [[nodiscard]] std::uint32_t position() const noexcept { return pos_; }
+  [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
+
+  // Session & continuation cache support.
+  using WriteHook = void (*)(void* data, std::uint32_t first,
+                             std::uint32_t end);
+  void SetWriteHook(WriteHook hook, void* data) noexcept {
+    write_hook_ = hook;
+    write_hook_data_ = data;
+  }
+  bool Reset(std::string* error);
+  std::int32_t* BeginRestore(std::uint32_t n);
+  bool FinishRestore(std::string* error);
+
+  [[nodiscard]] const std::vector<std::int32_t>& History() const noexcept {
+    return history_;
+  }
+  [[nodiscard]] std::vector<float>& LastLogits() noexcept {
+    return last_logits_;
+  }
+  [[nodiscard]] const std::vector<float>& LastLogits() const noexcept {
+    return last_logits_;
+  }
+  [[nodiscard]] std::uint32_t n_mla_layers() const noexcept {
+    return static_cast<std::uint32_t>(mla_cache_.size());
+  }
+  [[nodiscard]] std::uint32_t n_kda_layers() const noexcept {
+    return static_cast<std::uint32_t>(kda_state_.size());
+  }
+  [[nodiscard]] void* MlaKvRows(std::uint32_t mla_idx) const {
+    return mla_cache_.at(mla_idx);
+  }
+  [[nodiscard]] void* IdxKeyRows(std::uint32_t mla_idx) const {
+    return idx_keys_.at(mla_idx);
+  }
+  [[nodiscard]] void* IdxGateRows(std::uint32_t mla_idx) const {
+    return idx_gates_.at(mla_idx);
+  }
+  [[nodiscard]] void* KdaState(std::uint32_t kda_idx) const {
+    return kda_state_.at(kda_idx);
+  }
+  [[nodiscard]] void* KdaConv(std::uint32_t kda_idx) const {
+    return conv_state_.at(kda_idx);
+  }
 
 private:
   explicit Decoder(const Model& model) : model_(model) {}
@@ -99,7 +183,8 @@ private:
   std::vector<float*> idx_gates_;   // [max_context][indexer_head_dim]
   std::vector<float*> idx_pooled_;  // [max_context / kpool][indexer_head_dim]
 
-  // Scratch, max_chunk_ rows each
+  std::shared_ptr<DecoderScratch> scratch_;
+  // Convenience aliases into scratch_ (owned by scratch_).
   float *x_ = nullptr, *h_ = nullptr, *flat_ = nullptr, *mixes_ = nullptr;
   float *pre_ = nullptr, *post_ = nullptr, *comb_ = nullptr;
   float *cur_ = nullptr, *xn_ = nullptr, *out_ = nullptr;
@@ -125,6 +210,10 @@ private:
   std::vector<float> embed_host_;
   std::vector<std::int32_t> ids_host_;
   std::vector<unsigned> expert_rows_;
+  std::vector<std::int32_t> history_;
+  std::vector<float> last_logits_;
+  WriteHook write_hook_ = nullptr;
+  void* write_hook_data_ = nullptr;
 };
 
 }  // namespace gufo::models::glm53

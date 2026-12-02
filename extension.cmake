@@ -97,6 +97,24 @@ if(TARGET gufo_glm53flash_hip)
     -O3 $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-command-line-argument>)
 endif()
 
+# Serving runner, component cache continuation, and provider registration.
+gufo_extension_target(
+  NAME gufo_glm53flash_text
+  SOURCES
+    continuation_adapter.cpp
+    provider.cpp
+    runner.cpp
+  LINK_LIBRARIES
+    gufo_glm53flash_hip
+    gufo_glm53flash
+    gufo_ext_runtime
+    gufo_ext_hip
+)
+if(TARGET gufo_glm53flash_text)
+  target_compile_options(gufo_glm53flash_text PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>)
+endif()
+
 # Probes against a model GGUF: built by `glm53flash_probes`.
 if(BUILD_TESTING AND NOT TARGET glm53flash_probes)
   add_custom_target(glm53flash_probes)

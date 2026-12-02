@@ -364,6 +364,9 @@ std::string RenderChat(const ext::ChatRequest& request,
     }
   }
 
+  // A following user turn starts with `<|user|>` rather than `<|assistant|>`.
+  if (!stable)
+    stable = w.str().size();
   w.Markup(T::kAssistant);
   w.Markup(T::kThinkOpen);
   if (!enable_thinking)

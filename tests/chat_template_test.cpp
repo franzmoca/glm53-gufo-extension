@@ -174,9 +174,13 @@ void CheckStablePrefix(const ChatRequest& request, const std::string& name) {
     reply.thought = "T";
   next.messages.emplace_back(ChatRole::kUser, "");
   const std::string continued = glm::RenderChat(next);
+  ChatRequest cancelled = request;
+  cancelled.messages.emplace_back(ChatRole::kUser, "");
+  const std::string after_cancel = glm::RenderChat(cancelled);
   std::size_t diverge = 0;
   while (diverge < text.size() && diverge < continued.size() &&
-         text[diverge] == continued[diverge]) {
+         diverge < after_cancel.size() && text[diverge] == continued[diverge] &&
+         text[diverge] == after_cancel[diverge]) {
     ++diverge;
   }
   const auto cuts = Cuts(text, spans);
@@ -194,7 +198,7 @@ void CheckStablePrefix(const ChatRequest& request, const std::string& name) {
   (void)glm::RenderChat(request, &offsets, nullptr, &bare_stable);
   std::size_t images_before = 0;
   for (const std::size_t offset : offsets) {
-    if (offset < bare_stable)
+    if (offset <= bare_stable)
       ++images_before;
   }
   const std::size_t image_bytes = glm::GlmTokens::kImageBegin.size() +
