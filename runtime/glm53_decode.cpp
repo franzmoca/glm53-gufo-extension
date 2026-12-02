@@ -157,6 +157,8 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
 }
 
 Decoder::~Decoder() {
+  if (decode_graph_exec_ != nullptr)
+    (void)hipGraphExecDestroy(decode_graph_exec_);
   for (void* p : owned_)
     (void)hipFree(p);
   if (stream_ != nullptr)
@@ -194,6 +196,10 @@ std::unique_ptr<Decoder> Decoder::Create(
   if (const char* env = std::getenv("GLM53_DRAFT_MIN_P")) {
     d->draft_min_p_ = std::strtof(env, nullptr);
   }
+  if (const char* env = std::getenv("GLM53_NO_GRAPH")) {
+    d->use_graph_ = (env[0] == '0' && env[1] == '\0');
+  }
+  d->d_pos_ = reinterpret_cast<std::uint32_t*>(d->Alloc(1));
   if (shared_scratch) {
     d->scratch_ = std::move(shared_scratch);
   } else {
@@ -536,6 +542,30 @@ bool Decoder::Indexer(const LayerWeights& L, std::uint32_t slot, int il) {
   float* keys = idx_keys_[slot];
   float* gates = idx_gates_[slot];
   float* pooled = idx_pooled_[slot];
+  const std::uint32_t top = c.indexer_top_k / kp;
+  if (use_d_pos_ && n_ == 1) {
+    const float scale =
+        1.0F / std::sqrt(static_cast<float>(ih * c.indexer_n_head));
+    bool ok =
+        Matvec(L.idx_k, xn_, ik_) &&
+        glm53_layernorm(ik_, F32(L.idx_k_norm), F32(L.idx_k_norm_b), ik_, ih, 1,
+                        c.norm_eps, stream_) == 0 &&
+        Matvec(L.idx_pool_gate, xn_, iq_) &&
+        glm53_mla_cache_write_pos(kv_, mla_cache_[slot], mla_cache_f16_[slot],
+                                  ik_, keys, iq_, gates, F32(L.idx_pool_ape),
+                                  pooled, d_pos_, c.kv_lora_rank, ih, kp,
+                                  stream_) == 0 &&
+        Matvec(L.idx_q_b, lr_, iq_) && Matvec(L.idx_proj, xn_, iw_) &&
+        glm53_kpool_scores_pos(iq_, iw_, pooled, d_pos_, kp, top, pool_stride_,
+                               c.indexer_n_head, ih, scale, pool_scores_,
+                               pool_stride_, stream_) == 0 &&
+        glm53_kpool_select_pos(pool_scores_, pool_stride_, d_pos_, top, kp,
+                               c.indexer_select_tail ? 1 : 0, cells_,
+                               max_cells_, n_cells_, stream_) == 0;
+    if (!ok)
+      failed_ = true;
+    return ok;
+  }
   bool ok =
       Matvec(L.idx_k, xn_, ik_) &&
       glm53_layernorm(ik_, F32(L.idx_k_norm), F32(L.idx_k_norm_b),
@@ -548,7 +578,6 @@ bool Decoder::Indexer(const LayerWeights& L, std::uint32_t slot, int il) {
   ok = ok &&
        glm53_kpool_pool(keys, gates, F32(L.idx_pool_ape), pooled, pools_before,
                         pools_after - pools_before, kp, ih, stream_) == 0;
-  const std::uint32_t top = c.indexer_top_k / kp;
   // Scores up to the last query's pools; earlier queries read fewer.
   if (ok && pools_after > top) {
     const float scale =
@@ -576,19 +605,24 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
   const std::uint32_t hd = c.mla_head_dim;
   float* cache = mla_cache_[slot];
   std::uint16_t* cache_f16 = mla_cache_f16_[slot];
-  float* rows = cache + static_cast<std::size_t>(pos_) * lat;
-  std::uint16_t* rows_f16 = cache_f16 + static_cast<std::size_t>(pos_) * lat;
   bool ok = Matvec(L.attn_q_a, xn_, lr_) &&
             glm53_rmsnorm(lr_, F32(L.attn_q_a_norm), lr_, c.q_lora_rank, n_,
                           c.rms_eps, stream_) == 0;
   Emit("q_resid", il, lr_, c.q_lora_rank);
-  ok = ok && Matvec(L.attn_q_b, lr_, qa_) &&
-       Matvec(L.attn_kv_a_mqa, xn_, kv_) &&
-       glm53_rmsnorm(kv_, F32(L.attn_kv_a_norm), rows, lat, n_, c.rms_eps,
-                     stream_) == 0 &&
-       glm53_to_half(rows, rows_f16, static_cast<std::uint64_t>(n_) * lat,
-                     stream_) == 0;
-  Emit("kv_cmpr", il, rows, lat);
+  ok = ok && Matvec(L.attn_q_b, lr_, qa_) && Matvec(L.attn_kv_a_mqa, xn_, kv_);
+  if (use_d_pos_ && n_ == 1) {
+    ok = ok && glm53_rmsnorm(kv_, F32(L.attn_kv_a_norm), kv_, lat, 1, c.rms_eps,
+                             stream_) == 0;
+  } else {
+    float* rows = cache + static_cast<std::size_t>(pos_) * lat;
+    std::uint16_t* rows_f16 = cache_f16 + static_cast<std::size_t>(pos_) * lat;
+    ok = ok &&
+         glm53_rmsnorm(kv_, F32(L.attn_kv_a_norm), rows, lat, n_, c.rms_eps,
+                       stream_) == 0 &&
+         glm53_to_half(rows, rows_f16, static_cast<std::uint64_t>(n_) * lat,
+                       stream_) == 0;
+    Emit("kv_cmpr", il, rows, lat);
+  }
   ok = ok && Grouped(L.attn_k_b, qa_, qabs_, static_cast<int>(lat),
                      static_cast<int>(hd), static_cast<int>(c.n_head));
   Emit("q_absorbed", il, qabs_, static_cast<std::size_t>(c.n_head) * lat);
@@ -646,9 +680,11 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
          // Each (token, slot) row is its own input with one expert.
          Routed(L.ffn_down_exps, act_, ids_, y_, idm, fe, n * ik, 1);
   }
-  ok = ok &&
-       glm53_moe_combine(y_, combine_w, nullptr, out_, k, dm, n_, stream_) == 0;
-  Emit("ffn_moe_out", il, out_, dm);
+  if (tap_) {
+    ok = ok && glm53_moe_combine(y_, combine_w, nullptr, out_, k, dm, n_,
+                                 stream_) == 0;
+    Emit("ffn_moe_out", il, out_, dm);
+  }
   ok = ok && Matvec(L.ffn_gate_shexp, xn_, gate_) &&
        Matvec(L.ffn_up_shexp, xn_, up_) &&
        glm53_swiglu(gate_, up_, act_, c.d_ff_shexp * n_, L.clamp_shexp,
@@ -663,26 +699,18 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
   return ok;
 }
 
-bool Decoder::RunTrunk(const std::int32_t* tokens, std::uint32_t n,
-                       bool save_snaps) {
+bool Decoder::RunTrunkDeviceX(std::uint32_t n, bool save_snaps) {
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
   n_ = n;
   save_snaps_ = save_snaps;
-  for (std::uint32_t i = 0; i < n; ++i) {
-    model_.Embed(tokens[i],
-                 embed_host_.data() + static_cast<std::size_t>(i) * dm);
-  }
-  bool ok = hipMemcpyAsync(x_, embed_host_.data(),
-                           static_cast<std::size_t>(n) * dm * sizeof(float),
-                           hipMemcpyHostToDevice, stream_) == hipSuccess &&
-            glm53_hc_init(x_, h_, dm, n_, stream_) == 0;
+  bool ok = glm53_hc_init(x_, h_, dm, n_, stream_) == 0;
   Emit("inp_embd", -1, x_, dm);
   bool flat_ready = false;
   for (std::uint32_t il = 0; ok && il < c.n_layer; ++il) {
     const LayerWeights& L = model_.layers()[il];
     const int li = static_cast<int>(il);
-    const bool fuse = n_ > kVerifyMax;
+    const bool fuse = !tap_;
     ok = HcPre(L.hc_attn_fn, L.hc_attn_scale, L.hc_attn_base, L.attn_norm, li,
                "hc_attn_pre", "attn_norm", flat_ready) &&
          (L.is_mla ? Mla(L, slot_[il], li) : Kda(L, slot_[il], li)) &&
@@ -710,6 +738,23 @@ bool Decoder::RunTrunk(const std::int32_t* tokens, std::uint32_t n,
                            c.rms_eps, stream_) == 0;
   Emit("result_norm", -1, xn_, dm);
   return ok;
+}
+
+bool Decoder::RunTrunk(const std::int32_t* tokens, std::uint32_t n,
+                       bool save_snaps) {
+  const Config& c = model_.config();
+  const std::uint32_t dm = c.d_model;
+  for (std::uint32_t i = 0; i < n; ++i) {
+    model_.Embed(tokens[i],
+                 embed_host_.data() + static_cast<std::size_t>(i) * dm);
+  }
+  if (hipMemcpyAsync(x_, embed_host_.data(),
+                     static_cast<std::size_t>(n) * dm * sizeof(float),
+                     hipMemcpyHostToDevice, stream_) != hipSuccess) {
+    failed_ = true;
+    return false;
+  }
+  return RunTrunkDeviceX(n, save_snaps);
 }
 
 bool Decoder::RunMtp(const std::int32_t* tokens, const float* h_in,
@@ -759,25 +804,75 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
     write_hook_(write_hook_data_, pos_, pos_ + n);
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
-  bool ok = RunTrunk(tokens, n, /*save_snaps=*/false);
-  // The LM head over every row, or the last one only.
-  const std::uint32_t rows = all_logits_ ? n : 1;
-  if (rows > scratch_->logits_rows_cap) {
-    scratch_->logits =
-        scratch_->Alloc(static_cast<std::size_t>(max_chunk_) * c.n_vocab);
-    if (scratch_->logits == nullptr) {
-      failed_ = true;
-      return false;
+  const bool can_graph =
+      n == 1 && use_graph_ && !tap_ && !all_logits_ && !mtp_enabled_;
+  bool ok = true;
+  if (can_graph) {
+    model_.Embed(tokens[0], embed_host_.data());
+    ok = hipMemcpyAsync(x_, embed_host_.data(), dm * sizeof(float),
+                        hipMemcpyHostToDevice, stream_) == hipSuccess &&
+         hipMemcpyAsync(d_pos_, &pos_, sizeof(std::uint32_t),
+                        hipMemcpyHostToDevice, stream_) == hipSuccess;
+    if (ok && decode_graph_exec_ != nullptr) {
+      ok = hipGraphLaunch(decode_graph_exec_, stream_) == hipSuccess;
+      logit_rows_ = 1;
+    } else if (ok && !graph_warmed_) {
+      // Warmup token: ensures MMQ pool buffers are allocated before capture.
+      use_d_pos_ = true;
+      ok = RunTrunkDeviceX(1, false) && Matvec(model_.output(), xn_, logits_);
+      use_d_pos_ = false;
+      logit_rows_ = 1;
+      if (ok && hipStreamSynchronize(stream_) == hipSuccess)
+        graph_warmed_ = true;
+    } else if (ok) {
+      // Capture entire 45-layer trunk + LM head into one HIP graph.
+      use_d_pos_ = true;
+      hipGraph_t graph = nullptr;
+      if (hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal) ==
+          hipSuccess) {
+        const bool cap_ok =
+            RunTrunkDeviceX(1, false) && Matvec(model_.output(), xn_, logits_);
+        if (hipStreamEndCapture(stream_, &graph) == hipSuccess && cap_ok &&
+            graph != nullptr &&
+            hipGraphInstantiate(&decode_graph_exec_, graph, nullptr, nullptr,
+                                0) == hipSuccess) {
+          (void)hipGraphDestroy(graph);
+          ok = hipGraphLaunch(decode_graph_exec_, stream_) == hipSuccess;
+        } else {
+          if (graph != nullptr)
+            (void)hipGraphDestroy(graph);
+          use_graph_ = false;
+          ok = RunTrunkDeviceX(1, false) &&
+               Matvec(model_.output(), xn_, logits_);
+        }
+      } else {
+        use_graph_ = false;
+        ok = RunTrunkDeviceX(1, false) && Matvec(model_.output(), xn_, logits_);
+      }
+      use_d_pos_ = false;
+      logit_rows_ = 1;
     }
-    scratch_->logits_rows_cap = max_chunk_;
-    logits_ = scratch_->logits;
+  } else {
+    ok = RunTrunk(tokens, n, /*save_snaps=*/false);
+    // The LM head over every row, or the last one only.
+    const std::uint32_t rows = all_logits_ ? n : 1;
+    if (rows > scratch_->logits_rows_cap) {
+      scratch_->logits =
+          scratch_->Alloc(static_cast<std::size_t>(max_chunk_) * c.n_vocab);
+      if (scratch_->logits == nullptr) {
+        failed_ = true;
+        return false;
+      }
+      scratch_->logits_rows_cap = max_chunk_;
+      logits_ = scratch_->logits;
+    }
+    n_ = rows;
+    ok = ok && Matvec(model_.output(),
+                      xn_ + static_cast<std::size_t>(n - rows) * dm, logits_);
+    Emit("result_output", -1, logits_, c.n_vocab);
+    n_ = n;
+    logit_rows_ = rows;
   }
-  n_ = rows;
-  ok = ok && Matvec(model_.output(),
-                    xn_ + static_cast<std::size_t>(n - rows) * dm, logits_);
-  Emit("result_output", -1, logits_, c.n_vocab);
-  n_ = n;
-  logit_rows_ = rows;
   if (ok && mtp_enabled_) {
     const std::size_t row_bytes = static_cast<std::size_t>(dm) * sizeof(float);
     if (pos_ == 0) {

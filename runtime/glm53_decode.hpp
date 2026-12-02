@@ -172,6 +172,7 @@ private:
   float* Alloc(std::size_t floats);
   bool Forward(const std::int32_t* tokens, std::uint32_t n);
   bool RunTrunk(const std::int32_t* tokens, std::uint32_t n, bool save_snaps);
+  bool RunTrunkDeviceX(std::uint32_t n, bool save_snaps);
   bool RunMtp(const std::int32_t* tokens, const float* h_in,
               std::uint32_t pos_start, std::uint32_t n, bool compute_logits,
               float* h_out);
@@ -248,6 +249,11 @@ private:
   std::vector<unsigned> expert_rows_;
   bool mtp_enabled_ = false;
   bool save_snaps_ = false;
+  bool use_d_pos_ = false;
+  bool use_graph_ = true;
+  bool graph_warmed_ = false;
+  hipGraphExec_t decode_graph_exec_ = nullptr;
+  std::uint32_t* d_pos_ = nullptr;
   std::uint32_t mtp_slot_ = 0;
   float* pending_h_ = nullptr;  // [d_model], post-output_norm h_{pos - 1}
   float draft_min_p_ = 0.7F;

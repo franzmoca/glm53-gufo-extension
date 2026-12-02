@@ -132,6 +132,32 @@ int glm53_kpool_select(const float* scores, uint32_t stride, uint32_t pos0,
                        uint32_t max_cells, uint32_t* n_cells, uint32_t n,
                        hipStream_t stream);
 
+// Device-position (HIP-graph-safe) single-token MLA/indexer helpers:
+// Writes normalized kv -> cache[*d_pos] (and cache_f16[*d_pos]),
+// ik_norm -> idx_keys[*d_pos], ig -> idx_gates[*d_pos], and if (*d_pos + 1) %
+// kpool == 0 pools the completed pool into idx_pooled.
+int glm53_mla_cache_write_pos(const float* kv_norm, float* cache,
+                              uint16_t* cache_f16, const float* ik_norm,
+                              float* idx_keys, const float* ig,
+                              float* idx_gates, const float* ape,
+                              float* idx_pooled, const uint32_t* d_pos,
+                              uint32_t lat, uint32_t ih, uint32_t kpool,
+                              hipStream_t stream);
+
+// Single-token k-pool scorer reading n_pool = (*d_pos + 1) / kpool on device.
+// No-op when n_pool <= top.
+int glm53_kpool_scores_pos(const float* q, const float* w, const float* pooled,
+                           const uint32_t* d_pos, uint32_t kpool, uint32_t top,
+                           uint32_t max_pools, uint32_t heads, uint32_t dim,
+                           float scale, float* scores, uint32_t stride,
+                           hipStream_t stream);
+
+// Single-token k-pool selector reading pos = *d_pos on device.
+int glm53_kpool_select_pos(const float* scores, uint32_t stride,
+                           const uint32_t* d_pos, uint32_t top, uint32_t kpool,
+                           int tail, int32_t* cells, uint32_t max_cells,
+                           uint32_t* n_cells, hipStream_t stream);
+
 // Sigmoid router per token: top-k of sigmoid(logits) + bias, weights the
 // unbiased sigmoids, normalized to sum 1 if `norm`, times `scale`.
 // logits [n][n_expert], ids and weights [n][k].

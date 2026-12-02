@@ -102,6 +102,28 @@ __global__ void LayerNormKernel(const float* x, const float* w, const float* b,
   }
 }
 
+// Vectorized 1-block-per-row FP32 matvec for n == 1 when M is small and K is
+// large (e.g. mHC mixers [24, 16384] and router [288, 4096]).
+__global__ void MatvecF32WideKernel(const float* __restrict__ W,
+                                    const float* __restrict__ x,
+                                    float* __restrict__ out, uint32_t K) {
+  __shared__ float red[32];
+  const uint32_t row = blockIdx.x;
+  const float* wr = W + static_cast<size_t>(row) * K;
+  const uint32_t k4 = K / 4;
+  const auto* w4 = reinterpret_cast<const float4*>(wr);
+  const auto* x4 = reinterpret_cast<const float4*>(x);
+  float sum = 0.0F;
+  for (uint32_t i = threadIdx.x; i < k4; i += blockDim.x) {
+    const float4 a = w4[i];
+    const float4 b = x4[i];
+    sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+  }
+  sum = BlockSum(sum, red);
+  if (threadIdx.x == 0)
+    out[row] = sum;
+}
+
 // One wave per output row; blockIdx.y is the token.
 template<bool kQ8>
 __global__ void MatvecSmallKernel(const void* W, const float* x, float* out,
@@ -710,11 +732,13 @@ __global__ void KdaOutKernel(const float* o, const float* gate, const float* w,
   out[i] = v * inv * w[threadIdx.x] * Sigmoid(gate[i]);
 }
 
-// One block per (head, query): blockIdx.x the head, blockIdx.y the query.
-__global__ void MlaAttnKernel(const float* q_all, const float* cache,
-                              const int32_t* cells_all, const uint32_t* n_cells,
-                              uint32_t max_cells, float scale, float* scores,
-                              float* out_all, uint32_t heads) {
+// One block of 512 threads per (head, query): blockIdx.x the head, blockIdx.y
+// the query. Vectorized float4 QK dots + 1-thread-per-dim PV accumulation.
+__global__ void __launch_bounds__(512)
+    MlaAttnKernel(const float* q_all, const float* cache,
+                  const int32_t* cells_all, const uint32_t* n_cells,
+                  uint32_t max_cells, float scale, float* scores,
+                  float* out_all, uint32_t heads) {
   __shared__ float red[32];
   __shared__ float sq[kLatent];
   const uint32_t h = blockIdx.x;
@@ -723,18 +747,22 @@ __global__ void MlaAttnKernel(const float* q_all, const float* cache,
   const float* q = q_all + qrow * kLatent;
   const int32_t* cells = cells_all + static_cast<size_t>(t) * max_cells;
   const uint32_t n = n_cells[t];
-  for (uint32_t i = threadIdx.x; i < kLatent; i += blockDim.x)
-    sq[i] = q[i];
+  sq[threadIdx.x] = q[threadIdx.x];
   __syncthreads();
   float* sc = scores + qrow * max_cells;
-  // One wave per attended cell.
-  const int lane = threadIdx.x % warpSize;
+  // One wave per attended cell; 32 lanes x float4 = 128 floats/step (4 steps).
+  const int lane = static_cast<int>(threadIdx.x) % warpSize;
   const uint32_t waves = blockDim.x / warpSize;
+  const auto* sq4 = reinterpret_cast<const float4*>(sq);
   for (uint32_t c = threadIdx.x / warpSize; c < n; c += waves) {
-    const float* row = cache + static_cast<size_t>(cells[c]) * kLatent;
+    const auto* row4 = reinterpret_cast<const float4*>(
+        cache + static_cast<size_t>(cells[c]) * kLatent);
     float dot = 0.0F;
-    for (int i = lane; i < kLatent; i += warpSize)
-      dot += sq[i] * row[i];
+    for (int i = lane; i < kLatent / 4; i += warpSize) {
+      const float4 a = sq4[i];
+      const float4 b = row4[i];
+      dot += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
     for (int o = warpSize / 2; o > 0; o >>= 1)
       dot += __shfl_xor(dot, o);
     if (lane == 0)
@@ -754,13 +782,12 @@ __global__ void MlaAttnKernel(const float* q_all, const float* cache,
   const float inv = 1.0F / BlockSum(s, red);
   __syncthreads();
   float* out = out_all + qrow * kLatent;
-  for (uint32_t i = threadIdx.x; i < kLatent; i += blockDim.x) {
-    float acc = 0.0F;
-    for (uint32_t c = 0; c < n; ++c) {
-      acc += sc[c] * cache[static_cast<size_t>(cells[c]) * kLatent + i];
-    }
-    out[i] = acc * inv;
+  const uint32_t i = threadIdx.x;
+  float acc = 0.0F;
+  for (uint32_t c = 0; c < n; ++c) {
+    acc += sc[c] * cache[static_cast<size_t>(cells[c]) * kLatent + i];
   }
+  out[i] = acc * inv;
 }
 
 // Prefill MLA attention: one block of 512 threads per query covers all 64
@@ -1064,43 +1091,208 @@ __global__ void KpoolSelectKernel(const float* scores_all, uint32_t stride,
     n_cells[t] = m + (pos + 1 - tail_begin);
 }
 
-// One block per token: n_expert <= blockDim.x <= 1024.
+// Device-position single-token MLA/indexer cache write + pool update.
+__global__ void MlaCacheWritePosKernel(const float* kv_norm, float* cache,
+                                       uint16_t* cache_f16,
+                                       const float* ik_norm, float* idx_keys,
+                                       const float* ig, float* idx_gates,
+                                       const float* ape, float* idx_pooled,
+                                       const uint32_t* d_pos, uint32_t lat,
+                                       uint32_t ih, uint32_t kpool) {
+  const uint32_t pos = *d_pos;
+  const uint32_t tid = threadIdx.x;
+  for (uint32_t i = tid; i < lat; i += blockDim.x) {
+    const float v = kv_norm[i];
+    cache[static_cast<size_t>(pos) * lat + i] = v;
+    if (cache_f16 != nullptr)
+      cache_f16[static_cast<size_t>(pos) * lat + i] = KpoolF2H(v);
+  }
+  for (uint32_t i = tid; i < ih; i += blockDim.x) {
+    idx_keys[static_cast<size_t>(pos) * ih + i] = ik_norm[i];
+    idx_gates[static_cast<size_t>(pos) * ih + i] = ig[i];
+  }
+  __syncthreads();
+  if ((pos + 1) % kpool == 0 && tid < ih) {
+    const uint32_t pool = pos / kpool;
+    const size_t base = static_cast<size_t>(pool) * kpool;
+    float m = -INFINITY;
+    for (uint32_t j = 0; j < kpool; ++j)
+      m = fmaxf(m, idx_gates[(base + j) * ih + tid] + ape[j * ih + tid]);
+    float sum = 0.0F;
+    float acc = 0.0F;
+    for (uint32_t j = 0; j < kpool; ++j) {
+      const float e =
+          expf(idx_gates[(base + j) * ih + tid] + ape[j * ih + tid] - m);
+      sum += e;
+      acc += e * idx_keys[(base + j) * ih + tid];
+    }
+    idx_pooled[static_cast<size_t>(pool) * ih + tid] = acc / sum;
+  }
+}
+
+__global__ void KpoolScoresPosKernel(const float* q, const float* w,
+                                     const float* pooled, const uint32_t* d_pos,
+                                     uint32_t kpool, uint32_t top,
+                                     uint32_t heads, uint32_t dim, float scale,
+                                     float* scores, uint32_t stride) {
+  const uint32_t n_pool = (*d_pos + 1) / kpool;
+  if (n_pool <= top)
+    return;
+  const int lane = threadIdx.x % warpSize;
+  const uint32_t p =
+      blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+  if (blockIdx.x * (blockDim.x / warpSize) >= n_pool)
+    return;
+  __shared__ float sq[4096];
+  __shared__ float sw[64];
+  for (uint32_t i = threadIdx.x; i < heads * dim; i += blockDim.x)
+    sq[i] = q[i];
+  for (uint32_t i = threadIdx.x; i < heads; i += blockDim.x)
+    sw[i] = w[i];
+  __syncthreads();
+  if (p >= n_pool)
+    return;
+  const float* k = pooled + static_cast<size_t>(p) * dim;
+  float score = 0.0F;
+  for (uint32_t h = 0; h < heads; ++h) {
+    float dot = 0.0F;
+    for (uint32_t i = lane; i < dim; i += warpSize)
+      dot += sq[h * dim + i] * k[i];
+    for (int o = warpSize / 2; o > 0; o >>= 1)
+      dot += __shfl_xor(dot, o);
+    score += fmaxf(dot, 0.0F) * sw[h];
+  }
+  if (lane == 0)
+    scores[p] = score * scale;
+  (void)stride;
+}
+
+__global__ void KpoolSelectPosKernel(const float* scores, uint32_t stride,
+                                     const uint32_t* d_pos, uint32_t top,
+                                     uint32_t kpool, int tail, int32_t* cells,
+                                     uint32_t max_cells, uint32_t* n_cells) {
+  __shared__ uint32_t count;
+  __shared__ uint32_t emitted;
+  __shared__ uint32_t ties;
+  (void)stride;
+  (void)max_cells;
+  const uint32_t pos = *d_pos;
+  const uint32_t n_pool = (pos + 1) / kpool;
+  const uint32_t tail_begin = tail != 0 ? n_pool * kpool : pos + 1;
+  uint32_t selected = n_pool;
+  if (n_pool <= top) {
+    const uint32_t m = n_pool * kpool;
+    for (uint32_t i = threadIdx.x; i < m; i += blockDim.x)
+      cells[i] = static_cast<int32_t>(i);
+  } else {
+    selected = top;
+    uint32_t prefix = 0;
+    uint32_t remaining = top;
+    for (int bit = 31; bit >= 0; --bit) {
+      const uint32_t mask_hi = bit == 31 ? 0U : ~((1U << (bit + 1)) - 1U);
+      if (threadIdx.x == 0)
+        count = 0;
+      __syncthreads();
+      uint32_t local = 0;
+      for (uint32_t p = threadIdx.x; p < n_pool; p += blockDim.x) {
+        const uint32_t key = FloatKey(scores[p]);
+        if ((key & mask_hi) == prefix && (key & (1U << bit)) != 0)
+          ++local;
+      }
+      atomicAdd(&count, local);
+      __syncthreads();
+      const uint32_t ones = count;
+      __syncthreads();
+      if (ones >= remaining)
+        prefix |= 1U << bit;
+      else
+        remaining -= ones;
+    }
+    if (threadIdx.x == 0) {
+      emitted = 0;
+      ties = 0;
+    }
+    __syncthreads();
+    for (uint32_t p = threadIdx.x; p < n_pool; p += blockDim.x) {
+      const uint32_t key = FloatKey(scores[p]);
+      bool keep = key > prefix;
+      if (key == prefix)
+        keep = atomicAdd(&ties, 1U) < remaining;
+      if (keep) {
+        const uint32_t slot = atomicAdd(&emitted, 1U);
+        for (uint32_t j = 0; j < kpool; ++j)
+          cells[slot * kpool + j] = static_cast<int32_t>(p * kpool + j);
+      }
+    }
+  }
+  __syncthreads();
+  const uint32_t m = selected * kpool;
+  for (uint32_t i = tail_begin + threadIdx.x; i <= pos; i += blockDim.x)
+    cells[m + i - tail_begin] = static_cast<int32_t>(i);
+  if (threadIdx.x == 0)
+    n_cells[0] = m + (pos + 1 - tail_begin);
+}
+
+// Parallel top-k selection over n_expert <= 1024 using block-wide argmax.
 __global__ void MoeRouteKernel(const float* logits_all, const float* bias,
                                int32_t* ids_all, float* weights_all,
                                uint32_t n_expert, uint32_t k, int norm,
                                float scale) {
   __shared__ float prob[1024];
   __shared__ float sel[1024];
+  __shared__ float red_v[32];
+  __shared__ uint32_t red_i[32];
   const size_t t = blockIdx.x;
   const float* logits = logits_all + t * n_expert;
   int32_t* ids = ids_all + t * k;
   float* weights = weights_all + t * k;
   const uint32_t e = threadIdx.x;
+  const int lane = static_cast<int>(threadIdx.x) % warpSize;
+  const int wave = static_cast<int>(threadIdx.x) / warpSize;
+  const int waves = static_cast<int>(blockDim.x) / warpSize;
   if (e < n_expert) {
     prob[e] = Sigmoid(logits[e]);
     sel[e] = prob[e] + bias[e];
   }
   __syncthreads();
-  if (threadIdx.x != 0)
-    return;
   float sum = 0.0F;
   for (uint32_t s = 0; s < k; ++s) {
-    uint32_t best = 0;
-    float best_v = -INFINITY;
-    for (uint32_t i = 0; i < n_expert; ++i) {
-      if (sel[i] > best_v) {
-        best_v = sel[i];
-        best = i;
+    float v = e < n_expert ? sel[e] : -INFINITY;
+    uint32_t idx = e;
+    for (int o = warpSize / 2; o > 0; o >>= 1) {
+      const float ov = __shfl_xor(v, o);
+      const uint32_t oi = __shfl_xor(idx, o);
+      if (ov > v || (ov == v && oi < idx)) {
+        v = ov;
+        idx = oi;
       }
     }
-    sel[best] = -INFINITY;
-    ids[s] = static_cast<int32_t>(best);
-    weights[s] = prob[best];
-    sum += prob[best];
+    if (lane == 0) {
+      red_v[wave] = v;
+      red_i[wave] = idx;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      float bv = red_v[0];
+      uint32_t bi = red_i[0];
+      for (int w = 1; w < waves; ++w) {
+        if (red_v[w] > bv || (red_v[w] == bv && red_i[w] < bi)) {
+          bv = red_v[w];
+          bi = red_i[w];
+        }
+      }
+      sel[bi] = -INFINITY;
+      ids[s] = static_cast<int32_t>(bi);
+      weights[s] = prob[bi];
+      sum += prob[bi];
+    }
+    __syncthreads();
   }
-  const float inv = norm != 0 ? 1.0F / fmaxf(sum, 6.103515625e-5F) : 1.0F;
-  for (uint32_t s = 0; s < k; ++s)
-    weights[s] *= inv * scale;
+  if (threadIdx.x == 0) {
+    const float inv = norm != 0 ? 1.0F / fmaxf(sum, 6.103515625e-5F) : 1.0F;
+    for (uint32_t s = 0; s < k; ++s)
+      weights[s] *= inv * scale;
+  }
 }
 
 __global__ void SwigluKernel(const float* gate, const float* up, float* out,
@@ -1209,7 +1401,12 @@ int glm53_matvec_small(int type, const void* W, const float* x, float* out,
       return 1;
     MatvecSmallKernel<true><<<grid, kBlock, 0, stream>>>(W, x, out, M, K);
   } else if (type == 0) {
-    MatvecSmallKernel<false><<<grid, kBlock, 0, stream>>>(W, x, out, M, K);
+    if (n == 1 && K >= 4096 && K % 4 == 0) {
+      MatvecF32WideKernel<<<M, kBlock, 0, stream>>>(
+          static_cast<const float*>(W), x, out, K);
+    } else {
+      MatvecSmallKernel<false><<<grid, kBlock, 0, stream>>>(W, x, out, M, K);
+    }
   } else {
     return 1;
   }
@@ -1243,8 +1440,8 @@ int glm53_hc_post_norm(const float* x, const float* residual, const float* post,
                        uint32_t n, float eps, hipStream_t stream) {
   if (n == 0)
     return 0;
-  HcPostNormKernel<<<n, kBlock, 0, stream>>>(x, residual, post, comb, out, flat,
-                                             dim, eps);
+  HcPostNormKernel<<<n, 1024, 0, stream>>>(x, residual, post, comb, out, flat,
+                                           dim, eps);
   return LaunchStatus();
 }
 
@@ -1329,7 +1526,7 @@ int glm53_mla_attn(const float* q, const float* cache, const int32_t* cells,
     MlaAttnTiledKernel<<<n, kAttnHeads * kAttnParts, 0, stream>>>(
         q, cache, cells, n_cells, max_cells, scale, out);
   } else {
-    MlaAttnKernel<<<dim3(heads, n), kBlock, 0, stream>>>(
+    MlaAttnKernel<<<dim3(heads, n), kLatent, 0, stream>>>(
         q, cache, cells, n_cells, max_cells, scale, scores, out, heads);
   }
   return LaunchStatus();
@@ -1371,6 +1568,44 @@ int glm53_kpool_select(const float* scores, uint32_t stride, uint32_t pos0,
     return 1;
   KpoolSelectKernel<<<n, 1024, 0, stream>>>(scores, stride, pos0, top, kpool,
                                             tail, cells, max_cells, n_cells);
+  return LaunchStatus();
+}
+
+int glm53_mla_cache_write_pos(const float* kv_norm, float* cache,
+                              uint16_t* cache_f16, const float* ik_norm,
+                              float* idx_keys, const float* ig,
+                              float* idx_gates, const float* ape,
+                              float* idx_pooled, const uint32_t* d_pos,
+                              uint32_t lat, uint32_t ih, uint32_t kpool,
+                              hipStream_t stream) {
+  MlaCacheWritePosKernel<<<1, kBlock, 0, stream>>>(
+      kv_norm, cache, cache_f16, ik_norm, idx_keys, ig, idx_gates, ape,
+      idx_pooled, d_pos, lat, ih, kpool);
+  return LaunchStatus();
+}
+
+int glm53_kpool_scores_pos(const float* q, const float* w, const float* pooled,
+                           const uint32_t* d_pos, uint32_t kpool, uint32_t top,
+                           uint32_t max_pools, uint32_t heads, uint32_t dim,
+                           float scale, float* scores, uint32_t stride,
+                           hipStream_t stream) {
+  if (heads * dim > 4096 || heads > 64 || max_pools == 0)
+    return 1;
+  const unsigned per_block = kBlock / WaveSize();
+  KpoolScoresPosKernel<<<(max_pools + per_block - 1) / per_block, kBlock, 0,
+                         stream>>>(q, w, pooled, d_pos, kpool, top, heads, dim,
+                                   scale, scores, stride);
+  return LaunchStatus();
+}
+
+int glm53_kpool_select_pos(const float* scores, uint32_t stride,
+                           const uint32_t* d_pos, uint32_t top, uint32_t kpool,
+                           int tail, int32_t* cells, uint32_t max_cells,
+                           uint32_t* n_cells, hipStream_t stream) {
+  if (top * kpool + kpool > max_cells)
+    return 1;
+  KpoolSelectPosKernel<<<1, 1024, 0, stream>>>(
+      scores, stride, d_pos, top, kpool, tail, cells, max_cells, n_cells);
   return LaunchStatus();
 }
 

@@ -14,6 +14,7 @@ UD-Q2_K_XL resident.
 | E2 | Prefill kernels: grid bound, tiled attention, tiled small GEMM, FP16 dense and routed | 139 → 373 tok/s; end KL 0.0255 → 0.0194 | retained |
 | E3 | Chunked (WY) KDA on SIMD lanes | state within 2e-7 of the scan, 24.7 vs 19.1 ms | kept unused |
 | E4 | WMMA FP16 prefill: MLA, 64-token KDA, k-pool scorer, fused mHC post-norm | 2K 373 → 489, 8K 306 → 470, 16K 456 tok/s; KL 0.0194 → 0.0179 | retained |
+| E5 | Resident serving, MTP (blk.45) + KDA rollback + prompt lookup, HIP-graphed decode & decode kernel tuning | AR `pp2048` 506.5 / `tg128` 15.6 tok/s; MTP `tg128` 35.7 tok/s | retained |
 
 ## E1: MMQ partial sums from quantized activations
 
@@ -93,3 +94,36 @@ FP64 oracle gate on 2,820 markdown tokens (`compare_dump.py --split 2051`):
 - All 2,820 positions: mean KL **0.0179**, top-1 **93.0%** (vs E2's 0.0194 / 92.7%)
 - Positions < 2,051: mean KL **0.0184**, top-1 **93.6%**
 - Positions >= 2,051 (sparse): mean KL **0.0165**, top-1 **91.5%**
+
+## E5: resident serving, MTP speculation and decode optimization
+
+1. **P3 serving (`runner.cpp`, `continuation_adapter.cpp`, `provider.cpp`)**:
+   - Registered `glm53` `HipTextModelRunner` with component cache continuation
+     (11 MLA layers' latent + indexer rows as append-row components, 34 KDA
+     recurrent + conv states + logits + metadata as private state; derived FP16
+     MLA shadow and pooled indexer keys rebuilt on restore).
+   - Shared `DecoderScratch` across serial sessions (reducing per-session GPU
+     memory at 8K context from ~4 GB to ~520 MB so multi-session serving fits
+     alongside the 101.2 GiB resident weights).
+   - Fixed `stable_prefix_bytes` in `chat_template.cpp` so cancelled turns
+     retain their cached prefix.
+   - Functional suites green: `conversation`, `reasoning-budget`, `text-cancel`,
+     `thinking-tool-cancel`, `legacy-tool-cancel`, `cache-persist`,
+     `disk-spacing`, and all five `-disk` persistence suites.
+2. **P4 MTP speculation (`blk.45`)**:
+   - Implemented `DraftMtp`, `VerifyTokens` (with per-token KDA + conv snapshot
+     kernels `glm53_kda_scan_snap` / `glm53_conv_snap` and `Keep` rollback),
+     and `gufo::speculative::PromptLookup`.
+   - Routed small verify batches (`n <= 8`) through `mmvq` / `MlaAttnKernel` /
+     `KpoolScoresKernel` instead of 64-column WMMA tiles.
+3. **P7 decode optimization**:
+   - Single-launch HIP graph capture for `n == 1` decode using device-side
+     `*d_pos` MLA/indexer kernels (`glm53_mla_cache_write_pos`,
+     `glm53_kpool_scores_pos`, `glm53_kpool_select_pos`).
+   - Removed duplicate `glm53_moe_combine` when taps are disabled, fused
+     `hc_post_norm` in decode, vectorized 1-block-per-row FP32 matvec
+     (`MatvecF32WideKernel`), parallelized `MoeRouteKernel`, and upgraded
+     `MlaAttnKernel` to 512 threads with `float4` loads.
+   - `gufo bench -p 2048 -n 128 -d 0` (`UD-Q2_K_XL` resident):
+     - AR (`--speculative off`): `pp2048` **506.5 tok/s**, `tg128` **15.63 tok/s** (up from 13.87 tok/s)
+     - MTP (`--speculative mtp`, 2 drafts): `pp2048` **453.5 tok/s**, `tg128` **35.74 tok/s** (2.29× AR)
