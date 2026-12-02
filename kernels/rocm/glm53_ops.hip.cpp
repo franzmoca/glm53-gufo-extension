@@ -135,6 +135,73 @@ __global__ void MatvecSmallKernel(const void* W, const float* x, float* out,
     out[static_cast<size_t>(blockIdx.y) * M + row] = sum;
 }
 
+// Tiled out [n][M] = x [n][K] W^T for chunks: a 256-thread block computes 64
+// rows by 64 tokens, 4 x 4 per thread, staging 32 K values of each in
+// shared memory (one Q8_0 block per weight row).
+constexpr int kGemmTile = 64;
+constexpr int kGemmK = 32;
+
+template<bool kQ8>
+__global__ void __launch_bounds__(256)
+    GemmSmallKernel(const void* W, const float* x, float* out, uint32_t M,
+                    uint32_t K, uint32_t n) {
+  __shared__ float ws[kGemmK][kGemmTile + 1];
+  __shared__ float xs[kGemmK][kGemmTile + 1];
+  const uint32_t row0 = blockIdx.x * kGemmTile;
+  const uint32_t tok0 = blockIdx.y * kGemmTile;
+  const int tr = static_cast<int>(threadIdx.x) % 16;  // rows tr + 16 i
+  const int tt = static_cast<int>(threadIdx.x) / 16;  // tokens tt + 16 j
+  float acc[4][4] = {};
+  for (uint32_t k0 = 0; k0 < K; k0 += kGemmK) {
+    for (int e = static_cast<int>(threadIdx.x); e < kGemmTile * kGemmK;
+         e += 256) {
+      const int r = e / kGemmK;
+      const int k = e % kGemmK;
+      const uint32_t row = row0 + r;
+      float wv = 0.0F;
+      if (row < M) {
+        if constexpr (kQ8) {
+          const auto* blk =
+              static_cast<const uint8_t*>(W) +
+              (static_cast<size_t>(row) * (K / 32) + k0 / 32) * 34;
+          const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+          wv = d * static_cast<float>(static_cast<int8_t>(blk[2 + k]));
+        } else {
+          wv = static_cast<const float*>(
+              W)[static_cast<size_t>(row) * K + k0 + k];
+        }
+      }
+      ws[k][r] = wv;
+      const uint32_t tok = tok0 + r;
+      xs[k][r] = tok < n ? x[static_cast<size_t>(tok) * K + k0 + k] : 0.0F;
+    }
+    __syncthreads();
+    for (int k = 0; k < kGemmK; ++k) {
+      float wr[4];
+      float xr[4];
+      for (int i = 0; i < 4; ++i)
+        wr[i] = ws[k][tr + 16 * i];
+      for (int j = 0; j < 4; ++j)
+        xr[j] = xs[k][tt + 16 * j];
+      for (int i = 0; i < 4; ++i) {
+        for (int j = 0; j < 4; ++j)
+          acc[i][j] += wr[i] * xr[j];
+      }
+    }
+    __syncthreads();
+  }
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t tok = tok0 + tt + 16 * j;
+    if (tok >= n)
+      continue;
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t row = row0 + tr + 16 * i;
+      if (row < M)
+        out[static_cast<size_t>(tok) * M + row] = acc[i][j];
+    }
+  }
+}
+
 __device__ void CombNormCols(float* comb, float eps) {
   for (int d = 0; d < kHc; ++d) {
     float sum = eps;
@@ -718,6 +785,16 @@ int glm53_matvec_small(int type, const void* W, const float* x, float* out,
   const dim3 grid((M + rows_per_block - 1) / rows_per_block, n);
   if (n == 0)
     return 0;
+  if (n > 1 && K % kGemmK == 0 && (type == 8 || type == 0)) {
+    const dim3 tiles((M + kGemmTile - 1) / kGemmTile,
+                     (n + kGemmTile - 1) / kGemmTile);
+    if (type == 8) {
+      GemmSmallKernel<true><<<tiles, 256, 0, stream>>>(W, x, out, M, K, n);
+    } else {
+      GemmSmallKernel<false><<<tiles, 256, 0, stream>>>(W, x, out, M, K, n);
+    }
+    return LaunchStatus();
+  }
   if (type == 8) {
     if (K % 32 != 0 || wave != 32)
       return 1;

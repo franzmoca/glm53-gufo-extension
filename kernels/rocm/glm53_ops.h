@@ -22,6 +22,7 @@ int glm53_layernorm(const float* x, const float* w, const float* b, float* out,
 
 // out [n][M] = x [n][K] W[M, K]^T for F32 (type 0) or Q8_0 (type 8) weights
 // with K a multiple of 32: the small projections mmvq/MMQ do not take.
+// n > 1 takes a tiled kernel (a different summation order than n == 1).
 int glm53_matvec_small(int type, const void* W, const float* x, float* out,
                        uint32_t M, uint32_t K, uint32_t n, hipStream_t stream);
 
