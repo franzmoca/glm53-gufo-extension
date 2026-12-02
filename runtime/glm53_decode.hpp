@@ -59,6 +59,8 @@ private:
   bool Grouped(const DeviceTensor& w, const float* x, float* y, int M, int K,
                int groups);
   bool BoundRoutedGrid();
+  bool RoutedF16Pair(const LayerWeights& L) const;
+  bool RoutedF16(const LayerWeights& L);
   bool Routed(const DeviceTensor& w, const float* x, const std::int32_t* ids,
               float* y, int M, int K, int tokens, int used);
   bool HcPre(const DeviceTensor& fn, const DeviceTensor& scale,
@@ -113,6 +115,10 @@ private:
   std::int32_t* ids_ = nullptr;
   float *gate_ = nullptr, *up_ = nullptr, *act_ = nullptr, *y_ = nullptr;
   float *shared_ = nullptr, *mean_ = nullptr, *logits_ = nullptr;
+  std::uint16_t *x_half_ = nullptr, *mid_half_ = nullptr;
+  std::int32_t *plan_rows_ = nullptr, *plan_bounds_ = nullptr;
+  std::int32_t* plan_tiles_ = nullptr;
+  float* ones_ = nullptr;  // unit combine weights, max_chunk_ * k
   std::vector<float> embed_host_;
   std::vector<std::int32_t> ids_host_;
   std::vector<unsigned> expert_rows_;

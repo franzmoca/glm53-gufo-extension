@@ -4,6 +4,7 @@
 // Flash UD-Q2_K_XL and UD-Q3_K_XL builds use.
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,7 @@
 
 #include "glm53_dense_f16.h"
 #include "glm53_mmq.h"
+#include "glm53_routed_f16.h"
 
 namespace {
 
@@ -191,6 +193,83 @@ void CheckDenseF16(const TypeCase& t, std::mt19937& rng, int N, int groups) {
   (void)hipFree(dy);
 }
 
+// glm53_routed_f16 through the device plan: the gate/up pair (clamped
+// SwiGLU times the route weight) when `pair`, else one projection.
+void CheckRoutedF16(const TypeCase& t, std::mt19937& rng, bool pair) {
+  constexpr int kExperts = 7, kUsed = 3, M = 256, K = 512, kTokens = 40;
+  constexpr float kLimit = 10.0F;
+  const std::size_t expert_blocks =
+      static_cast<std::size_t>(M) * K / t.block_values;
+  const std::size_t expert_bytes = expert_blocks * t.block_bytes;
+  const auto wg = RandomBlocks(t, kExperts * expert_blocks, rng);
+  const auto wu = RandomBlocks(t, kExperts * expert_blocks, rng);
+  const std::vector<float> x = Activations(rng, kTokens, K, true);
+  std::vector<int32_t> ids(kTokens * kUsed);
+  std::vector<float> route(kTokens * kUsed);
+  std::uniform_real_distribution<float> unit(0.1F, 1.0F);
+  for (int tok = 0; tok < kTokens; ++tok) {
+    for (int s = 0; s < kUsed; ++s) {
+      ids[tok * kUsed + s] = (tok * 5 + 2 * s) % kExperts;
+      route[tok * kUsed + s] = unit(rng);
+    }
+  }
+  std::vector<double> want(static_cast<std::size_t>(kTokens) * kUsed * M);
+  for (int slot = 0; slot < kTokens * kUsed; ++slot) {
+    const float* xt = x.data() + (slot / kUsed) * K;
+    const std::size_t off = ids[slot] * expert_bytes;
+    for (int r = 0; r < M; ++r) {
+      const double g = RowDot(t, wg.data() + off, r, K, xt);
+      double v = g;
+      if (pair) {
+        const double u = RowDot(t, wu.data() + off, r, K, xt);
+        const double gc = std::min(g, static_cast<double>(kLimit));
+        const double uc = std::clamp(u, -static_cast<double>(kLimit),
+                                     static_cast<double>(kLimit));
+        v = route[slot] * gc / (1.0 + std::exp(-gc)) * uc;
+      }
+      want[static_cast<std::size_t>(slot) * M + r] = v;
+    }
+  }
+  const uint32_t slots = kTokens * kUsed;
+  const uint32_t cap = slots / 64 + kExperts;
+  auto* dwg = Device(wg);
+  auto* dwu = Device(wu);
+  auto* dx = Device(x);
+  auto* dids = Device(ids);
+  auto* droute = Device(route);
+  uint16_t* xh = nullptr;
+  int32_t *rows = nullptr, *bounds = nullptr, *tiles = nullptr;
+  float* dy = nullptr;
+  (void)hipMalloc(&xh, x.size() * sizeof(uint16_t));
+  (void)hipMalloc(&rows, slots * sizeof(int32_t));
+  (void)hipMalloc(&bounds, (kExperts + 1) * sizeof(int32_t));
+  (void)hipMalloc(&tiles, cap * sizeof(int32_t));
+  (void)hipMalloc(&dy, want.size() * sizeof(float));
+  int status = glm53_to_half(dx, xh, x.size(), nullptr);
+  status = status != 0 ? status
+                       : glm53_routed_plan_device(dids, slots, kExperts, rows,
+                                                  bounds, tiles, nullptr);
+  status = status != 0 ? status
+                       : glm53_routed_f16(t.type, dwg, pair ? dwu : nullptr,
+                                          expert_bytes, xh, kUsed, rows, bounds,
+                                          tiles, cap, droute, kLimit, dy, 0, M,
+                                          K, nullptr, nullptr, nullptr);
+  const double error =
+      status == 0 ? RelativeError(Host(dy, want.size()), want) : INFINITY;
+  const bool ok = error < 2e-2;
+  std::printf("%s %-8s routed f16 %s rel_err=%.2e\n", ok ? "PASS" : "FAIL",
+              t.name, pair ? "pair  " : "single", error);
+  if (!ok)
+    ++g_failures;
+  for (void* p : {static_cast<void*>(dwg), static_cast<void*>(dwu),
+                  static_cast<void*>(dx), static_cast<void*>(dids),
+                  static_cast<void*>(droute), static_cast<void*>(xh),
+                  static_cast<void*>(rows), static_cast<void*>(bounds),
+                  static_cast<void*>(tiles), static_cast<void*>(dy)}) {
+    (void)hipFree(p);
+  }
+}
+
 void CheckRouted(const TypeCase& t, std::mt19937& rng, int kTokens) {
   constexpr int kExperts = 7, kUsed = 3, M = 64, K = 512;
   const std::size_t expert_blocks =
@@ -259,6 +338,10 @@ int main() {
     CheckDense(t, rng, 40, true);
     CheckRouted(t, rng, 2);
     CheckRouted(t, rng, 12);
+    if (glm53_routed_f16_pair_type(t.type))
+      CheckRoutedF16(t, rng, true);
+    if (glm53_routed_f16_single_type(t.type))
+      CheckRoutedF16(t, rng, false);
     if (t.type == 8 || t.type == 13 || t.type == 14) {
       CheckDenseF16(t, rng, 130, 1);
       CheckDenseF16(t, rng, 40, 2);

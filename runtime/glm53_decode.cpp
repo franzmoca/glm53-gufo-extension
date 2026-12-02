@@ -9,6 +9,7 @@
 #include "glm53_dense_f16.h"
 #include "glm53_mmq.h"
 #include "glm53_ops.h"
+#include "glm53_routed_f16.h"
 
 namespace gufo::models::glm53 {
 namespace {
@@ -131,6 +132,20 @@ std::unique_ptr<Decoder> Decoder::Create(const Model& model,
   d->shared_ = d->Alloc(T * dm);
   d->mean_ = d->Alloc(T * dm);
   d->logits_ = d->Alloc(T * c.n_vocab);
+  // FP16 routed prefill: halves are allocated as floats (twice the room).
+  const std::size_t slots = T * c.n_expert_used;
+  d->x_half_ = reinterpret_cast<std::uint16_t*>(d->Alloc(T * dm));
+  d->mid_half_ = reinterpret_cast<std::uint16_t*>(d->Alloc(slots * c.d_ff_exp));
+  d->plan_rows_ = reinterpret_cast<std::int32_t*>(d->Alloc(slots));
+  d->plan_bounds_ = reinterpret_cast<std::int32_t*>(d->Alloc(c.n_expert + 1));
+  d->plan_tiles_ =
+      reinterpret_cast<std::int32_t*>(d->Alloc(slots / 64 + c.n_expert));
+  d->ones_ = d->Alloc(slots);
+  if (d->ones_ != nullptr) {
+    const std::vector<float> ones(slots, 1.0F);
+    (void)hipMemcpy(d->ones_, ones.data(), slots * sizeof(float),
+                    hipMemcpyHostToDevice);
+  }
   d->embed_host_.resize(T * dm);
   if (d->failed_) {
     if (error)
@@ -205,6 +220,55 @@ bool Decoder::BoundRoutedGrid() {
   glm53_mmq_set_routed_tile_cols(glm53_mmq_routed_tile_cols_for_counts(
       expert_rows_.data(), static_cast<int>(c.n_expert)));
   return true;
+}
+
+// Whether a chunk's routed gate/up pair runs on the FP16 matrix cores.
+bool Decoder::RoutedF16Pair(const LayerWeights& L) const {
+  return L.ffn_gate_exps.type == L.ffn_up_exps.type &&
+         glm53_routed_f16_pair_type(L.ffn_gate_exps.type) &&
+         model_.config().d_model % 256 == 0;
+}
+
+// Routed experts of a chunk on the FP16 matrix cores: the device-side plan
+// groups the slots by expert, the gate/up pair writes
+// route_w * silu(min(gate, clamp)) * clamp(up), and the down projection runs
+// on those rows (FP16 kernel when it takes the type, else MMQ). y_ receives
+// the weighted rows.
+bool Decoder::RoutedF16(const LayerWeights& L) {
+  const Config& c = model_.config();
+  const std::uint32_t k = c.n_expert_used;
+  const std::uint32_t dm = c.d_model;
+  const std::uint32_t fe = c.d_ff_exp;
+  const std::uint32_t slots = n_ * k;
+  const std::uint32_t cap = slots / 64 + c.n_expert;
+  const std::uint64_t gate_bytes = L.ffn_gate_exps.bytes / c.n_expert;
+  const std::uint64_t down_bytes = L.ffn_down_exps.bytes / c.n_expert;
+  const bool down_f16 =
+      glm53_routed_f16_single_type(L.ffn_down_exps.type) && fe % 256 == 0;
+  bool ok =
+      glm53_to_half(xn_, x_half_, static_cast<std::uint64_t>(n_) * dm,
+                    stream_) == 0 &&
+      glm53_routed_plan_device(ids_, slots, c.n_expert, plan_rows_,
+                               plan_bounds_, plan_tiles_, stream_) == 0 &&
+      glm53_routed_f16(
+          L.ffn_gate_exps.type, L.ffn_gate_exps.ptr, L.ffn_up_exps.ptr,
+          gate_bytes, x_half_, k, plan_rows_, plan_bounds_, plan_tiles_, cap,
+          weights_, L.clamp_exp,
+          down_f16 ? static_cast<void*>(mid_half_) : static_cast<void*>(act_),
+          down_f16 ? 1 : 0, fe, dm, nullptr, nullptr, stream_) == 0;
+  if (down_f16) {
+    ok = ok && glm53_routed_f16(L.ffn_down_exps.type, L.ffn_down_exps.ptr,
+                                nullptr, down_bytes, mid_half_, 1, plan_rows_,
+                                plan_bounds_, plan_tiles_, cap, nullptr, 0.0F,
+                                y_, 0, dm, fe, nullptr, nullptr, stream_) == 0;
+  } else {
+    ok = ok && BoundRoutedGrid() &&
+         Routed(L.ffn_down_exps, act_, ids_, y_, static_cast<int>(dm),
+                static_cast<int>(fe), static_cast<int>(slots), 1);
+  }
+  if (!ok)
+    failed_ = true;
+  return ok;
 }
 
 // `groups` [M, K] weights, each over its own K columns of every x row.
@@ -386,18 +450,26 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
   const int idm = static_cast<int>(dm);
   const int n = static_cast<int>(n_);
   const int ik = static_cast<int>(k);
-  bool ok =
-      Matvec(L.ffn_gate_inp, xn_, router_) &&
-      glm53_moe_route(router_, F32(L.exp_probs_b), ids_, weights_, c.n_expert,
-                      k, c.expert_weights_norm ? 1 : 0, c.expert_weights_scale,
-                      n_, stream_) == 0 &&
-      BoundRoutedGrid() &&
-      Routed(L.ffn_gate_exps, xn_, ids_, gate_, fe, idm, n, ik) &&
-      Routed(L.ffn_up_exps, xn_, ids_, up_, fe, idm, n, ik) &&
-      glm53_swiglu(gate_, up_, act_, k * fe * n_, L.clamp_exp, stream_) == 0 &&
-      // Each (token, slot) row is its own input with one expert.
-      Routed(L.ffn_down_exps, act_, ids_, y_, idm, fe, n * ik, 1) &&
-      glm53_moe_combine(y_, weights_, nullptr, out_, k, dm, n_, stream_) == 0;
+  bool ok = Matvec(L.ffn_gate_inp, xn_, router_) &&
+            glm53_moe_route(router_, F32(L.exp_probs_b), ids_, weights_,
+                            c.n_expert, k, c.expert_weights_norm ? 1 : 0,
+                            c.expert_weights_scale, n_, stream_) == 0;
+  // The y_ rows' weights for the combine: the FP16 pair applies them itself.
+  const float* combine_w = weights_;
+  if (ok && n_ > 1 && RoutedF16Pair(L)) {
+    ok = RoutedF16(L);
+    combine_w = ones_;
+  } else {
+    ok = ok && BoundRoutedGrid() &&
+         Routed(L.ffn_gate_exps, xn_, ids_, gate_, fe, idm, n, ik) &&
+         Routed(L.ffn_up_exps, xn_, ids_, up_, fe, idm, n, ik) &&
+         glm53_swiglu(gate_, up_, act_, k * fe * n_, L.clamp_exp, stream_) ==
+             0 &&
+         // Each (token, slot) row is its own input with one expert.
+         Routed(L.ffn_down_exps, act_, ids_, y_, idm, fe, n * ik, 1);
+  }
+  ok = ok &&
+       glm53_moe_combine(y_, combine_w, nullptr, out_, k, dm, n_, stream_) == 0;
   Emit("ffn_moe_out", il, out_, dm);
   ok = ok && Matvec(L.ffn_gate_shexp, xn_, gate_) &&
        Matvec(L.ffn_up_shexp, xn_, up_) &&
@@ -406,7 +478,7 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
        Matvec(L.ffn_down_shexp, act_, shared_);
   Emit("ffn_shexp", il, shared_, dm);
   ok = ok &&
-       glm53_moe_combine(y_, weights_, shared_, out_, k, dm, n_, stream_) == 0;
+       glm53_moe_combine(y_, combine_w, shared_, out_, k, dm, n_, stream_) == 0;
   Emit("ffn_out", il, out_, dm);
   if (!ok)
     failed_ = true;
