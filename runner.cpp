@@ -9,6 +9,8 @@
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/host_budget.hpp>
+#include <gufo/ext/options.hpp>
+#include <gufo/ext/prompt_lookup.hpp>
 #include <gufo/ext/text.hpp>
 #include <limits>
 #include <memory>
@@ -36,6 +38,7 @@ constexpr std::string_view kStateAbi = "glm53-flash-gfx1151-state-v1";
 constexpr std::uint32_t kDefaultContext = 32768;
 constexpr std::uint32_t kPrefillChunk = 2048;
 constexpr std::size_t kBatchTransferStreams = 8;
+constexpr std::uint32_t kDefaultMtpDrafts = 2;
 
 std::size_t CacheCeilingBytes() {
   return std::max(HostSnapshotCeilingBytes(), HostSnapshotBudgetBytes());
@@ -89,13 +92,18 @@ public:
   void Invalidate() noexcept override {
     (void)adapter_->Invalidate(*slot_);
     position_ = 0;
+    lookup_.Clear();
   }
 
   [[nodiscard]] Decoder& session() const { return *session_; }
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
+  [[nodiscard]] speculative::PromptLookup<std::int32_t>& lookup() {
+    return lookup_;
+  }
 
 private:
+  speculative::PromptLookup<std::int32_t> lookup_;
   Decoder* session_{nullptr};
   cache::Adapter* adapter_{nullptr};
   cache::Slot* slot_{nullptr};
@@ -147,11 +155,13 @@ class Glm53TextRunner final : public HipTextModelRunner {
 public:
   Glm53TextRunner(std::shared_ptr<Model> model, std::string model_name,
                   std::uint32_t max_context, std::string artifact_fingerprint,
-                  std::size_t sessions)
+                  std::size_t sessions, bool use_mtp, std::uint32_t mtp_drafts)
       : model_(std::move(model)),
         model_name_(std::move(model_name)),
         max_context_(max_context),
         sessions_(sessions),
+        use_mtp_(use_mtp),
+        mtp_drafts_(mtp_drafts),
         eos_id_(model_->tokenizer().eos()),
         eot_id_(model_->tokenizer().Find(GlmTokens::kEndOfText)),
         user_id_(model_->tokenizer().Find(GlmTokens::kUser)),
@@ -177,7 +187,7 @@ public:
                                 std::size_t ram) const override {
     (void)ram;
     auto adapter = std::make_unique<ContinuationAdapter>(
-        model_, max_context_, component_identity_, kPrefillChunk);
+        model_, max_context_, component_identity_, kPrefillChunk, use_mtp_);
     return hip::CreateHipComponentCacheResources(
         std::move(adapter), ledger,
         {[] { return CacheCeilingBytes(); },
@@ -213,7 +223,7 @@ public:
                 .incremental_prefill = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
-                .multi_token_decode = false,
+                .multi_token_decode = use_mtp_,
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 1,
                 .prefix_reuse = true,
@@ -331,6 +341,7 @@ public:
       throw std::logic_error(
           "GLM-5.3 Flash reused prefix does not match checkpoint");
     }
+    RequireState(state).lookup().BeginRequest();
   }
 
   [[nodiscard]] TextPrefillStep Prefill(
@@ -347,6 +358,7 @@ public:
     const std::size_t consumed =
         std::min<std::size_t>(max_input_tokens, prompt.size() - offset);
     const auto tokens = EngineTokens(prompt.subspan(offset, consumed));
+    glm.lookup().BeginRequest();
     std::string error;
     if (!glm.session().Prefill(tokens.data(), tokens.size(), &error)) {
       throw std::runtime_error("GLM-5.3 Flash prefill failed: " + error);
@@ -382,6 +394,113 @@ public:
     glm.set_position(glm.position() + 1);
   }
 
+  [[nodiscard]] TextDecodeStep DecodeStep(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    auto& glm = RequireState(state);
+    Decoder& session = glm.session();
+    TextDecodeStep step;
+    if (max_tokens == 0)
+      return step;
+    if (glm.position() >= max_context_) {
+      step.stop = true;
+      return step;
+    }
+
+    sampling::SamplerState work = sampler;
+    TextDecodeSelection anchor = Select(glm, work);
+    const std::size_t room = std::min<std::size_t>(
+        {max_tokens - 1, max_context_ - glm.position() - 1,
+         Decoder::kVerifyMax - 1});
+
+    std::vector<std::int32_t> proposals;
+    speculative::PromptLookup<std::int32_t>::Match copy{};
+    if (!anchor.stop && room > 0 && use_mtp_) {
+      copy = Copy(glm, static_cast<std::int32_t>(anchor.token), work, room,
+                  &proposals);
+      if (proposals.empty() && mtp_drafts_ > 0 && session.mtp_enabled()) {
+        std::string error;
+        const std::uint32_t want = static_cast<std::uint32_t>(
+            std::min<std::size_t>(mtp_drafts_, room));
+        if (!session.DraftMtp(static_cast<std::int32_t>(anchor.token), want,
+                              &proposals, &error)) {
+          throw std::runtime_error("GLM-5.3 Flash MTP draft failed: " + error);
+        }
+      }
+    }
+
+    if (anchor.stop || proposals.empty()) {
+      step.stop = anchor.stop;
+      if (anchor.stop) {
+        step.terminal_logprobs = std::move(anchor.logprobs);
+      } else {
+        const auto tok = static_cast<std::int32_t>(anchor.token);
+        step.selections.push_back(std::move(anchor));
+        std::string error;
+        if (!session.Step(tok, &error)) {
+          throw std::runtime_error("GLM-5.3 Flash decode failed: " + error);
+        }
+        glm.set_position(session.position());
+      }
+      sampler.CopyDrawStateFrom(work);
+      return step;
+    }
+
+    const auto anchor_tok = static_cast<std::int32_t>(anchor.token);
+    work.Accept(anchor.token);
+    step.selections.push_back(std::move(anchor));
+
+    std::vector<std::int32_t> verify_tokens;
+    verify_tokens.reserve(1 + proposals.size());
+    verify_tokens.push_back(anchor_tok);
+    verify_tokens.insert(verify_tokens.end(), proposals.begin(),
+                         proposals.end());
+
+    std::string error;
+    if (!session.VerifyTokens(verify_tokens.data(), verify_tokens.size(),
+                              &error)) {
+      throw std::runtime_error("GLM-5.3 Flash verify failed: " + error);
+    }
+
+    std::uint32_t kept = 1;
+    const std::size_t vocab = model_->config().n_vocab;
+    for (std::uint32_t i = 0; i < proposals.size(); ++i) {
+      const std::span<const float> logits(session.PassLogits(i), vocab);
+      const auto token = static_cast<std::int32_t>(work.Sample(logits));
+      if (token != proposals[i]) {
+        work.DeferSample(static_cast<sampling::TokenId>(token));
+        break;
+      }
+      auto logprobs =
+          sampling::CollectLogprobs(logits, static_cast<TextRunnerToken>(token),
+                                    sampler.config().logprobs);
+      if (glm.stop_at_eos() && IsStopToken(token)) {
+        step.stop = true;
+        step.terminal_logprobs = std::move(logprobs);
+        break;
+      }
+      work.Accept(static_cast<sampling::TokenId>(token));
+      ++kept;
+      step.selections.push_back({.stop = false,
+                                 .token = static_cast<TextRunnerToken>(token),
+                                 .piece = DecodeToken(token),
+                                 .logprobs = std::move(logprobs)});
+    }
+
+    if (!session.Keep(kept, &error)) {
+      throw std::runtime_error("GLM-5.3 Flash Keep failed: " + error);
+    }
+    glm.set_position(session.position());
+    if (copy.length != 0) {
+      glm.lookup().Observe(copy.start, proposals.size(), kept - 1);
+    }
+    sampler.CopyDrawStateFrom(work);
+    step.draft_rounds = 1;
+    step.draft_tokens = proposals.size();
+    step.draft_accepted_tokens = kept - 1;
+    return step;
+  }
+
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
     return RequireState(state).position();
@@ -404,6 +523,33 @@ private:
     return selection;
   }
 
+  speculative::PromptLookup<std::int32_t>::Match Copy(
+      Glm53TextRunnerState& glm, std::int32_t anchor,
+      const sampling::SamplerState& sampler, std::size_t cap,
+      std::vector<std::int32_t>* copies) const {
+    using Lookup = speculative::PromptLookup<std::int32_t>;
+    Lookup& lk = glm.lookup();
+    const std::vector<std::int32_t>& committed = glm.session().History();
+    if (!lk.Step(committed.size()))
+      return {};
+    const bool sampled = !sampler.config().can_use_unmodified_argmax();
+    cap = std::min<std::size_t>(cap, Decoder::kVerifyMax - 1);
+    lk.Extend(committed, sampled);
+    const auto match =
+        lk.Find(committed, std::span<const std::int32_t>(&anchor, 1),
+                sampled ? Lookup::kSampledMinMatch : Lookup::kMinMatch, false);
+    if (match.length == 0)
+      return {};
+    const std::size_t avail = std::min(cap, committed.size() - match.start);
+    while (copies->size() < avail) {
+      const std::int32_t token = committed[match.start + copies->size()];
+      copies->push_back(token);
+      if (IsStopToken(token))
+        break;
+    }
+    return copies->empty() ? Lookup::Match{} : match;
+  }
+
   TextDecodeSelection Select(Glm53TextRunnerState& glm,
                              sampling::SamplerState& sampler) const {
     const auto& logits = glm.session().LastLogits();
@@ -424,6 +570,8 @@ private:
   std::string model_name_;
   std::uint32_t max_context_;
   std::size_t sessions_;
+  bool use_mtp_;
+  std::uint32_t mtp_drafts_;
   std::int32_t eos_id_;
   std::int32_t eot_id_;
   std::int32_t user_id_;
@@ -439,12 +587,26 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     if (error != nullptr)
       *error = std::move(msg);
   };
-  if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled) {
-    set_error("GLM-5.3 Flash: speculative decoding is not enabled yet");
+  if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled &&
+      options.speculative.backend != ext::TextSpeculativeBackend::kMtp) {
+    set_error(
+        "GLM-5.3 Flash uses its embedded MTP layer (blk.45): pass "
+        "--speculative mtp");
     return nullptr;
   }
   if (options.session_count == 0) {
     set_error("HTTP session count must be at least one");
+    return nullptr;
+  }
+
+  std::int64_t mtp_drafts_opt = kDefaultMtpDrafts;
+  if (const auto* val = ext::FindOption<std::int64_t>(options.provider_options,
+                                                      "--mtp-drafts")) {
+    mtp_drafts_opt = *val;
+  }
+  if (mtp_drafts_opt < 1 ||
+      mtp_drafts_opt >= static_cast<std::int64_t>(Decoder::kVerifyMax)) {
+    set_error("--mtp-drafts must be 1 to 7");
     return nullptr;
   }
 
@@ -467,6 +629,15 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
   }
   std::shared_ptr<Model> model(std::move(loaded));
 
+  const bool use_mtp =
+      options.speculative.backend == ext::TextSpeculativeBackend::kMtp;
+  if (use_mtp && !model->has_mtp()) {
+    set_error(
+        "GLM-5.3 Flash: --speculative mtp requested, but GGUF has no blk.45 "
+        "MTP weights");
+    return nullptr;
+  }
+
   std::uint32_t max_context = options.max_context;
   if (max_context == 0) {
     max_context = std::min<std::uint32_t>(model->config().context_length,
@@ -484,13 +655,16 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     }
     const std::string name(
         reader->GetMetadataString("general.name").value_or("GLM 5.3 Flash"));
-    server::Logger::Info("loader",
-                         "event=glm53_loaded resident_bytes=" +
-                             std::to_string(model->weight_bytes()) +
-                             " context=" + std::to_string(max_context));
+    server::Logger::Info(
+        "loader", "event=glm53_loaded resident_bytes=" +
+                      std::to_string(model->weight_bytes()) +
+                      " context=" + std::to_string(max_context) +
+                      " mtp=" + (use_mtp ? "on" : "off") + " mtp_drafts=" +
+                      std::to_string(use_mtp ? mtp_drafts_opt : 0));
     return std::make_shared<Glm53TextRunner>(
         std::move(model), name, max_context, std::move(model_fingerprint),
-        options.session_count);
+        options.session_count, use_mtp,
+        static_cast<std::uint32_t>(mtp_drafts_opt));
   } catch (const std::exception& e) {
     set_error(std::string("GLM-5.3 Flash runner init failed: ") + e.what());
     return nullptr;

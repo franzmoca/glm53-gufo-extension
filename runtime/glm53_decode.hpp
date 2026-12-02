@@ -20,11 +20,14 @@
 namespace gufo::models::glm53 {
 
 struct DecoderScratch {
+  static constexpr std::uint32_t kVerifyMax = 8;
+
   ~DecoderScratch();
   static std::shared_ptr<DecoderScratch> Create(const Model& model,
                                                 std::uint32_t max_context,
                                                 std::uint32_t max_chunk,
-                                                std::string* error);
+                                                std::string* error,
+                                                bool enable_verify = false);
 
   float* Alloc(std::size_t floats);
 
@@ -56,6 +59,13 @@ struct DecoderScratch {
   std::int32_t *plan_rows = nullptr, *plan_bounds = nullptr;
   std::int32_t* plan_tiles = nullptr;
   float* ones = nullptr;
+
+  // Verify / MTP scratch (allocated when enable_verify is true).
+  std::vector<float*> kda_state_snaps;  // [n_kda] x [(kVerifyMax-1)*64*128*128]
+  std::vector<float*> conv_state_snaps;  // [n_kda] x [(kVerifyMax-1)*3*3*di]
+  float* mtp_h = nullptr;                // [max_chunk][d_model]
+  float* verify_h = nullptr;             // [kVerifyMax][d_model]
+  float* verify_logits = nullptr;        // [kVerifyMax][n_vocab]
 };
 
 class Decoder {
@@ -69,19 +79,41 @@ public:
   Decoder(const Decoder&) = delete;
   Decoder& operator=(const Decoder&) = delete;
 
+  static constexpr std::uint32_t kVerifyMax = DecoderScratch::kVerifyMax;
+
   /// `max_chunk` bounds the tokens per forward (scratch scales with it).
   /// `shared_scratch` may be shared across serial sessions to avoid
   /// duplicating prefill buffers.
   static std::unique_ptr<Decoder> Create(
       const Model& model, std::uint32_t max_context, std::string* error,
       std::uint32_t max_chunk = 256,
-      std::shared_ptr<DecoderScratch> shared_scratch = nullptr);
+      std::shared_ptr<DecoderScratch> shared_scratch = nullptr,
+      bool enable_mtp = false);
 
   /// Runs `token` at the next position; the logits stay on the device.
   bool Step(std::int32_t token, std::string* error);
   /// Runs `count` tokens at the next positions, in chunks of max_chunk.
   bool Prefill(const std::int32_t* tokens, std::size_t count,
                std::string* error);
+
+  // Speculative decoding (MTP blk.45 + KDA verify/rollback).
+  bool DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
+                std::vector<std::int32_t>* out_drafts, std::string* error);
+  bool VerifyTokens(const std::int32_t* tokens, std::size_t count,
+                    std::string* error);
+  [[nodiscard]] const float* PassLogits(std::uint32_t index) const;
+  bool Keep(std::uint32_t kept, std::string* error);
+  [[nodiscard]] bool mtp_enabled() const noexcept { return mtp_enabled_; }
+  [[nodiscard]] void* MtpKvRows() const {
+    return mtp_enabled_ ? mla_cache_.at(mtp_slot_) : nullptr;
+  }
+  [[nodiscard]] void* MtpIdxKeyRows() const {
+    return mtp_enabled_ ? idx_keys_.at(mtp_slot_) : nullptr;
+  }
+  [[nodiscard]] void* MtpIdxGateRows() const {
+    return mtp_enabled_ ? idx_gates_.at(mtp_slot_) : nullptr;
+  }
+  [[nodiscard]] void* PendingH() const noexcept { return pending_h_; }
   /// Copies the logits of the last token run, or of every token of the last
   /// chunk when all_logits is set (token-major, n_vocab floats each).
   bool Logits(std::vector<float>* out, std::string* error) const;
@@ -139,6 +171,10 @@ private:
 
   float* Alloc(std::size_t floats);
   bool Forward(const std::int32_t* tokens, std::uint32_t n);
+  bool RunTrunk(const std::int32_t* tokens, std::uint32_t n, bool save_snaps);
+  bool RunMtp(const std::int32_t* tokens, const float* h_in,
+              std::uint32_t pos_start, std::uint32_t n, bool compute_logits,
+              float* h_out);
   bool Matvec(const DeviceTensor& w, const float* x, float* y);
   bool Grouped(const DeviceTensor& w, const float* x, float* y, int M, int K,
                int groups);
@@ -210,6 +246,14 @@ private:
   std::vector<float> embed_host_;
   std::vector<std::int32_t> ids_host_;
   std::vector<unsigned> expert_rows_;
+  bool mtp_enabled_ = false;
+  bool save_snaps_ = false;
+  std::uint32_t mtp_slot_ = 0;
+  float* pending_h_ = nullptr;  // [d_model], post-output_norm h_{pos - 1}
+  float draft_min_p_ = 0.7F;
+  std::vector<std::int32_t> pending_verify_tokens_;
+  std::vector<float> pass_logits_;
+  std::vector<float> draft_logits_;
   std::vector<std::int32_t> history_;
   std::vector<float> last_logits_;
   WriteHook write_hook_ = nullptr;

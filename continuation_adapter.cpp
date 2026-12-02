@@ -163,10 +163,12 @@ public:
 ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
                                          std::uint32_t context,
                                          cache::Identity identity,
-                                         std::uint32_t max_chunk)
+                                         std::uint32_t max_chunk,
+                                         bool enable_mtp)
     : model_(std::move(model)),
       context_(context),
       max_chunk_(max_chunk),
+      enable_mtp_(enable_mtp && model_ && model_->has_mtp()),
       identity_(std::move(identity)) {
   if (!model_ || identity_.empty() || context < 2) {
     throw std::invalid_argument("invalid GLM-5.3 Flash adapter configuration");
@@ -214,14 +216,34 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
          .row_bytes = idx_row_bytes,
          .rows_per_chunk = kMlaChunkRows});
   }
+  if (enable_mtp_) {
+    add(ContinuationPart::kMtpMlaRows, 0,
+        {.id = {},
+         .kind = cache::ComponentKind::kAppendRows,
+         .row_bytes = mla_row_bytes,
+         .rows_per_chunk = kMlaChunkRows});
+    add(ContinuationPart::kMtpIdxKeys, 0,
+        {.id = {},
+         .kind = cache::ComponentKind::kAppendRows,
+         .row_bytes = idx_row_bytes,
+         .rows_per_chunk = kMlaChunkRows});
+    add(ContinuationPart::kMtpIdxGates, 0,
+        {.id = {},
+         .kind = cache::ComponentKind::kAppendRows,
+         .row_bytes = idx_row_bytes,
+         .rows_per_chunk = kMlaChunkRows});
+  }
 
   const std::size_t kda_rec_bytes = static_cast<std::size_t>(cfg.n_head) *
                                     cfg.kda_head_dim * cfg.kda_head_dim *
                                     sizeof(float);
   const std::size_t kda_conv_bytes =
       static_cast<std::size_t>(3) * 3 * cfg.kda_d_inner() * sizeof(float);
+  const std::size_t pending_h_bytes =
+      enable_mtp_ ? static_cast<std::size_t>(cfg.d_model) * sizeof(float) : 0;
   const std::size_t total_kda_bytes =
-      static_cast<std::size_t>(n_kda_) * (kda_rec_bytes + kda_conv_bytes);
+      static_cast<std::size_t>(n_kda_) * (kda_rec_bytes + kda_conv_bytes) +
+      pending_h_bytes;
 
   add(ContinuationPart::kKdaState, 0,
       {.id = {},
@@ -244,7 +266,8 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       identity_.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
     }
   };
-  put(1);  // Component layout version 1
+  put(2);  // Component layout version 2 (with optional MTP)
+  put(enable_mtp_ ? 1U : 0U);
   put(context);
 }
 
@@ -317,13 +340,13 @@ std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
     cache::MutationGuard& guard) {
   std::string error;
   if (!shared_scratch_) {
-    shared_scratch_ =
-        DecoderScratch::Create(*model_, context_, max_chunk_, &error);
+    shared_scratch_ = DecoderScratch::Create(*model_, context_, max_chunk_,
+                                             &error, enable_mtp_);
     if (!shared_scratch_)
       throw std::runtime_error(error);
   }
-  auto session =
-      Decoder::Create(*model_, context_, &error, max_chunk_, shared_scratch_);
+  auto session = Decoder::Create(*model_, context_, &error, max_chunk_,
+                                 shared_scratch_, enable_mtp_);
   if (!session)
     throw std::runtime_error(error);
   return std::make_unique<State>(*this, guard, std::move(session));
@@ -362,6 +385,12 @@ void* ContinuationAdapter::RowBuffer(const State& state,
       return state.session->IdxKeyRows(c.mla_index);
     case ContinuationPart::kIdxGates:
       return state.session->IdxGateRows(c.mla_index);
+    case ContinuationPart::kMtpMlaRows:
+      return state.session->MtpKvRows();
+    case ContinuationPart::kMtpIdxKeys:
+      return state.session->MtpIdxKeyRows();
+    case ContinuationPart::kMtpIdxGates:
+      return state.session->MtpIdxGateRows();
     default:
       return nullptr;
   }
@@ -388,6 +417,10 @@ std::vector<ContinuationAdapter::Piece> ContinuationAdapter::PrivateRegion(
       for (std::uint32_t k = 0; k < n_kda_; ++k) {
         add(state.session->KdaState(k), rec_bytes, false);
         add(state.session->KdaConv(k), conv_bytes, false);
+      }
+      if (enable_mtp_) {
+        add(state.session->PendingH(),
+            static_cast<std::size_t>(cfg.d_model) * sizeof(float), false);
       }
       break;
     }

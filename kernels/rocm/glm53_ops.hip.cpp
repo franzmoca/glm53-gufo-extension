@@ -385,6 +385,35 @@ __global__ void ConvKernel(const float* x, float* state, const float* w,
   state[2 * channels + c] = s2;
 }
 
+__global__ void ConvSnapKernel(const float* x, float* state, float* snaps,
+                               const float* w, float* out, uint32_t channels,
+                               uint32_t n) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= channels)
+    return;
+  float s0 = state[c];
+  float s1 = state[channels + c];
+  float s2 = state[2 * channels + c];
+  const float* wc = w + static_cast<size_t>(c) * 4;
+  for (uint32_t t = 0; t < n; ++t) {
+    const float xv = x[static_cast<size_t>(t) * channels + c];
+    const float y = wc[0] * s0 + wc[1] * s1 + wc[2] * s2 + wc[3] * xv;
+    out[static_cast<size_t>(t) * channels + c] = y / (1.0F + expf(-y));
+    s0 = s1;
+    s1 = s2;
+    s2 = xv;
+    if (t + 1 < n) {
+      float* dst = snaps + static_cast<size_t>(t) * 3 * channels;
+      dst[c] = s0;
+      dst[channels + c] = s1;
+      dst[2 * channels + c] = s2;
+    }
+  }
+  state[c] = s0;
+  state[channels + c] = s1;
+  state[2 * channels + c] = s2;
+}
+
 // One block of 128 threads per (token, head) row.
 __global__ void KdaPrepKernel(float* q, float* k, const float* f,
                               const float* dt_b, const float* a, float* g,
@@ -442,6 +471,52 @@ __global__ void KdaScanKernel(float* state, const float* q, const float* k,
       o += r[i] * sq[i];
     }
     out[base + j] = o * (1.0F / sqrtf(static_cast<float>(kKdaDim)));
+  }
+  for (int i = 0; i < kKdaDim; ++i)
+    row[i] = r[i];
+}
+
+__global__ void KdaScanSnapKernel(float* state, float* snaps, const float* q,
+                                  const float* k, const float* v,
+                                  const float* g, const float* beta, float* out,
+                                  uint32_t heads, uint32_t n) {
+  __shared__ float sq[kKdaDim];
+  __shared__ float sk[kKdaDim];
+  __shared__ float sg[kKdaDim];
+  const uint32_t h = blockIdx.x;
+  const int j = static_cast<int>(threadIdx.x);
+  const size_t head_stride = static_cast<size_t>(kKdaDim) * kKdaDim;
+  const size_t snap_stride = static_cast<size_t>(heads) * head_stride;
+  float* row = state + (static_cast<size_t>(h) * kKdaDim + j) * kKdaDim;
+  float r[kKdaDim];
+  for (int i = 0; i < kKdaDim; ++i)
+    r[i] = row[i];
+  for (uint32_t t = 0; t < n; ++t) {
+    const size_t base = (static_cast<size_t>(t) * heads + h) * kKdaDim;
+    sq[j] = q[base + j];
+    sk[j] = k[base + j];
+    sg[j] = expf(g[base + j]);
+    __syncthreads();
+    float dot = 0.0F;
+    for (int i = 0; i < kKdaDim; ++i) {
+      r[i] *= sg[i];
+      dot += r[i] * sk[i];
+    }
+    const float delta =
+        (v[base + j] - dot) * beta[static_cast<size_t>(t) * heads + h];
+    float o = 0.0F;
+    for (int i = 0; i < kKdaDim; ++i) {
+      r[i] += delta * sk[i];
+      o += r[i] * sq[i];
+    }
+    out[base + j] = o * (1.0F / sqrtf(static_cast<float>(kKdaDim)));
+    if (t + 1 < n) {
+      float* dst = snaps + static_cast<size_t>(t) * snap_stride +
+                   (static_cast<size_t>(h) * kKdaDim + j) * kKdaDim;
+      for (int i = 0; i < kKdaDim; ++i)
+        dst[i] = r[i];
+    }
+    __syncthreads();
   }
   for (int i = 0; i < kKdaDim; ++i)
     row[i] = r[i];
@@ -1056,6 +1131,37 @@ __global__ void MoeCombineKernel(const float* y, const float* weights,
   out[t * dim + i] = sum + (shared != nullptr ? shared[t * dim + i] : 0.0F);
 }
 
+__global__ void AddKernel(const float* a, const float* b, float* out,
+                          uint32_t count) {
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count)
+    out[i] = a[i] + b[i];
+}
+
+__global__ void ConcatNormKernel(const float* e, const float* enorm,
+                                 const float* h, const float* hnorm, float* out,
+                                 uint32_t dim, float eps) {
+  __shared__ float red[32];
+  const size_t t = blockIdx.x;
+  const float* er = e + t * dim;
+  const float* hr = h + t * dim;
+  float* yr = out + t * (2 * dim);
+  float es = 0.0F;
+  float hs = 0.0F;
+  for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
+    es += er[i] * er[i];
+    hs += hr[i] * hr[i];
+  }
+  const float einv =
+      1.0F / sqrtf(BlockSum(es, red) / static_cast<float>(dim) + eps);
+  const float hinv =
+      1.0F / sqrtf(BlockSum(hs, red) / static_cast<float>(dim) + eps);
+  for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
+    yr[i] = er[i] * einv * enorm[i];
+    yr[dim + i] = hr[i] * hinv * hnorm[i];
+  }
+}
+
 unsigned Blocks(uint32_t count) {
   return (count + kBlock - 1) / kBlock;
 }
@@ -1088,7 +1194,7 @@ int glm53_matvec_small(int type, const void* W, const float* x, float* out,
   const dim3 grid((M + rows_per_block - 1) / rows_per_block, n);
   if (n == 0)
     return 0;
-  if (n > 1 && K % kGemmK == 0 && (type == 8 || type == 0)) {
+  if (n > 8 && K % kGemmK == 0 && (type == 8 || type == 0)) {
     const dim3 tiles((M + kGemmTile - 1) / kGemmTile,
                      (n + kGemmTile - 1) / kGemmTile);
     if (type == 8) {
@@ -1161,6 +1267,16 @@ int glm53_conv(const float* x, float* state, const float* w, float* out,
   return LaunchStatus();
 }
 
+int glm53_conv_snap(const float* x, float* state, float* snaps, const float* w,
+                    float* out, uint32_t channels, uint32_t n,
+                    hipStream_t stream) {
+  if (n <= 1 || snaps == nullptr)
+    return glm53_conv(x, state, w, out, channels, n, stream);
+  ConvSnapKernel<<<Blocks(channels), kBlock, 0, stream>>>(x, state, snaps, w,
+                                                          out, channels, n);
+  return LaunchStatus();
+}
+
 int glm53_kda_prep(float* q, float* k, const float* f, const float* dt_b,
                    const float* a, float* g, float* beta, uint32_t heads,
                    uint32_t n, float lower_bound, hipStream_t stream) {
@@ -1174,6 +1290,17 @@ int glm53_kda_scan(float* state, const float* q, const float* k, const float* v,
                    uint32_t heads, uint32_t n, hipStream_t stream) {
   KdaScanKernel<<<heads, kKdaDim, 0, stream>>>(state, q, k, v, g, beta, out,
                                                heads, n);
+  return LaunchStatus();
+}
+
+int glm53_kda_scan_snap(float* state, float* snaps, const float* q,
+                        const float* k, const float* v, const float* g,
+                        const float* beta, float* out, uint32_t heads,
+                        uint32_t n, hipStream_t stream) {
+  if (n <= 1 || snaps == nullptr)
+    return glm53_kda_scan(state, q, k, v, g, beta, out, heads, n, stream);
+  KdaScanSnapKernel<<<heads, kKdaDim, 0, stream>>>(state, snaps, q, k, v, g,
+                                                   beta, out, heads, n);
   return LaunchStatus();
 }
 
@@ -1198,7 +1325,7 @@ int glm53_mla_attn(const float* q, const float* cache, const int32_t* cells,
                    const uint32_t* n_cells, uint32_t max_cells, float scale,
                    float* scores, float* out, uint32_t heads, uint32_t n,
                    hipStream_t stream) {
-  if (n > 1 && heads == kAttnHeads) {
+  if (n > 8 && heads == kAttnHeads) {
     MlaAttnTiledKernel<<<n, kAttnHeads * kAttnParts, 0, stream>>>(
         q, cache, cells, n_cells, max_cells, scale, out);
   } else {
@@ -1224,7 +1351,7 @@ int glm53_kpool_scores(const float* q, const float* w, const float* pooled,
                        hipStream_t stream) {
   if (heads * dim > 4096 || heads > 64 || n_pool == 0)
     return 1;
-  if (n > 1 && heads == 32 && dim == 128) {
+  if (n > 8 && heads == 32 && dim == 128) {
     KpoolScoresWmmaKernel<<<dim3((n_pool + 511) / 512, n), 256, 0, stream>>>(
         q, w, pooled, n_pool, scale, scores, stride);
     return LaunchStatus();
@@ -1270,6 +1397,23 @@ int glm53_moe_combine(const float* y, const float* weights, const float* shared,
                       hipStream_t stream) {
   MoeCombineKernel<<<dim3(Blocks(dim), n), kBlock, 0, stream>>>(
       y, weights, shared, out, k, dim);
+  return LaunchStatus();
+}
+
+int glm53_add(const float* a, const float* b, float* out, uint32_t count,
+              hipStream_t stream) {
+  if (count == 0)
+    return 0;
+  AddKernel<<<Blocks(count), kBlock, 0, stream>>>(a, b, out, count);
+  return LaunchStatus();
+}
+
+int glm53_concat_norm(const float* e, const float* enorm, const float* h,
+                      const float* hnorm, float* out, uint32_t dim, uint32_t n,
+                      float eps, hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  ConcatNormKernel<<<n, kBlock, 0, stream>>>(e, enorm, h, hnorm, out, dim, eps);
   return LaunchStatus();
 }
 

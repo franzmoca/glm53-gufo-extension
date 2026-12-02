@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "glm53_dense_f16.h"
@@ -45,7 +47,7 @@ float* DecoderScratch::Alloc(std::size_t floats) {
 
 std::shared_ptr<DecoderScratch> DecoderScratch::Create(
     const Model& model, std::uint32_t max_context, std::uint32_t chunk,
-    std::string* error) {
+    std::string* error, bool enable_verify) {
   auto s = std::make_shared<DecoderScratch>();
   const Config& c = model.config();
   s->max_chunk = std::max<std::uint32_t>(chunk, 1);
@@ -91,9 +93,10 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
   s->qabs = s->Alloc(T * heads * lat);
   s->kv = s->Alloc(T * lat);
   // Attended cells per query: top pools + at most kpool - 1 tail cells.
-  // scores is only used by the n == 1 decode kernel (prefill uses WMMA).
+  // scores is used by the exact n <= kVerifyMax decode/verify kernel.
   s->max_cells = c.indexer_top_k + c.indexer_kpool;
-  s->scores = s->Alloc(heads * s->max_cells);
+  s->scores =
+      s->Alloc(static_cast<std::size_t>(kVerifyMax) * heads * s->max_cells);
   s->ik = s->Alloc(T * ih);
   s->iq = s->Alloc(T * c.indexer_n_head * ih);
   s->iw = s->Alloc(T * c.indexer_n_head);
@@ -128,6 +131,23 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
     (void)hipMemcpy(s->ones, ones.data(), slots * sizeof(float),
                     hipMemcpyHostToDevice);
   }
+  if (enable_verify) {
+    const std::size_t kda_snap_floats =
+        static_cast<std::size_t>(kVerifyMax - 1) * heads * c.kda_head_dim *
+        c.kda_head_dim;
+    const std::size_t conv_snap_floats =
+        static_cast<std::size_t>(kVerifyMax - 1) * 3 * 3 * di;
+    for (std::uint32_t il = 0; il < c.n_layer; ++il) {
+      if (!c.is_mla[il]) {
+        s->kda_state_snaps.push_back(s->Alloc(kda_snap_floats));
+        s->conv_state_snaps.push_back(s->Alloc(conv_snap_floats));
+      }
+    }
+    s->mtp_h = s->Alloc(T * dm);
+    s->verify_h = s->Alloc(kVerifyMax * dm);
+    s->verify_logits =
+        s->Alloc(static_cast<std::size_t>(kVerifyMax) * c.n_vocab);
+  }
   if (s->failed) {
     if (error)
       *error = "glm53: scratch allocation failed";
@@ -156,7 +176,8 @@ float* Decoder::Alloc(std::size_t floats) {
 
 std::unique_ptr<Decoder> Decoder::Create(
     const Model& model, std::uint32_t max_context, std::string* error,
-    std::uint32_t max_chunk, std::shared_ptr<DecoderScratch> shared_scratch) {
+    std::uint32_t max_chunk, std::shared_ptr<DecoderScratch> shared_scratch,
+    bool enable_mtp) {
   std::unique_ptr<Decoder> d(new Decoder(model));
   const Config& c = model.config();
   if (glm53_mmq_init(0) != 0 ||
@@ -169,11 +190,15 @@ std::unique_ptr<Decoder> Decoder::Create(
   glm53_pool_set_stream(d->stream_);
   d->max_context_ = max_context;
   d->max_chunk_ = std::max<std::uint32_t>(max_chunk, 1);
+  d->mtp_enabled_ = enable_mtp && model.has_mtp();
+  if (const char* env = std::getenv("GLM53_DRAFT_MIN_P")) {
+    d->draft_min_p_ = std::strtof(env, nullptr);
+  }
   if (shared_scratch) {
     d->scratch_ = std::move(shared_scratch);
   } else {
-    d->scratch_ =
-        DecoderScratch::Create(model, max_context, d->max_chunk_, error);
+    d->scratch_ = DecoderScratch::Create(model, max_context, d->max_chunk_,
+                                         error, d->mtp_enabled_);
     if (!d->scratch_)
       return nullptr;
   }
@@ -201,6 +226,16 @@ std::unique_ptr<Decoder> Decoder::Create(
       d->kda_state_.push_back(
           d->Alloc(heads * c.kda_head_dim * c.kda_head_dim));
     }
+  }
+  if (d->mtp_enabled_) {
+    d->mtp_slot_ = static_cast<std::uint32_t>(d->mla_cache_.size());
+    d->mla_cache_.push_back(d->Alloc(max_context * lat));
+    d->mla_cache_f16_.push_back(reinterpret_cast<std::uint16_t*>(
+        d->Alloc((max_context * lat + 1) / 2)));
+    d->idx_keys_.push_back(d->Alloc(max_context * ih));
+    d->idx_gates_.push_back(d->Alloc(max_context * ih));
+    d->idx_pooled_.push_back(d->Alloc(max_pools * ih));
+    d->pending_h_ = d->Alloc(dm);
   }
   DecoderScratch& s = *d->scratch_;
   d->x_ = s.x;
@@ -288,9 +323,10 @@ bool Decoder::Matvec(const DeviceTensor& w, const float* x, float* y) {
   int status = 0;
   if (w.type == kTypeF32 || (w.type == kTypeQ8_0 && K % 256 != 0)) {
     status = glm53_matvec_small(w.type, w.ptr, x, y, M, K, n_, stream_);
-  } else if (n_ == 1) {
+  } else if (n_ <= kVerifyMax) {
     status = glm53_mmq_dense_vec_typed(w.type, w.ptr, x, y, static_cast<int>(M),
-                                       1, static_cast<int>(K), stream_);
+                                       static_cast<int>(n_),
+                                       static_cast<int>(K), stream_);
   } else if (DenseF16(w.type, M, K)) {
     status = glm53_dense_f16(w.type, w.ptr, x, y, M, n_, K, 1, 0, stream_);
   } else {
@@ -387,8 +423,8 @@ bool Decoder::Grouped(const DeviceTensor& w, const float* x, float* y, int M,
                       int K, int groups) {
   const int n = static_cast<int>(n_);
   int status = 0;
-  if (n_ == 1) {
-    status = glm53_mmq_grouped_vec_typed(w.type, w.ptr, x, y, M, 1, K, groups,
+  if (n_ <= kVerifyMax) {
+    status = glm53_mmq_grouped_vec_typed(w.type, w.ptr, x, y, M, n, K, groups,
                                          stream_);
   } else if (DenseF16(w.type, static_cast<std::uint32_t>(M),
                       static_cast<std::uint32_t>(K))) {
@@ -410,10 +446,10 @@ bool Decoder::Routed(const DeviceTensor& w, const float* x,
                      int tokens, int used) {
   const int experts = static_cast<int>(model_.config().n_expert);
   const int status =
-      n_ == 1 ? glm53_mmq_moe_vec_typed(w.type, w.ptr, x, ids, y, M, K, tokens,
-                                        experts, used, stream_)
-              : glm53_mmq_moe_typed(w.type, w.ptr, x, ids, y, M, K, tokens,
-                                    experts, used, stream_);
+      n_ <= kVerifyMax ? glm53_mmq_moe_vec_typed(w.type, w.ptr, x, ids, y, M, K,
+                                                 tokens, experts, used, stream_)
+                       : glm53_mmq_moe_typed(w.type, w.ptr, x, ids, y, M, K,
+                                             tokens, experts, used, stream_);
   if (status != 0)
     failed_ = true;
   return status == 0;
@@ -442,12 +478,25 @@ bool Decoder::Kda(const LayerWeights& L, std::uint32_t slot, int il) {
   const Config& c = model_.config();
   const std::uint32_t di = c.kda_d_inner();
   float* conv = conv_state_[slot];
+  const bool snap = save_snaps_ && n_ > 1;
+  float* conv_snap = snap ? scratch_->conv_state_snaps[slot] : nullptr;
+  const std::size_t conv_snap_stride =
+      static_cast<std::size_t>(kVerifyMax - 1) * 3 * di;
   bool ok =
       Matvec(L.attn_q, xn_, q_) && Matvec(L.attn_k, xn_, k_) &&
       Matvec(L.attn_v, xn_, v_) &&
-      glm53_conv(q_, conv, F32(L.conv_q), qc_, di, n_, stream_) == 0 &&
-      glm53_conv(k_, conv + 3 * di, F32(L.conv_k), kc_, di, n_, stream_) == 0 &&
-      glm53_conv(v_, conv + 6 * di, F32(L.conv_v), vc_, di, n_, stream_) == 0;
+      (snap ? glm53_conv_snap(q_, conv, conv_snap, F32(L.conv_q), qc_, di, n_,
+                              stream_) == 0
+            : glm53_conv(q_, conv, F32(L.conv_q), qc_, di, n_, stream_) == 0) &&
+      (snap ? glm53_conv_snap(k_, conv + 3 * di, conv_snap + conv_snap_stride,
+                              F32(L.conv_k), kc_, di, n_, stream_) == 0
+            : glm53_conv(k_, conv + 3 * di, F32(L.conv_k), kc_, di, n_,
+                         stream_) == 0) &&
+      (snap ? glm53_conv_snap(v_, conv + 6 * di,
+                              conv_snap + 2 * conv_snap_stride, F32(L.conv_v),
+                              vc_, di, n_, stream_) == 0
+            : glm53_conv(v_, conv + 6 * di, F32(L.conv_v), vc_, di, n_,
+                         stream_) == 0);
   Emit("kda_q_conv", il, qc_, di);
   Emit("kda_k_conv", il, kc_, di);
   Emit("kda_v_conv", il, vc_, di);
@@ -457,11 +506,17 @@ bool Decoder::Kda(const LayerWeights& L, std::uint32_t slot, int il) {
                       c.n_head, n_, c.kda_gate_lower_bound, stream_) == 0;
   Emit("kda_g1", il, g_, di);
   Emit("kda_beta", il, beta_, c.n_head);
-  ok = ok &&
-       (n_ > 1 ? glm53_kda_wmma(kda_state_[slot], qc_, kc_, vc_, g_, beta_, o_,
-                                kda_scratch_, c.n_head, n_, stream_) == 0
-               : glm53_kda_scan(kda_state_[slot], qc_, kc_, vc_, g_, beta_, o_,
-                                c.n_head, n_, stream_) == 0);
+  if (snap) {
+    ok = ok && glm53_kda_scan_snap(
+                   kda_state_[slot], scratch_->kda_state_snaps[slot], qc_, kc_,
+                   vc_, g_, beta_, o_, c.n_head, n_, stream_) == 0;
+  } else if (n_ > 1) {
+    ok = ok && glm53_kda_wmma(kda_state_[slot], qc_, kc_, vc_, g_, beta_, o_,
+                              kda_scratch_, c.n_head, n_, stream_) == 0;
+  } else {
+    ok = ok && glm53_kda_scan(kda_state_[slot], qc_, kc_, vc_, g_, beta_, o_,
+                              c.n_head, n_, stream_) == 0;
+  }
   Emit("kda_scan_out", il, o_, di);
   ok = ok && Matvec(L.ssm_g_a, xn_, lr_) && Matvec(L.ssm_g_b, lr_, g2_) &&
        glm53_kda_out(o_, g2_, F32(L.ssm_norm), gated_, c.n_head * n_, c.rms_eps,
@@ -541,7 +596,7 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
   const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
   ok =
       ok &&
-      (n_ > 1 && c.n_head == 64
+      (n_ > kVerifyMax && c.n_head == 64
            ? glm53_mla_attn_wmma(qabs_, cache_f16, cells_, n_cells_, max_cells_,
                                  scale, lat_, c.n_head, n_, stream_) == 0
            : glm53_mla_attn(qabs_, cache, cells_, n_cells_, max_cells_, scale,
@@ -579,11 +634,11 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
                             c.expert_weights_scale, n_, stream_) == 0;
   // The y_ rows' weights for the combine: the FP16 pair applies them itself.
   const float* combine_w = weights_;
-  if (ok && n_ > 1 && RoutedF16Pair(L)) {
+  if (ok && n_ > kVerifyMax && RoutedF16Pair(L)) {
     ok = RoutedF16(L);
     combine_w = ones_;
   } else {
-    ok = ok && BoundRoutedGrid() &&
+    ok = ok && (n_ <= kVerifyMax || BoundRoutedGrid()) &&
          Routed(L.ffn_gate_exps, xn_, ids_, gate_, fe, idm, n, ik) &&
          Routed(L.ffn_up_exps, xn_, ids_, up_, fe, idm, n, ik) &&
          glm53_swiglu(gate_, up_, act_, k * fe * n_, L.clamp_exp, stream_) ==
@@ -608,12 +663,12 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
   return ok;
 }
 
-bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
-  if (write_hook_ != nullptr && n > 0)
-    write_hook_(write_hook_data_, pos_, pos_ + n);
+bool Decoder::RunTrunk(const std::int32_t* tokens, std::uint32_t n,
+                       bool save_snaps) {
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
   n_ = n;
+  save_snaps_ = save_snaps;
   for (std::uint32_t i = 0; i < n; ++i) {
     model_.Embed(tokens[i],
                  embed_host_.data() + static_cast<std::size_t>(i) * dm);
@@ -627,7 +682,7 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
   for (std::uint32_t il = 0; ok && il < c.n_layer; ++il) {
     const LayerWeights& L = model_.layers()[il];
     const int li = static_cast<int>(il);
-    const bool fuse = n_ > 1;
+    const bool fuse = n_ > kVerifyMax;
     ok = HcPre(L.hc_attn_fn, L.hc_attn_scale, L.hc_attn_base, L.attn_norm, li,
                "hc_attn_pre", "attn_norm", flat_ready) &&
          (L.is_mla ? Mla(L, slot_[il], li) : Kda(L, slot_[il], li)) &&
@@ -648,11 +703,63 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
     flat_ready = fuse_next;
     Emit("l_out", li, h_, kHc * dm);
   }
+  save_snaps_ = false;
   ok = ok && glm53_hc_mean(h_, mean_, dm, n_, stream_) == 0;
   Emit("hc_head", -1, mean_, dm);
   ok = ok && glm53_rmsnorm(mean_, F32(model_.output_norm()), xn_, dm, n_,
                            c.rms_eps, stream_) == 0;
   Emit("result_norm", -1, xn_, dm);
+  return ok;
+}
+
+bool Decoder::RunMtp(const std::int32_t* tokens, const float* h_in,
+                     std::uint32_t pos_start, std::uint32_t n,
+                     bool compute_logits, float* h_out) {
+  const Config& c = model_.config();
+  const LayerWeights& L = model_.mtp();
+  const std::uint32_t dm = c.d_model;
+  const std::uint32_t saved_pos = pos_;
+  const std::uint32_t saved_n = n_;
+  pos_ = pos_start;
+  n_ = n;
+  for (std::uint32_t i = 0; i < n; ++i) {
+    model_.Embed(tokens[i],
+                 embed_host_.data() + static_cast<std::size_t>(i) * dm);
+  }
+  const DeviceTensor& head_norm = L.shared_head_norm.ptr != nullptr
+                                      ? L.shared_head_norm
+                                      : model_.output_norm();
+  bool ok = hipMemcpyAsync(x_, embed_host_.data(),
+                           static_cast<std::size_t>(n) * dm * sizeof(float),
+                           hipMemcpyHostToDevice, stream_) == hipSuccess &&
+            glm53_concat_norm(x_, F32(L.enorm), h_in, F32(L.hnorm), flat_, dm,
+                              n, c.rms_eps, stream_) == 0 &&
+            Matvec(L.eh_proj, flat_, cur_) &&
+            glm53_rmsnorm(cur_, F32(L.attn_norm), xn_, dm, n, c.rms_eps,
+                          stream_) == 0 &&
+            Mla(L, mtp_slot_, -1) &&
+            glm53_add(out_, cur_, cur_, n * dm, stream_) == 0 &&
+            glm53_rmsnorm(cur_, F32(L.ffn_norm), xn_, dm, n, c.rms_eps,
+                          stream_) == 0 &&
+            Ffn(L, -1) && glm53_add(out_, cur_, cur_, n * dm, stream_) == 0 &&
+            glm53_rmsnorm(cur_, F32(head_norm), h_out, dm, n, c.rms_eps,
+                          stream_) == 0;
+  if (ok && compute_logits) {
+    ok = Matvec(model_.output(), h_out, logits_);
+  }
+  pos_ = saved_pos;
+  n_ = saved_n;
+  if (!ok)
+    failed_ = true;
+  return ok;
+}
+
+bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
+  if (write_hook_ != nullptr && n > 0)
+    write_hook_(write_hook_data_, pos_, pos_ + n);
+  const Config& c = model_.config();
+  const std::uint32_t dm = c.d_model;
+  bool ok = RunTrunk(tokens, n, /*save_snaps=*/false);
   // The LM head over every row, or the last one only.
   const std::uint32_t rows = all_logits_ ? n : 1;
   if (rows > scratch_->logits_rows_cap) {
@@ -671,6 +778,31 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
   Emit("result_output", -1, logits_, c.n_vocab);
   n_ = n;
   logit_rows_ = rows;
+  if (ok && mtp_enabled_) {
+    const std::size_t row_bytes = static_cast<std::size_t>(dm) * sizeof(float);
+    if (pos_ == 0) {
+      if (n > 1) {
+        ok = hipMemcpyAsync(scratch_->mtp_h, xn_,
+                            static_cast<std::size_t>(n - 1) * row_bytes,
+                            hipMemcpyDeviceToDevice, stream_) == hipSuccess &&
+             RunMtp(tokens + 1, scratch_->mtp_h, 0, n - 1,
+                    /*compute_logits=*/false, mean_);
+      }
+    } else {
+      ok = hipMemcpyAsync(scratch_->mtp_h, pending_h_, row_bytes,
+                          hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+      if (ok && n > 1) {
+        ok = hipMemcpyAsync(scratch_->mtp_h + dm, xn_,
+                            static_cast<std::size_t>(n - 1) * row_bytes,
+                            hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+      }
+      ok = ok && RunMtp(tokens, scratch_->mtp_h, pos_ - 1, n,
+                        /*compute_logits=*/false, mean_);
+    }
+    ok = ok && hipMemcpyAsync(
+                   pending_h_, xn_ + static_cast<std::size_t>(n - 1) * dm,
+                   row_bytes, hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+  }
   ok = ok && !failed_ && hipStreamSynchronize(stream_) == hipSuccess;
   if (ok) {
     pos_ += n;
@@ -685,6 +817,179 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
     }
   }
   return ok;
+}
+
+bool Decoder::DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
+                       std::vector<std::int32_t>* out_drafts,
+                       std::string* error) {
+  out_drafts->clear();
+  if (!mtp_enabled_ || pos_ == 0 || max_drafts == 0)
+    return true;
+  const Config& c = model_.config();
+  const std::uint32_t dm = c.d_model;
+  draft_logits_.resize(c.n_vocab);
+  float* h_cur = pending_h_;
+  std::int32_t tok = anchor;
+  float cum_p = 1.0F;
+  for (std::uint32_t step = 0; step < max_drafts; ++step) {
+    const std::uint32_t mtp_pos = pos_ - 1 + step;
+    if (mtp_pos >= max_context_)
+      break;
+    float* h_next = (step & 1U) == 0 ? scratch_->mtp_h : scratch_->mtp_h + dm;
+    if (!RunMtp(&tok, h_cur, mtp_pos, 1, /*compute_logits=*/true, h_next) ||
+        hipMemcpyAsync(draft_logits_.data(), logits_, c.n_vocab * sizeof(float),
+                       hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+        hipStreamSynchronize(stream_) != hipSuccess) {
+      if (error)
+        *error = "glm53: MTP draft forward failed";
+      return false;
+    }
+    std::int32_t best = 0;
+    float max_v = draft_logits_[0];
+    for (std::uint32_t i = 1; i < c.n_vocab; ++i) {
+      if (draft_logits_[i] > max_v) {
+        max_v = draft_logits_[i];
+        best = static_cast<std::int32_t>(i);
+      }
+    }
+    out_drafts->push_back(best);
+    if (step + 1 < max_drafts && draft_min_p_ > 0.0F) {
+      double sum_e = 0.0;
+      for (std::uint32_t i = 0; i < c.n_vocab; ++i) {
+        const float d = draft_logits_[i] - max_v;
+        if (d > -20.0F)
+          sum_e += std::exp(static_cast<double>(d));
+      }
+      cum_p *= static_cast<float>(1.0 / sum_e);
+      if (cum_p < draft_min_p_)
+        break;
+    }
+    tok = best;
+    h_cur = h_next;
+  }
+  return true;
+}
+
+bool Decoder::VerifyTokens(const std::int32_t* tokens, std::size_t count,
+                           std::string* error) {
+  if (count == 0 || count > kVerifyMax || pos_ + count > max_context_) {
+    if (error)
+      *error = "glm53: invalid verify token count";
+    return false;
+  }
+  if (scratch_->verify_logits == nullptr) {
+    if (error)
+      *error = "glm53: verify scratch not allocated";
+    return false;
+  }
+  if (write_hook_ != nullptr)
+    write_hook_(write_hook_data_, pos_,
+                pos_ + static_cast<std::uint32_t>(count));
+  const Config& c = model_.config();
+  const std::uint32_t dm = c.d_model;
+  const auto n = static_cast<std::uint32_t>(count);
+  bool ok = RunTrunk(tokens, n, /*save_snaps=*/true);
+  if (ok && mtp_enabled_) {
+    ok = hipMemcpyAsync(scratch_->verify_h, xn_,
+                        static_cast<std::size_t>(n) * dm * sizeof(float),
+                        hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+  }
+  n_ = n;
+  ok = ok && Matvec(model_.output(), xn_, scratch_->verify_logits);
+  pass_logits_.resize(static_cast<std::size_t>(n) * c.n_vocab);
+  ok = ok &&
+       hipMemcpyAsync(pass_logits_.data(), scratch_->verify_logits,
+                      pass_logits_.size() * sizeof(float),
+                      hipMemcpyDeviceToHost, stream_) == hipSuccess &&
+       hipStreamSynchronize(stream_) == hipSuccess;
+  if (!ok) {
+    failed_ = true;
+    if (error)
+      *error = "glm53: verify forward failed";
+    return false;
+  }
+  pending_verify_tokens_.assign(tokens, tokens + count);
+  return true;
+}
+
+const float* Decoder::PassLogits(std::uint32_t index) const {
+  return pass_logits_.data() +
+         static_cast<std::size_t>(index) * model_.config().n_vocab;
+}
+
+bool Decoder::Keep(std::uint32_t kept, std::string* error) {
+  const auto k = static_cast<std::uint32_t>(pending_verify_tokens_.size());
+  if (kept == 0 || kept > k) {
+    if (error)
+      *error = "glm53: invalid Keep count";
+    return false;
+  }
+  const Config& c = model_.config();
+  const std::uint32_t dm = c.d_model;
+  const std::uint32_t di = c.kda_d_inner();
+  if (kept < k) {
+    const std::size_t kda_bytes = static_cast<std::size_t>(c.n_head) *
+                                  c.kda_head_dim * c.kda_head_dim *
+                                  sizeof(float);
+    const std::size_t conv_1_bytes =
+        static_cast<std::size_t>(3) * di * sizeof(float);
+    const std::size_t conv_snap_stride =
+        static_cast<std::size_t>(kVerifyMax - 1) * 3 * di;
+    const std::size_t snap_idx = kept - 1;
+    for (std::size_t s = 0; s < kda_state_.size(); ++s) {
+      const float* ks =
+          scratch_->kda_state_snaps[s] + snap_idx * (kda_bytes / sizeof(float));
+      if (hipMemcpyAsync(kda_state_[s], ks, kda_bytes, hipMemcpyDeviceToDevice,
+                         stream_) != hipSuccess) {
+        if (error)
+          *error = "glm53: KDA rollback copy failed";
+        return false;
+      }
+      const float* cs = scratch_->conv_state_snaps[s];
+      for (std::size_t qkv = 0; qkv < 3; ++qkv) {
+        const float* src = cs + qkv * conv_snap_stride + snap_idx * 3 * di;
+        float* dst = conv_state_[s] + qkv * 3 * di;
+        if (hipMemcpyAsync(dst, src, conv_1_bytes, hipMemcpyDeviceToDevice,
+                           stream_) != hipSuccess) {
+          if (error)
+            *error = "glm53: conv rollback copy failed";
+          return false;
+        }
+      }
+    }
+  }
+  if (mtp_enabled_) {
+    const std::size_t row_bytes = static_cast<std::size_t>(dm) * sizeof(float);
+    bool ok = hipMemcpyAsync(scratch_->mtp_h, pending_h_, row_bytes,
+                             hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+    if (ok && kept > 1) {
+      ok = hipMemcpyAsync(scratch_->mtp_h + dm, scratch_->verify_h,
+                          static_cast<std::size_t>(kept - 1) * row_bytes,
+                          hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+    }
+    ok = ok && RunMtp(pending_verify_tokens_.data(), scratch_->mtp_h, pos_ - 1,
+                      kept, /*compute_logits=*/false, mean_);
+    ok = ok && hipMemcpyAsync(
+                   pending_h_,
+                   scratch_->verify_h + static_cast<std::size_t>(kept - 1) * dm,
+                   row_bytes, hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+    if (!ok) {
+      if (error)
+        *error = "glm53: MTP sync after Keep failed";
+      return false;
+    }
+  }
+  if (hipStreamSynchronize(stream_) != hipSuccess) {
+    if (error)
+      *error = "glm53: Keep stream sync failed";
+    return false;
+  }
+  history_.insert(history_.end(), pending_verify_tokens_.begin(),
+                  pending_verify_tokens_.begin() + kept);
+  last_logits_.assign(PassLogits(kept - 1), PassLogits(kept - 1) + c.n_vocab);
+  pos_ += kept;
+  pending_verify_tokens_.clear();
+  return true;
 }
 
 bool Decoder::Reset(std::string* error) {
@@ -750,6 +1055,26 @@ bool Decoder::FinishRestore(std::string* error) {
                          idx_pooled_[slot], 0, n_pools, kp, ih, stream_) != 0) {
       if (error)
         *error = "glm53: restore indexer pool rebuild failed";
+      return false;
+    }
+  }
+  if (mtp_enabled_ && pos_ > 1) {
+    const std::uint32_t mtp_rows = pos_ - 1;
+    const std::uint32_t mtp_pools = mtp_rows / kp;
+    const LayerWeights& L = model_.mtp();
+    if (glm53_to_half(mla_cache_[mtp_slot_], mla_cache_f16_[mtp_slot_],
+                      static_cast<std::uint64_t>(mtp_rows) * lat,
+                      stream_) != 0) {
+      if (error)
+        *error = "glm53: restore MTP FP16 cache rebuild failed";
+      return false;
+    }
+    if (mtp_pools > 0 &&
+        glm53_kpool_pool(idx_keys_[mtp_slot_], idx_gates_[mtp_slot_],
+                         F32(L.idx_pool_ape), idx_pooled_[mtp_slot_], 0,
+                         mtp_pools, kp, ih, stream_) != 0) {
+      if (error)
+        *error = "glm53: restore MTP indexer pool rebuild failed";
       return false;
     }
   }

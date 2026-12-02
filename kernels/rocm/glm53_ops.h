@@ -62,6 +62,12 @@ int glm53_hc_init(const float* x, float* h, uint32_t dim, uint32_t n,
 int glm53_conv(const float* x, float* state, const float* w, float* out,
                uint32_t channels, uint32_t n, hipStream_t stream);
 
+// Same as glm53_conv, saving the post-token state for tokens 0 .. n-2 into
+// snaps [n - 1][3][channels] (used for speculative verify rollback).
+int glm53_conv_snap(const float* x, float* state, float* snaps, const float* w,
+                    float* out, uint32_t channels, uint32_t n,
+                    hipStream_t stream);
+
 // KDA inputs per token and head: L2-normalize q and k [n][heads][128]
 // (eps 1e-6), the decay g = lower_bound * sigmoid(-(f + dt_b) * a[h]) and
 // beta [n][heads] = sigmoid(beta).
@@ -74,6 +80,13 @@ int glm53_kda_prep(float* q, float* k, const float* f, const float* dt_b,
 int glm53_kda_scan(float* state, const float* q, const float* k, const float* v,
                    const float* g, const float* beta, float* out,
                    uint32_t heads, uint32_t n, hipStream_t stream);
+
+// Same as glm53_kda_scan, saving the post-token state for tokens 0 .. n-2 into
+// snaps [n - 1][heads][128][128] (used for speculative verify rollback).
+int glm53_kda_scan_snap(float* state, float* snaps, const float* q,
+                        const float* k, const float* v, const float* g,
+                        const float* beta, float* out, uint32_t heads,
+                        uint32_t n, hipStream_t stream);
 
 // glm53_kda_scan's recurrence in the chunked (WY) form, 16 tokens at a
 // time: the same state and outputs up to rounding (tests/kda_chunk_test).
@@ -136,6 +149,15 @@ int glm53_swiglu(const float* gate, const float* up, float* out, uint32_t count,
 int glm53_moe_combine(const float* y, const float* weights, const float* shared,
                       float* out, uint32_t k, uint32_t dim, uint32_t n,
                       hipStream_t stream);
+
+// out[i] = a[i] + b[i] over `count` floats (out may alias a or b).
+int glm53_add(const float* a, const float* b, float* out, uint32_t count,
+              hipStream_t stream);
+
+// MTP input prep: out [n][2 * dim] = [rmsnorm(e, enorm), rmsnorm(h, hnorm)].
+int glm53_concat_norm(const float* e, const float* enorm, const float* h,
+                      const float* hnorm, float* out, uint32_t dim, uint32_t n,
+                      float eps, hipStream_t stream);
 
 }  // extern "C"
 

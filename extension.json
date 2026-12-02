@@ -25,11 +25,26 @@
       "model_ids": [
         "GLM 5.3 Flash"
       ],
+      "speculative": [
+        "mtp"
+      ],
       "target": "gufo_glm53flash_text",
       "entry": "glm53flash_provider_register"
     }
   ],
-  "options": [],
+  "options": [
+    {
+      "name": "--mtp-drafts",
+      "type": "integer",
+      "commands": [
+        "serve"
+      ],
+      "providers": [
+        "glm53"
+      ],
+      "help": "Most tokens embedded MTP (blk.45) drafts per step, 1 to 7 (default 2)"
+    }
+  ],
   "targets": {
     "gufo_glm53flash": {
       "requires": []

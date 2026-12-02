@@ -17,10 +17,13 @@ namespace gufo::models::glm53 {
 
 enum class ContinuationPart : std::uint8_t {
   kTokens,
-  kMlaRows,   // One MLA layer's FP32 latent KV rows
-  kIdxKeys,   // One MLA layer's FP32 indexer key rows
-  kIdxGates,  // One MLA layer's FP32 indexer gate rows
-  kKdaState,  // All 34 KDA layers' recurrent + conv states
+  kMlaRows,      // One MLA layer's FP32 latent KV rows
+  kIdxKeys,      // One MLA layer's FP32 indexer key rows
+  kIdxGates,     // One MLA layer's FP32 indexer gate rows
+  kMtpMlaRows,   // Optional MTP (blk.45) FP32 latent KV rows
+  kMtpIdxKeys,   // Optional MTP (blk.45) FP32 indexer key rows
+  kMtpIdxGates,  // Optional MTP (blk.45) FP32 indexer gate rows
+  kKdaState,     // All 34 KDA layers' recurrent + conv states (+ pending_h)
   kLogits,
   kMetadata,
 };
@@ -39,7 +42,8 @@ struct ContinuationComponent {
 class ContinuationAdapter final : public cache::Adapter {
 public:
   ContinuationAdapter(std::shared_ptr<Model> model, std::uint32_t context,
-                      cache::Identity identity, std::uint32_t max_chunk = 2048);
+                      cache::Identity identity, std::uint32_t max_chunk = 2048,
+                      bool enable_mtp = false);
   ~ContinuationAdapter() override;
 
   [[nodiscard]] Decoder& GetSession(cache::Slot& slot);
@@ -119,6 +123,7 @@ private:
   std::shared_ptr<DecoderScratch> shared_scratch_;
   std::uint32_t context_;
   std::uint32_t max_chunk_;
+  bool enable_mtp_{false};
   std::uint32_t n_mla_{0};
   std::uint32_t n_kda_{0};
   std::vector<ContinuationComponent> components_;

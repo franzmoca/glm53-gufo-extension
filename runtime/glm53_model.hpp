@@ -134,6 +134,9 @@ public:
     return layers_;
   }
   [[nodiscard]] const LayerWeights& mtp() const noexcept { return mtp_; }
+  [[nodiscard]] bool has_mtp() const noexcept {
+    return mtp_.is_mtp && mtp_.eh_proj.ptr != nullptr;
+  }
   [[nodiscard]] const DeviceTensor& output_norm() const noexcept {
     return output_norm_;
   }
