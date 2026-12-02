@@ -78,6 +78,13 @@
         "hip"
       ],
       "role": "test"
+    },
+    "glm53flash_kda_chunk_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
     }
   },
   "licenses": [

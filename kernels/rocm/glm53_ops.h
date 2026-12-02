@@ -69,6 +69,12 @@ int glm53_kda_scan(float* state, const float* q, const float* k, const float* v,
                    const float* g, const float* beta, float* out,
                    uint32_t heads, uint32_t n, hipStream_t stream);
 
+// glm53_kda_scan's recurrence in the chunked (WY) form, 16 tokens at a
+// time: the same state and outputs up to rounding.
+int glm53_kda_chunk(float* state, const float* q, const float* k,
+                    const float* v, const float* g, const float* beta,
+                    float* out, uint32_t heads, uint32_t n, hipStream_t stream);
+
 // out = rmsnorm(o, w[128]) * sigmoid(gate) per row of 128 (rows = n * heads).
 int glm53_kda_out(const float* o, const float* gate, const float* w, float* out,
                   uint32_t rows, float eps, hipStream_t stream);

@@ -411,6 +411,141 @@ __global__ void KdaScanKernel(float* state, const float* q, const float* k,
     row[i] = r[i];
 }
 
+// Chunked KDA: the recurrence of KdaScanKernel over kKdaChunk tokens at a
+// time in the WY form. With G the per-channel cumulative log decay inside
+// the chunk (G[s] = g[0] + ... + g[s]) and S0 the state entering it:
+//   U[s] = beta_s (v_s - S0 (k_s e^G[s]) - sum_{r<s} A[s][r] U[r]),
+//     A[s][r] = sum_i k_s,i k_r,i e^(G[s]i - G[r]i)
+//   o_t  = S0 (q_t e^G[t]) + sum_{s<=t} P[t][s] U[s],
+//     P[t][s] = sum_i q_t,i k_s,i e^(G[t]i - G[s]i)
+//   S    = S0 diag(e^G[last]) + sum_s U[s] (k_s e^(G[last] - G[s]))^T
+// Every exponent is <= 0. One block of 256 threads per head; thread (j, half)
+// keeps state row j, keys 64 half .. 64 half + 63, in registers.
+constexpr int kKdaChunk = 16;
+constexpr int kKdaHalf = kKdaDim / 2;
+
+__global__ void __launch_bounds__(256)
+    KdaChunkKernel(float* state, const float* q, const float* k, const float* v,
+                   const float* g, const float* beta, float* out,
+                   uint32_t heads, uint32_t n) {
+  __shared__ float sq[kKdaChunk][kKdaDim];
+  __shared__ float sk[kKdaChunk][kKdaDim];
+  __shared__ float sv[kKdaChunk][kKdaDim];
+  __shared__ float sg[kKdaChunk][kKdaDim];   // cumulative log decay G
+  __shared__ float skg[kKdaChunk][kKdaDim];  // k e^G, then k e^(G[last] - G)
+  __shared__ float sqg[kKdaChunk][kKdaDim];  // q e^G
+  __shared__ float su[kKdaChunk][kKdaDim];   // B, then U
+  __shared__ float sa[kKdaChunk][kKdaChunk];
+  __shared__ float sp[kKdaChunk][kKdaChunk];
+  __shared__ float sbeta[kKdaChunk];
+  const uint32_t h = blockIdx.x;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int j = tid / 2;
+  const int i0 = (tid % 2) * kKdaHalf;
+  float* row = state + (static_cast<size_t>(h) * kKdaDim + j) * kKdaDim + i0;
+  float st[kKdaHalf];
+  for (int ii = 0; ii < kKdaHalf; ++ii)
+    st[ii] = row[ii];
+  const float out_scale = 1.0F / sqrtf(static_cast<float>(kKdaDim));
+  for (uint32_t c0 = 0; c0 < n; c0 += kKdaChunk) {
+    const int cnt =
+        static_cast<int>(min(static_cast<uint32_t>(kKdaChunk), n - c0));
+    __syncthreads();
+    for (int e = tid; e < kKdaChunk * kKdaDim; e += 256) {
+      const int s = e / kKdaDim;
+      const int d = e % kKdaDim;
+      const bool live = s < cnt;
+      const size_t at =
+          ((static_cast<size_t>(c0) + s) * heads + h) * kKdaDim + d;
+      sq[s][d] = live ? q[at] : 0.0F;
+      sk[s][d] = live ? k[at] : 0.0F;
+      sv[s][d] = live ? v[at] : 0.0F;
+      sg[s][d] = live ? g[at] : 0.0F;
+    }
+    if (tid < kKdaChunk) {
+      sbeta[tid] =
+          tid < cnt ? beta[(static_cast<size_t>(c0) + tid) * heads + h] : 0.0F;
+    }
+    __syncthreads();
+    if (tid < kKdaDim) {  // prefix sums of the log decay, per channel
+      float acc = 0.0F;
+      for (int s = 0; s < kKdaChunk; ++s) {
+        acc += sg[s][tid];
+        sg[s][tid] = acc;
+        const float e = expf(acc);
+        skg[s][tid] = sk[s][tid] * e;
+        sqg[s][tid] = sq[s][tid] * e;
+      }
+    }
+    __syncthreads();
+    {  // P[t][s] (s <= t) and A[t][s] (s < t)
+      const int t = tid / kKdaChunk;
+      const int s = tid % kKdaChunk;
+      float p = 0.0F;
+      float a = 0.0F;
+      if (s <= t) {
+        for (int d = 0; d < kKdaDim; ++d) {
+          const float e = expf(sg[t][d] - sg[s][d]);
+          p += sq[t][d] * sk[s][d] * e;
+          a += sk[t][d] * sk[s][d] * e;
+        }
+      }
+      sp[t][s] = p;
+      sa[t][s] = s < t ? a : 0.0F;
+    }
+    // S0 (k_s e^G[s]) and S0 (q_t e^G[t]) for row j, halves summed in pairs.
+    float o_inter[kKdaChunk];
+    for (int s = 0; s < kKdaChunk; ++s) {
+      float w = 0.0F;
+      float o = 0.0F;
+      for (int ii = 0; ii < kKdaHalf; ++ii) {
+        w += st[ii] * skg[s][i0 + ii];
+        o += st[ii] * sqg[s][i0 + ii];
+      }
+      w += __shfl_xor(w, 1);
+      o += __shfl_xor(o, 1);
+      o_inter[s] = o;
+      if (i0 == 0)
+        su[s][j] = sbeta[s] * (sv[s][j] - w);
+    }
+    __syncthreads();
+    if (i0 == 0) {  // forward substitution, column j
+      for (int s = 1; s < cnt; ++s) {
+        float acc = 0.0F;
+        for (int r = 0; r < s; ++r)
+          acc += sa[s][r] * su[r][j];
+        su[s][j] -= sbeta[s] * acc;
+      }
+    }
+    __syncthreads();
+    if (i0 == 0) {
+      for (int t = 0; t < cnt; ++t) {
+        float o = o_inter[t];
+        for (int s = 0; s <= t; ++s)
+          o += sp[t][s] * su[s][j];
+        out[((static_cast<size_t>(c0) + t) * heads + h) * kKdaDim + j] =
+            o * out_scale;
+      }
+    }
+    // k e^(G[last] - G) for the state update (skg is free again).
+    const int last = cnt - 1;
+    for (int e = tid; e < kKdaChunk * kKdaDim; e += 256) {
+      const int s = e / kKdaDim;
+      const int d = e % kKdaDim;
+      skg[s][d] = sk[s][d] * expf(sg[last][d] - sg[s][d]);
+    }
+    __syncthreads();
+    for (int ii = 0; ii < kKdaHalf; ++ii) {
+      float acc = st[ii] * expf(sg[last][i0 + ii]);
+      for (int s = 0; s < cnt; ++s)
+        acc += su[s][j] * skg[s][i0 + ii];
+      st[ii] = acc;
+    }
+  }
+  for (int ii = 0; ii < kKdaHalf; ++ii)
+    row[ii] = st[ii];
+}
+
 __global__ void KdaOutKernel(const float* o, const float* gate, const float* w,
                              float* out, float eps) {
   __shared__ float red[32];
@@ -861,6 +996,17 @@ int glm53_kda_scan(float* state, const float* q, const float* k, const float* v,
                    uint32_t heads, uint32_t n, hipStream_t stream) {
   KdaScanKernel<<<heads, kKdaDim, 0, stream>>>(state, q, k, v, g, beta, out,
                                                heads, n);
+  return LaunchStatus();
+}
+
+int glm53_kda_chunk(float* state, const float* q, const float* k,
+                    const float* v, const float* g, const float* beta,
+                    float* out, uint32_t heads, uint32_t n,
+                    hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  KdaChunkKernel<<<heads, 256, 0, stream>>>(state, q, k, v, g, beta, out, heads,
+                                            n);
   return LaunchStatus();
 }
 
