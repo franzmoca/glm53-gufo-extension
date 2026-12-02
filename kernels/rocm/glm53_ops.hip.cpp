@@ -102,39 +102,60 @@ __global__ void LayerNormKernel(const float* x, const float* w, const float* b,
   }
 }
 
-// Vectorized 1-block-per-row FP32 matvec for n == 1 when M is small and K is
-// large (e.g. mHC mixers [24, 16384] and router [288, 4096]).
-__global__ void MatvecF32WideKernel(const float* __restrict__ W,
-                                    const float* __restrict__ x,
-                                    float* __restrict__ out, uint32_t K) {
+// Vectorized 1-block-per-row FP32 matvec for small batches (n <= kN) when K is
+// large (e.g. mHC mixers [24, 16384] and router [288, 4096]). Reads each weight
+// float4 once and reuses it across all n tokens.
+template<int kN>
+__global__ void MatvecF32WideBatchKernel(const float* __restrict__ W,
+                                         const float* __restrict__ x,
+                                         float* __restrict__ out, uint32_t M,
+                                         uint32_t K, uint32_t n) {
   __shared__ float red[32];
   const uint32_t row = blockIdx.x;
   const float* wr = W + static_cast<size_t>(row) * K;
   const uint32_t k4 = K / 4;
   const auto* w4 = reinterpret_cast<const float4*>(wr);
-  const auto* x4 = reinterpret_cast<const float4*>(x);
-  float sum = 0.0F;
+  float sum[kN];
+#pragma unroll
+  for (int t = 0; t < kN; ++t)
+    sum[t] = 0.0F;
   for (uint32_t i = threadIdx.x; i < k4; i += blockDim.x) {
     const float4 a = w4[i];
-    const float4 b = x4[i];
-    sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+#pragma unroll
+    for (int t = 0; t < kN; ++t) {
+      if (t < static_cast<int>(n)) {
+        const float4 b =
+            reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K)[i];
+        sum[t] += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+      }
+    }
   }
-  sum = BlockSum(sum, red);
-  if (threadIdx.x == 0)
-    out[row] = sum;
+#pragma unroll
+  for (int t = 0; t < kN; ++t) {
+    if (t < static_cast<int>(n)) {
+      const float s = BlockSum(sum[t], red);
+      if (threadIdx.x == 0)
+        out[static_cast<size_t>(t) * M + row] = s;
+      __syncthreads();
+    }
+  }
 }
 
-// One wave per output row; blockIdx.y is the token.
-template<bool kQ8>
-__global__ void MatvecSmallKernel(const void* W, const float* x, float* out,
-                                  uint32_t M, uint32_t K) {
+// One wave per output row; reads each weight once and accumulates across all
+// n <= kN tokens in registers.
+template<bool kQ8, int kN>
+__global__ void MatvecSmallBatchKernel(const void* W, const float* x,
+                                       float* out, uint32_t M, uint32_t K,
+                                       uint32_t n) {
   const uint32_t row =
       blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   const int lane = threadIdx.x % warpSize;
   if (row >= M)
     return;
-  const float* xt = x + static_cast<size_t>(blockIdx.y) * K;
-  float sum = 0.0F;
+  float sum[kN];
+#pragma unroll
+  for (int t = 0; t < kN; ++t)
+    sum[t] = 0.0F;
   if constexpr (kQ8) {
     const uint32_t blocks = K / 32;
     const auto* base =
@@ -142,19 +163,37 @@ __global__ void MatvecSmallKernel(const void* W, const float* x, float* out,
     for (uint32_t b = 0; b < blocks; ++b) {
       const uint8_t* blk = base + b * 34;
       const float d = __half2float(*reinterpret_cast<const __half*>(blk));
-      const auto q = static_cast<int8_t>(blk[2 + lane]);
-      sum += d * static_cast<float>(q) * xt[b * 32 + lane];
+      const float wv =
+          d * static_cast<float>(static_cast<int8_t>(blk[2 + lane]));
+      const uint32_t col = b * 32 + lane;
+#pragma unroll
+      for (int t = 0; t < kN; ++t) {
+        if (t < static_cast<int>(n))
+          sum[t] += wv * x[static_cast<size_t>(t) * K + col];
+      }
     }
   } else {
     const float* wr =
         static_cast<const float*>(W) + static_cast<size_t>(row) * K;
-    for (uint32_t i = lane; i < K; i += warpSize)
-      sum += wr[i] * xt[i];
+    for (uint32_t i = lane; i < K; i += warpSize) {
+      const float wv = wr[i];
+#pragma unroll
+      for (int t = 0; t < kN; ++t) {
+        if (t < static_cast<int>(n))
+          sum[t] += wv * x[static_cast<size_t>(t) * K + i];
+      }
+    }
   }
-  for (int o = warpSize / 2; o > 0; o >>= 1)
-    sum += __shfl_xor(sum, o);
-  if (lane == 0)
-    out[static_cast<size_t>(blockIdx.y) * M + row] = sum;
+#pragma unroll
+  for (int t = 0; t < kN; ++t) {
+    if (t < static_cast<int>(n)) {
+      float s = sum[t];
+      for (int o = warpSize / 2; o > 0; o >>= 1)
+        s += __shfl_xor(s, o);
+      if (lane == 0)
+        out[static_cast<size_t>(t) * M + row] = s;
+    }
+  }
 }
 
 // Tiled out [n][M] = x [n][K] W^T for chunks: a 256-thread block computes 64
@@ -405,6 +444,350 @@ __global__ void ConvKernel(const float* x, float* state, const float* w,
   state[c] = s0;
   state[channels + c] = s1;
   state[2 * channels + c] = s2;
+}
+
+// Fused Q/K/V depthwise conv (kernel 4) + SiLU + optional verify snapshots.
+__global__ void ConvQkvKernel(
+    const float* __restrict__ q_in, const float* __restrict__ k_in,
+    const float* __restrict__ v_in, float* __restrict__ state_base,
+    float* __restrict__ snap_base, uint64_t snap_stride,
+    const float* __restrict__ wq, const float* __restrict__ wk,
+    const float* __restrict__ wv, float* __restrict__ q_out,
+    float* __restrict__ k_out, float* __restrict__ v_out, uint32_t channels,
+    uint32_t n) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= channels)
+    return;
+  const uint32_t which = blockIdx.y;
+  const float* x = which == 0 ? q_in : (which == 1 ? k_in : v_in);
+  const float* w = which == 0 ? wq : (which == 1 ? wk : wv);
+  float* out = which == 0 ? q_out : (which == 1 ? k_out : v_out);
+  float* state = state_base + static_cast<size_t>(which) * 3 * channels;
+  float* snaps = snap_base != nullptr
+                     ? snap_base + static_cast<size_t>(which) * snap_stride
+                     : nullptr;
+  float s0 = state[c];
+  float s1 = state[channels + c];
+  float s2 = state[2 * channels + c];
+  const float4 w4 =
+      *reinterpret_cast<const float4*>(w + static_cast<size_t>(c) * 4);
+  for (uint32_t t = 0; t < n; ++t) {
+    const float xv = x[static_cast<size_t>(t) * channels + c];
+    const float y = w4.x * s0 + w4.y * s1 + w4.z * s2 + w4.w * xv;
+    out[static_cast<size_t>(t) * channels + c] = y / (1.0F + expf(-y));
+    s0 = s1;
+    s1 = s2;
+    s2 = xv;
+    if (snaps != nullptr && t + 1 < n) {
+      float* dst = snaps + static_cast<size_t>(t) * 3 * channels;
+      dst[c] = s0;
+      dst[channels + c] = s1;
+      dst[2 * channels + c] = s2;
+    }
+  }
+  state[c] = s0;
+  state[channels + c] = s1;
+  state[2 * channels + c] = s2;
+}
+
+__device__ __forceinline__ void WriteKdaStateCoalesced(
+    float* s_matrix, uint32_t tid, const float4 (&resident)[32]) {
+  const uint32_t peer = tid & 3U;
+  const uint64_t group_row = static_cast<uint64_t>(tid & ~3U) * kKdaDim;
+  auto* dst4 = reinterpret_cast<float4*>(s_matrix + group_row);
+#pragma unroll
+  for (int vi = 0; vi < 32; vi += 4) {
+    float ax = resident[vi].x, ay = resident[vi].y, az = resident[vi].z,
+          aw = resident[vi].w;
+    float bx = resident[vi + 1].x, by = resident[vi + 1].y,
+          bz = resident[vi + 1].z, bw = resident[vi + 1].w;
+    float cx = resident[vi + 2].x, cy = resident[vi + 2].y,
+          cz = resident[vi + 2].z, cw = resident[vi + 2].w;
+    float dx = resident[vi + 3].x, dy = resident[vi + 3].y,
+          dz = resident[vi + 3].z, dw = resident[vi + 3].w;
+    asm volatile(""
+                 : "+v"(ax), "+v"(ay), "+v"(az), "+v"(aw), "+v"(bx), "+v"(by),
+                   "+v"(bz), "+v"(bw), "+v"(cx), "+v"(cy), "+v"(cz), "+v"(cw),
+                   "+v"(dx), "+v"(dy), "+v"(dz), "+v"(dw)
+                 :
+                 : "memory");
+    const auto xchg = [&](float& l, float& r, unsigned bit) {
+      const bool other = (tid & bit) != 0;
+      const float got = __shfl_xor(other ? l : r, bit);
+      l = other ? got : l;
+      r = other ? r : got;
+    };
+    xchg(ax, bx, 1);
+    xchg(ay, by, 1);
+    xchg(az, bz, 1);
+    xchg(aw, bw, 1);
+    xchg(cx, dx, 1);
+    xchg(cy, dy, 1);
+    xchg(cz, dz, 1);
+    xchg(cw, dw, 1);
+    xchg(ax, cx, 2);
+    xchg(ay, cy, 2);
+    xchg(az, cz, 2);
+    xchg(aw, cw, 2);
+    xchg(bx, dx, 2);
+    xchg(by, dy, 2);
+    xchg(bz, dz, 2);
+    xchg(bw, dw, 2);
+    dst4[vi + peer] = float4{ax, ay, az, aw};
+    dst4[32 + vi + peer] = float4{bx, by, bz, bw};
+    dst4[64 + vi + peer] = float4{cx, cy, cz, cw};
+    dst4[96 + vi + peer] = float4{dx, dy, dz, dw};
+    asm volatile("" ::: "memory");
+  }
+}
+
+// Fused KDA prep + register-resident recurrence + RMSNorm*sigmoid(g2) for
+// decode and speculative verify (one 128-thread block per head).
+__launch_bounds__(128, 1) __global__ void KdaFusedDecodeKernel(
+    float* __restrict__ state, float* __restrict__ snaps,
+    const float* __restrict__ q, const float* __restrict__ k,
+    const float* __restrict__ v, const float* __restrict__ f,
+    const float* __restrict__ dt_b, const float* __restrict__ a,
+    const float* __restrict__ beta_in, const float* __restrict__ g2,
+    const float* __restrict__ ssm_norm, float* __restrict__ out, uint32_t heads,
+    uint32_t n, float lower_bound, float rms_eps) {
+  const uint32_t h = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31U;
+  const uint32_t warp = tid >> 5U;
+
+  __shared__ float sq[kKdaDim];
+  __shared__ float sk[kKdaDim];
+  __shared__ float sg[kKdaDim];
+  __shared__ float w_q[4];
+  __shared__ float w_k[4];
+  __shared__ float w_o[4];
+
+  const uint64_t head_off = static_cast<uint64_t>(h) * kKdaDim * kKdaDim;
+  float* s_matrix = state + head_off;
+  const auto* s_in4 = reinterpret_cast<const float4*>(s_matrix + tid * kKdaDim);
+  float4 resident[32];
+#pragma unroll
+  for (int vi = 0; vi < 32; ++vi)
+    resident[vi] = s_in4[vi];
+
+  const float a_h = a[h];
+  const float dt_bi = dt_b[h * kKdaDim + tid];
+  const float norm_w = ssm_norm[tid];
+  const uint64_t d_inner = static_cast<uint64_t>(heads) * kKdaDim;
+  const uint64_t snap_stride = static_cast<uint64_t>(heads) * kKdaDim * kKdaDim;
+  constexpr float kInvSqrtD = 0.08838834764831845F;  // 1 / sqrt(128)
+  constexpr float kL2Eps = 1e-6F;
+
+  for (uint32_t t = 0; t < n; ++t) {
+    const uint64_t base = static_cast<uint64_t>(t) * d_inner + h * kKdaDim;
+
+    // 1. Decay alpha = exp(lower_bound * sigmoid(-((f + dt_b) * a_h)))
+    const float gv = lower_bound * Sigmoid(-((f[base + tid] + dt_bi) * a_h));
+    sg[tid] = expf(gv);
+
+    // 2. L2 norm of q and k
+    const float qv = q[base + tid];
+    const float kv = k[base + tid];
+    float qs = qv * qv;
+    float ks = kv * kv;
+    for (int off = 16; off > 0; off >>= 1) {
+      qs += __shfl_xor(qs, off);
+      ks += __shfl_xor(ks, off);
+    }
+    if (lane == 0) {
+      w_q[warp] = qs;
+      w_k[warp] = ks;
+    }
+    __syncthreads();
+    const float tot_q = w_q[0] + w_q[1] + w_q[2] + w_q[3];
+    const float tot_k = w_k[0] + w_k[1] + w_k[2] + w_k[3];
+    constexpr float kDimF = static_cast<float>(kKdaDim);
+    sq[tid] = qv / sqrtf(tot_q / kDimF + kL2Eps / kDimF) * kInvSqrtD;
+    sk[tid] = kv / sqrtf(tot_k / kDimF + kL2Eps / kDimF) * kInvSqrtD;
+    __syncthreads();
+
+    // 3. Recurrence over thread `tid`'s state row (32 float4s in registers)
+    const auto* g4 = reinterpret_cast<const float4*>(sg);
+    const auto* k4 = reinterpret_cast<const float4*>(sk);
+    const auto* q4 = reinterpret_cast<const float4*>(sq);
+    float dot = 0.0F;
+#pragma unroll
+    for (int vi = 0; vi < 32; ++vi) {
+      float4 st = resident[vi];
+      const float4 av = g4[vi];
+      const float4 kk = k4[vi];
+      st.x *= av.x;
+      st.y *= av.y;
+      st.z *= av.z;
+      st.w *= av.w;
+      resident[vi] = st;
+      dot += st.x * kk.x + st.y * kk.y + st.z * kk.z + st.w * kk.w;
+      if ((vi & 3) == 3)
+        asm volatile("" ::: "memory");
+    }
+    const float beta = Sigmoid(beta_in[static_cast<uint64_t>(t) * heads + h]);
+    const float delta = (v[base + tid] - dot) * beta;
+    float o = 0.0F;
+#pragma unroll
+    for (int vi = 0; vi < 32; ++vi) {
+      float4 st = resident[vi];
+      const float4 kk = k4[vi];
+      const float4 qq = q4[vi];
+      st.x = fmaf(delta, kk.x, st.x);
+      st.y = fmaf(delta, kk.y, st.y);
+      st.z = fmaf(delta, kk.z, st.z);
+      st.w = fmaf(delta, kk.w, st.w);
+      resident[vi] = st;
+      o += st.x * qq.x + st.y * qq.y + st.z * qq.z + st.w * qq.w;
+      if ((vi & 3) == 3)
+        asm volatile("" ::: "memory");
+    }
+    const float o_col = o * kInvSqrtD;
+
+    // 4. Per-head RMSNorm * sigmoid(g2)
+    float os = o_col * o_col;
+    for (int off = 16; off > 0; off >>= 1)
+      os += __shfl_xor(os, off);
+    if (lane == 0)
+      w_o[warp] = os;
+    __syncthreads();
+    const float tot_o = w_o[0] + w_o[1] + w_o[2] + w_o[3];
+    const float inv = 1.0F / sqrtf(tot_o / kDimF + rms_eps);
+    out[base + tid] = o_col * inv * norm_w * Sigmoid(g2[base + tid]);
+
+    if (snaps != nullptr && t + 1 < n) {
+      WriteKdaStateCoalesced(
+          snaps + static_cast<uint64_t>(t) * snap_stride + head_off, tid,
+          resident);
+    }
+    __syncthreads();
+  }
+
+  WriteKdaStateCoalesced(s_matrix, tid, resident);
+}
+
+// Single-launch vectorized rollback of all KDA state + conv buffers.
+__global__ void KdaRollbackKernel(float* const* __restrict__ kda_dst,
+                                  const float* const* __restrict__ kda_src,
+                                  uint64_t kda_floats,
+                                  float* const* __restrict__ conv_dst,
+                                  const float* const* __restrict__ conv_src,
+                                  uint64_t conv_1_floats,
+                                  uint64_t conv_snap_stride,
+                                  uint32_t snap_idx) {
+  const uint32_t s = blockIdx.y;
+  const uint64_t kda_v4 = kda_floats / 4;
+  const uint64_t conv_v4 = conv_1_floats / 4;
+  const uint64_t total_v4 = kda_v4 + 3 * conv_v4;
+  const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+  auto* kd = reinterpret_cast<float4*>(kda_dst[s]);
+  const auto* ks =
+      reinterpret_cast<const float4*>(kda_src[s] + snap_idx * kda_floats);
+  float* cd_base = conv_dst[s];
+  const float* cs_base = conv_src[s];
+  for (uint64_t i =
+           static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < total_v4; i += stride) {
+    if (i < kda_v4) {
+      kd[i] = ks[i];
+    } else {
+      const uint64_t ci = i - kda_v4;
+      const uint64_t qkv = ci / conv_v4;
+      const uint64_t off = ci - qkv * conv_v4;
+      auto* cd = reinterpret_cast<float4*>(cd_base + qkv * conv_1_floats);
+      const auto* cs = reinterpret_cast<const float4*>(
+          cs_base + qkv * conv_snap_stride + snap_idx * conv_1_floats);
+      cd[off] = cs[off];
+    }
+  }
+}
+
+// Two-stage GPU argmax (+ optional top-1 softmax probability) over n floats.
+constexpr uint32_t kArgmaxBlocks = 128;
+
+__global__ void DraftArgmaxStage1Kernel(const float* __restrict__ logits,
+                                        uint32_t n, float* __restrict__ b_max,
+                                        int32_t* __restrict__ b_idx) {
+  __shared__ float s_val[256];
+  __shared__ int32_t s_idx[256];
+  float best_v = -3.402823466e+38F;
+  int32_t best_i = 0;
+  const uint32_t stride = gridDim.x * blockDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+    const float v = logits[i];
+    if (v > best_v || (v == best_v && static_cast<int32_t>(i) < best_i)) {
+      best_v = v;
+      best_i = static_cast<int32_t>(i);
+    }
+  }
+  s_val[threadIdx.x] = best_v;
+  s_idx[threadIdx.x] = best_i;
+  __syncthreads();
+  for (uint32_t off = 128; off > 0; off >>= 1) {
+    if (threadIdx.x < off) {
+      const float ov = s_val[threadIdx.x + off];
+      const int32_t oi = s_idx[threadIdx.x + off];
+      if (ov > s_val[threadIdx.x] ||
+          (ov == s_val[threadIdx.x] && oi < s_idx[threadIdx.x])) {
+        s_val[threadIdx.x] = ov;
+        s_idx[threadIdx.x] = oi;
+      }
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    b_max[blockIdx.x] = s_val[0];
+    b_idx[blockIdx.x] = s_idx[0];
+  }
+}
+
+__global__ void DraftArgmaxStage2Kernel(const float* __restrict__ b_max,
+                                        const int32_t* __restrict__ b_idx,
+                                        const float* __restrict__ logits,
+                                        uint32_t n, int compute_prob,
+                                        int32_t* __restrict__ out_idx,
+                                        float* __restrict__ out_prob) {
+  __shared__ float s_val[kArgmaxBlocks];
+  __shared__ int32_t s_idx[kArgmaxBlocks];
+  __shared__ float s_max;
+  __shared__ float s_red[32];
+  if (threadIdx.x < kArgmaxBlocks) {
+    s_val[threadIdx.x] = b_max[threadIdx.x];
+    s_idx[threadIdx.x] = b_idx[threadIdx.x];
+  }
+  __syncthreads();
+  for (uint32_t off = kArgmaxBlocks / 2; off > 0; off >>= 1) {
+    if (threadIdx.x < off) {
+      const float ov = s_val[threadIdx.x + off];
+      const int32_t oi = s_idx[threadIdx.x + off];
+      if (ov > s_val[threadIdx.x] ||
+          (ov == s_val[threadIdx.x] && oi < s_idx[threadIdx.x])) {
+        s_val[threadIdx.x] = ov;
+        s_idx[threadIdx.x] = oi;
+      }
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    *out_idx = s_idx[0];
+    s_max = s_val[0];
+    if (!compute_prob && out_prob != nullptr)
+      *out_prob = 1.0F;
+  }
+  if (!compute_prob || out_prob == nullptr)
+    return;
+  __syncthreads();
+  const float mv = s_max;
+  float sum_e = 0.0F;
+  for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+    const float d = logits[i] - mv;
+    if (d > -20.0F)
+      sum_e += expf(d);
+  }
+  sum_e = BlockSum(sum_e, s_red);
+  if (threadIdx.x == 0)
+    *out_prob = 1.0F / sum_e;
 }
 
 __global__ void ConvSnapKernel(const float* x, float* state, float* snaps,
@@ -1383,9 +1766,31 @@ int glm53_matvec_small(int type, const void* W, const float* x, float* out,
                        uint32_t M, uint32_t K, uint32_t n, hipStream_t stream) {
   const int wave = WaveSize();
   const unsigned rows_per_block = kBlock / wave;
-  const dim3 grid((M + rows_per_block - 1) / rows_per_block, n);
+  const unsigned row_blocks = (M + rows_per_block - 1) / rows_per_block;
   if (n == 0)
     return 0;
+  if (type == 0 && n <= 16 && K >= 1024 && K % 4 == 0) {
+    const auto* wf = static_cast<const float*>(W);
+    if (n == 1)
+      MatvecF32WideBatchKernel<1>
+          <<<M, kBlock, 0, stream>>>(wf, x, out, M, K, 1);
+    else if (n == 2)
+      MatvecF32WideBatchKernel<2>
+          <<<M, kBlock, 0, stream>>>(wf, x, out, M, K, 2);
+    else if (n == 3)
+      MatvecF32WideBatchKernel<3>
+          <<<M, kBlock, 0, stream>>>(wf, x, out, M, K, 3);
+    else if (n == 4)
+      MatvecF32WideBatchKernel<4>
+          <<<M, kBlock, 0, stream>>>(wf, x, out, M, K, 4);
+    else if (n <= 8)
+      MatvecF32WideBatchKernel<8>
+          <<<M, kBlock, 0, stream>>>(wf, x, out, M, K, n);
+    else
+      MatvecF32WideBatchKernel<16>
+          <<<M, kBlock, 0, stream>>>(wf, x, out, M, K, n);
+    return LaunchStatus();
+  }
   if (n > 8 && K % kGemmK == 0 && (type == 8 || type == 0)) {
     const dim3 tiles((M + kGemmTile - 1) / kGemmTile,
                      (n + kGemmTile - 1) / kGemmTile);
@@ -1399,14 +1804,31 @@ int glm53_matvec_small(int type, const void* W, const float* x, float* out,
   if (type == 8) {
     if (K % 32 != 0 || wave != 32)
       return 1;
-    MatvecSmallKernel<true><<<grid, kBlock, 0, stream>>>(W, x, out, M, K);
+    if (n == 1)
+      MatvecSmallBatchKernel<true, 1>
+          <<<row_blocks, kBlock, 0, stream>>>(W, x, out, M, K, 1);
+    else if (n == 2)
+      MatvecSmallBatchKernel<true, 2>
+          <<<row_blocks, kBlock, 0, stream>>>(W, x, out, M, K, 2);
+    else if (n == 3)
+      MatvecSmallBatchKernel<true, 3>
+          <<<row_blocks, kBlock, 0, stream>>>(W, x, out, M, K, 3);
+    else if (n == 4)
+      MatvecSmallBatchKernel<true, 4>
+          <<<row_blocks, kBlock, 0, stream>>>(W, x, out, M, K, 4);
+    else
+      MatvecSmallBatchKernel<true, 8>
+          <<<row_blocks, kBlock, 0, stream>>>(W, x, out, M, K, n);
   } else if (type == 0) {
-    if (n == 1 && K >= 4096 && K % 4 == 0) {
-      MatvecF32WideKernel<<<M, kBlock, 0, stream>>>(
-          static_cast<const float*>(W), x, out, K);
-    } else {
-      MatvecSmallKernel<false><<<grid, kBlock, 0, stream>>>(W, x, out, M, K);
-    }
+    if (n == 1)
+      MatvecSmallBatchKernel<false, 1>
+          <<<row_blocks, kBlock, 0, stream>>>(W, x, out, M, K, 1);
+    else if (n <= 4)
+      MatvecSmallBatchKernel<false, 4>
+          <<<row_blocks, kBlock, 0, stream>>>(W, x, out, M, K, n);
+    else
+      MatvecSmallBatchKernel<false, 8>
+          <<<row_blocks, kBlock, 0, stream>>>(W, x, out, M, K, n);
   } else {
     return 1;
   }
@@ -1640,6 +2062,63 @@ int glm53_add(const float* a, const float* b, float* out, uint32_t count,
   if (count == 0)
     return 0;
   AddKernel<<<Blocks(count), kBlock, 0, stream>>>(a, b, out, count);
+  return LaunchStatus();
+}
+
+int glm53_conv_qkv(const float* q_in, const float* k_in, const float* v_in,
+                   float* state, float* snaps, uint64_t snap_stride,
+                   const float* wq, const float* wk, const float* wv,
+                   float* q_out, float* k_out, float* v_out, uint32_t channels,
+                   uint32_t n, hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  ConvQkvKernel<<<dim3(Blocks(channels), 3), kBlock, 0, stream>>>(
+      q_in, k_in, v_in, state, snaps, snap_stride, wq, wk, wv, q_out, k_out,
+      v_out, channels, n);
+  return LaunchStatus();
+}
+
+int glm53_kda_fused_decode(float* state, float* snaps, const float* q,
+                           const float* k, const float* v, const float* f,
+                           const float* dt_b, const float* a,
+                           const float* beta_in, const float* g2,
+                           const float* ssm_norm, float* out, uint32_t heads,
+                           uint32_t n, float lower_bound, float rms_eps,
+                           hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  KdaFusedDecodeKernel<<<heads, kKdaDim, 0, stream>>>(
+      state, snaps, q, k, v, f, dt_b, a, beta_in, g2, ssm_norm, out, heads, n,
+      lower_bound, rms_eps);
+  return LaunchStatus();
+}
+
+int glm53_kda_rollback(float* const* kda_dst, const float* const* kda_src,
+                       uint64_t kda_floats, float* const* conv_dst,
+                       const float* const* conv_src, uint64_t conv_1_floats,
+                       uint64_t conv_snap_stride, uint32_t n_layers,
+                       uint32_t snap_idx, hipStream_t stream) {
+  if (n_layers == 0)
+    return 0;
+  if (kda_floats % 4 != 0 || conv_1_floats % 4 != 0)
+    return 1;
+  KdaRollbackKernel<<<dim3(16, n_layers), kBlock, 0, stream>>>(
+      kda_dst, kda_src, kda_floats, conv_dst, conv_src, conv_1_floats,
+      conv_snap_stride, snap_idx);
+  return LaunchStatus();
+}
+
+int glm53_draft_argmax(const float* logits, uint32_t n, int compute_prob,
+                       void* scratch, int32_t* out_idx, float* out_prob,
+                       hipStream_t stream) {
+  if (n == 0 || scratch == nullptr || out_idx == nullptr)
+    return 1;
+  auto* b_max = static_cast<float*>(scratch);
+  auto* b_idx = reinterpret_cast<int32_t*>(b_max + kArgmaxBlocks);
+  DraftArgmaxStage1Kernel<<<kArgmaxBlocks, 256, 0, stream>>>(logits, n, b_max,
+                                                             b_idx);
+  DraftArgmaxStage2Kernel<<<1, 256, 0, stream>>>(
+      b_max, b_idx, logits, n, compute_prob, out_idx, out_prob);
   return LaunchStatus();
 }
 

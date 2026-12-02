@@ -655,6 +655,118 @@ struct Format<12> {
   }
 };
 
+/* Q6_K (210 bytes, 2-byte aligned blocks): 8 tasks of 32 values via
+ * LoadQ6K32/DecodeQ6K32 (two 16-value slices 32 apart at OffsetQ6K32). */
+template <>
+struct Format<14> {
+  static constexpr int kBlockBytes = 210;
+  static constexpr bool kIq1Grid = false;
+  static constexpr int kIq2Words = 0;
+  static constexpr bool kXReg = false;
+  using Raw = glm53_gemv_tasks::RawQ6K32;
+  static __device__ __forceinline__ Raw Load(const uint8_t* b, int t) {
+    return glm53_gemv_tasks::LoadQ6K32(b, t);
+  }
+  struct Decoded {
+    float w[32];
+  };
+  static __device__ __forceinline__ Decoded Decode(const Raw& a, int t,
+                                                   const uint32_t*,
+                                                   const Iq2Tab&) {
+    Decoded r;
+    glm53_gemv_tasks::DecodeQ6K32(a, t, r.w);
+    return r;
+  }
+  static __device__ __forceinline__ float AccDecoded(float acc,
+                                                     const Decoded& r, int t,
+                                                     const float* x) {
+    const float* xv = (x - 32 * t) + glm53_gemv_tasks::OffsetQ6K32(t);
+    acc = Accumulate<16>(acc, r.w, xv);
+    return Accumulate<16>(acc, r.w + 16, xv + 32);
+  }
+  static __device__ __forceinline__ float Acc(float acc, const Raw& a, int t,
+                                              const float* x, const uint32_t* g,
+                                              const Iq2Tab& tab) {
+    return AccDecoded(acc, Decode(a, t, g, tab), t, x);
+  }
+  static __device__ __forceinline__ float AccR(float acc, const Raw& a, int t,
+                                               const float (&xr)[32],
+                                               const uint32_t* grid,
+                                               const Iq2Tab& tab) {
+    return Acc(acc, a, t, xr, grid, tab);
+  }
+};
+
+/* IQ4_XS (136 bytes, 8-byte header + 8 x 16-byte sub-blocks): each task owns
+ * one contiguous 32-value sub-block (low nibbles [0..15], high nibbles
+ * [16..31]) decoded through kvalues_iq4nl. */
+template <>
+struct Format<23> {
+  static constexpr int kBlockBytes = 136;
+  static constexpr bool kIq1Grid = false;
+  static constexpr int kIq2Words = 0;
+  static constexpr bool kXReg = true;
+  struct Raw {
+    uint32_t hdr0, hdr1;
+    uint32_t q[4];
+  };
+  static __device__ __forceinline__ Raw Load(const uint8_t* b, int t) {
+    Raw r;
+    __builtin_memcpy(&r.hdr0, b, 4);
+    __builtin_memcpy(&r.hdr1, b + 4, 4);
+    __builtin_memcpy(r.q, b + 8 + 16 * t, 16);
+    return r;
+  }
+  struct Decoded {
+    float w[32];
+  };
+  static __device__ __forceinline__ Decoded Decode(const Raw& a, int t,
+                                                   const uint32_t*,
+                                                   const Iq2Tab&) {
+    Decoded r;
+    const float d = HalfBits(a.hdr0);
+    const uint32_t sh = a.hdr0 >> 16;
+    const int ls = static_cast<int>(((a.hdr1 >> (4 * t)) & 0xFu) |
+                                    (((sh >> (2 * t)) & 3u) << 4));
+    const float dl = d * static_cast<float>(ls - 32);
+    const auto* qb = reinterpret_cast<const uint8_t*>(a.q);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      r.w[i] = dl * static_cast<float>(kvalues_iq4nl[qb[i] & 0xF]);
+      r.w[16 + i] = dl * static_cast<float>(kvalues_iq4nl[qb[i] >> 4]);
+    }
+    return r;
+  }
+  static __device__ __forceinline__ float AccDecoded(float acc,
+                                                     const Decoded& r, int,
+                                                     const float* x) {
+    return acc + Accumulate<32>(0.0f, r.w, x);
+  }
+  template <bool kReg>
+  static __device__ __forceinline__ float AccT(float acc, const Raw& a, int t,
+                                               const float* x,
+                                               const float (&xr)[32],
+                                               const uint32_t* g,
+                                               const Iq2Tab& tab) {
+    const Decoded r = Decode(a, t, g, tab);
+    if constexpr (kReg)
+      return acc + AccumulateR(0.0f, r.w, xr);
+    return acc + Accumulate<32>(0.0f, r.w, x);
+  }
+  static __device__ __forceinline__ float Acc(float acc, const Raw& a, int t,
+                                              const float* x, const uint32_t* g,
+                                              const Iq2Tab& tab) {
+    float xr[32] = {};
+    return AccT<false>(acc, a, t, x, xr, g, tab);
+  }
+  static __device__ __forceinline__ float AccR(float acc, const Raw& a, int t,
+                                               const float (&xr)[32],
+                                               const uint32_t* g,
+                                               const Iq2Tab& tab) {
+    return AccT<true>(acc, a, t, nullptr, xr, g, tab);
+  }
+};
+
 /* Q2_K (84 bytes): d, dmin, 16 scale/min bytes (one per 16-value sub-block)
  * and 64 qs bytes (two bits per value). Task t holds sub-blocks 2t and 2t+1
  * contiguously: one scale word and one 8-byte payload load. Weight =
@@ -1499,6 +1611,12 @@ int dispatch(int type, const void* w, const void* w_up, const void* const* w_tab
   case 18:
     return launch<18, 2>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
                          slots_per_x, y, m, k, zero_dropped, stream);
+  case 14:
+    return launch<14, 1>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
+                         slots_per_x, y, m, k, zero_dropped, stream);
+  case 23:
+    return launch<23, 2>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
+                         slots_per_x, y, m, k, zero_dropped, stream);
   default:
     return 1;
   }
@@ -1587,6 +1705,16 @@ extern "C" int glm53_gemv_experts_grouped(int type, const void* w, const void* w
                                  stream);
   case 18:
     return dispatch_group<18, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                                 expert_bytes, plan, slots, cols, x, x_slot,
+                                 slots_per_x, y, m, k, zero_dropped, min_cols,
+                                 stream);
+  case 14:
+    return dispatch_group<14, 1>(w, w_up, w_table, w_up_table, route_w, limit,
+                                 expert_bytes, plan, slots, cols, x, x_slot,
+                                 slots_per_x, y, m, k, zero_dropped, min_cols,
+                                 stream);
+  case 23:
+    return dispatch_group<23, 2>(w, w_up, w_table, w_up_table, route_w, limit,
                                  expert_bytes, plan, slots, cols, x, x_slot,
                                  slots_per_x, y, m, k, zero_dropped, min_cols,
                                  stream);

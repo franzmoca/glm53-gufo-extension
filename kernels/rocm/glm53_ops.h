@@ -68,6 +68,44 @@ int glm53_conv_snap(const float* x, float* state, float* snaps, const float* w,
                     float* out, uint32_t channels, uint32_t n,
                     hipStream_t stream);
 
+// Fused Q/K/V causal depthwise conv (kernel 4) + SiLU in one launch, with
+// optional snapshot saving into snaps [3][n - 1][3][channels] (stride
+// `snap_stride` floats between Q, K, V snapshot regions) when `snaps !=
+// nullptr`.
+int glm53_conv_qkv(const float* q_in, const float* k_in, const float* v_in,
+                   float* state, float* snaps, uint64_t snap_stride,
+                   const float* wq, const float* wk, const float* wv,
+                   float* q_out, float* k_out, float* v_out, uint32_t channels,
+                   uint32_t n, hipStream_t stream);
+
+// Fused KDA prep + recurrence (128x128 register-resident state with coalesced
+// float4 stores) + per-head RMSNorm * sigmoid(g2) in one launch for decode and
+// verify (n >= 1). When `snaps != nullptr`, saves post-token states for tokens
+// 0 .. n-2 into snaps [n - 1][heads][128][128].
+int glm53_kda_fused_decode(float* state, float* snaps, const float* q,
+                           const float* k, const float* v, const float* f,
+                           const float* dt_b, const float* a,
+                           const float* beta_in, const float* g2,
+                           const float* ssm_norm, float* out, uint32_t heads,
+                           uint32_t n, float lower_bound, float rms_eps,
+                           hipStream_t stream);
+
+// Single-launch rollback of all KDA state and conv buffers from snapshot
+// `snap_idx`.
+int glm53_kda_rollback(float* const* kda_dst, const float* const* kda_src,
+                       uint64_t kda_floats, float* const* conv_dst,
+                       const float* const* conv_src, uint64_t conv_1_floats,
+                       uint64_t conv_snap_stride, uint32_t n_layers,
+                       uint32_t snap_idx, hipStream_t stream);
+
+// Device-side argmax (and optional top-1 softmax probability when
+// `compute_prob` is nonzero) over `n` floats. Writes best index into `*out_idx`
+// and top-1 probability into `*out_prob` (when non-null). `scratch` holds at
+// least 256 floats + 256 int32_ts (512 uint32_ts).
+int glm53_draft_argmax(const float* logits, uint32_t n, int compute_prob,
+                       void* scratch, int32_t* out_idx, float* out_prob,
+                       hipStream_t stream);
+
 // KDA inputs per token and head: L2-normalize q and k [n][heads][128]
 // (eps 1e-6), the decay g = lower_bound * sigmoid(-(f + dt_b) * a[h]) and
 // beta [n][heads] = sigmoid(beta).

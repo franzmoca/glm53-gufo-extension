@@ -9,8 +9,8 @@ Target: Linux x86-64 AMD Strix Halo (`gfx1151`, 128 GB unified memory),
 
 | Mode | `pp2048` (tok/s) | `tg128` (tok/s) |
 | --- | ---: | ---: |
-| AR (`--speculative none`) | 463.1 | 19.06 |
-| MTP (`--speculative mtp`, 2 drafts) | 400.7 | 55.39 |
+| AR (`--speculative none`) | 515.6 | 19.22 |
+| MTP (`--speculative mtp`, 2 drafts) | 454.8 | 56.90 |
 
 ### Long-prompt prefill (`glm53_decode_probe`, chunk 2,048, AR)
 

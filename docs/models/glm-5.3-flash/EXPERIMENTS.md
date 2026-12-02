@@ -150,3 +150,48 @@ FP64 oracle gate on 2,820 markdown tokens (`compare_dump.py --split 2051`):
    - `gufo bench -p 2048 -n 128 -d 0` after split-K MLA:
      - AR (`--speculative none`): `pp2048` **503.8 tok/s**, `tg128` **19.09 tok/s** (+37.6% over 13.87 baseline)
      - MTP (`--speculative mtp`, 2 drafts): `pp2048` **451.9 tok/s**, `tg128` **55.34 tok/s** (2.90× AR)
+
+
+## E7: Prefill FP16 activation pipeline, fused KDA decode, IQ4_XS/Q6_K expert GEMVs and MTP overhead removal
+
+Kernel traces (`rocprofv3`) on `UD-Q2_K_XL` plus a survey of sibling Gufo
+extensions (`ds41`, `hy4`, `gemma4`, `ling32`) identified four concrete bottlenecks:
+
+1. **Prefill `DenseF16` alignment & FP16 activation pipeline (`glm53_dense_f16.hip.cpp`, `glm53_decode.cpp`)**:
+   - Relaxed `dense_f16_kernel` to any `M > 0` (bounds-checked row load/store),
+     routing `hc_attn_fn`/`hc_ffn_fn` (`M = 24`) and KDA/indexer Q8_0 matrices
+     (`M = 32..128`) onto `dense_f16_kernel<Q8>` instead of `mul_mat_q` +
+     `quantize_mmq_q8_1` (previously 210 ms / 5.1% of `pp2048`).
+   - Wired `glm53_dense_f16_pair` and `GLM53_DENSE_X_HALF` for multi-consumer
+     `xn_` and `lr_` projections in KDA, MLA, and dense/shared FFN.
+2. **Expert GEMVs (`IQ4_XS`, `Q6_K`) & batched small matvec (`glm53_expert_gemv.hip.cpp`, `glm53_ops.hip.cpp`)**:
+   - Added `Format<23>` (`IQ4_XS`) and `Format<14>` (`Q6_K`) to `glm53_expert_gemv`
+     (removing the `mul_mat_vec_q_moe<23>` fallback on `UD-Q2_K_XL` and preparing
+     for `UD-Q3_K_XL` streamed down experts).
+   - Replaced per-token `MatvecSmallKernel` with `MatvecF32WideBatchKernel` /
+     `MatvecSmallBatchKernel` (`n <= 16`) that read `W` once across all tokens
+     in a verify batch (previously 77.2 ms / 5.1% of MTP).
+3. **Fused KDA decode/verify & single-launch rollback (`glm53_ops.hip.cpp`)**:
+   - Fused Q/K/V depthwise conv1d + SiLU + optional verify snapshots into one
+     `glm53_conv_qkv` launch with `float4` weight loads.
+   - Fused `KdaPrep` + register-resident 128x128 recurrence (with coalesced
+     `float4` warp-transpose stores `WriteKdaStateCoalesced` from `ling32`) +
+     per-head RMSNorm*sigmoid into one `glm53_kda_fused_decode` launch (cutting
+     6 launches -> 2 per KDA layer).
+   - Replaced 136 `hipMemcpyAsync` rollback calls in `Keep()` with one
+     `glm53_kda_rollback` launch.
+4. **MTP drafting & MLA split-K tuning (`glm53_ops.hip.cpp`, `glm53_decode.cpp`)**:
+   - Added 2-stage GPU `glm53_draft_argmax` (eliminating 619 KB D2H logits copy
+     and CPU scan on every draft step).
+   - Skipped redundant step-0 `RunMtp` in `Keep()` when `DraftMtp` already
+     populated `pos_ - 1` for the same anchor token.
+   - Tuned `glm53_mla_attn_wmma_splitk` from 16 -> 10 splits.
+
+- **FP64 oracle (`t128.txt`)**:
+  - `chunk=1` (AR decode): mean KL **0.00034** (down 120x from `0.0416`), median **0.00001**, top-1 **99.2%**.
+  - `chunk=128` (prefill): mean KL **0.03773** (was `0.0398`).
+  - `chunk=3` (verify): mean KL **0.03911** (was `0.0416`).
+  - Greedy continuation with fused KDA + HIP graph is byte-identical to `GLM53_NO_GRAPH=1`.
+- **Release `./result/bin/gufo bench -p 2048 -n 128 -d 0` (`nix build`)**:
+  - AR (`--speculative none`): `pp2048` **515.6 tok/s** (+11.3% over 463.1), `tg128` **19.22 tok/s**.
+  - MTP (`--speculative mtp`, 2 drafts): `pp2048` **454.8 tok/s** (+13.5% over 400.7), `tg128` **56.90 tok/s** (dev build up to 58.79 tok/s; ~3.0x AR).

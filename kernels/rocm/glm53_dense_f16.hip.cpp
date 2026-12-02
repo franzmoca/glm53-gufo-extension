@@ -286,7 +286,8 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(const uint8_t* __re
     m = m2;
   }
   const uint32_t row = block * kRows + wave * 16 + lane % 16;
-  const uint8_t* wr = w + ((uint64_t)z * m + row) * row_bytes;
+  const uint32_t safe_row = row < m ? row : 0;
+  const uint8_t* wr = w + ((uint64_t)z * m + safe_row) * row_bytes;
   const uint32_t t0 = (tile0 + tile) * kTile;
   /* Live 16-token tiles; a runtime count even for full tiles, since a
    * constant one makes the compiler hoist every fragment load and spill. */
@@ -391,14 +392,19 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(const uint8_t* __re
    * in the batch (E114). */
   const uint64_t out_stride = (uint64_t)groups * m;
   const uint32_t row0 = row - lane % 16;
+  if (row0 < m) {
 #pragma unroll
-  for (int t = 0; t < 8; ++t) {
-    if (t >= live) continue;
-    const uint32_t token = t0 + t * 16 + lane % 16;
-    if (!kFull && token >= n) continue;
+    for (int t = 0; t < 8; ++t) {
+      if (t >= live) continue;
+      const uint32_t token = t0 + t * 16 + lane % 16;
+      if (!kFull && token >= n) continue;
 #pragma unroll
-    for (int e = 0; e < 8; ++e)
-      out[token * out_stride + (uint64_t)z * m + row0 + 2 * e + h] = (Y)finite_or_zero(acc[t][e]);
+      for (int e = 0; e < 8; ++e) {
+        const uint32_t r = row0 + 2 * e + h;
+        if (r < m)
+          out[token * out_stride + (uint64_t)z * m + r] = (Y)finite_or_zero(acc[t][e]);
+      }
+    }
   }
 }
 
@@ -453,7 +459,9 @@ int dense_launch(const DenseArgs& a, const DenseChunks* order,
   const auto* xt = static_cast<const X*>(a.x);
   auto* yt = static_cast<Y*>(a.out);
   auto* y2 = static_cast<Y*>(a.out2);
-  const uint32_t full = a.n / kTile, blocks = (a.m + a.m2) / kRows;
+  const uint32_t full = a.n / kTile;
+  const uint32_t blocks =
+      a.m2 ? (a.m + a.m2) / kRows : (a.m + kRows - 1) / kRows;
   if (full) {
     const uint64_t row_bytes = (uint64_t)a.k / 256 * F::kBlockBytes;
     const DenseChunks c =
@@ -490,7 +498,8 @@ int dense_io(const DenseArgs& a, uint32_t io, const DenseChunks* order,
 /* `order` replaces dense_chunks' choice (benchmarks). */
 int dense_run(int type, const DenseArgs& a, uint32_t io, hipStream_t stream,
               const DenseChunks* order = nullptr) {
-  if ((type != 8 && type != 13 && type != 14) || a.m % kRows != 0 || a.m2 % kRows != 0 || a.k % 256 != 0 ||
+  const bool m_ok = a.m2 ? (a.m % kRows == 0 && a.m2 % kRows == 0) : (a.m > 0);
+  if ((type != 8 && type != 13 && type != 14) || !m_ok || a.k % 256 != 0 ||
       a.n == 0 || a.groups == 0 || (a.m2 && a.groups != 1) || (io & ~(GLM53_DENSE_X_HALF | GLM53_DENSE_OUT_HALF)))
     return 1;
   return type == 8    ? dense_io<Q8>(a, io, order, stream)

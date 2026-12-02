@@ -600,6 +600,9 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
   }
 
   std::int64_t mtp_drafts_opt = kDefaultMtpDrafts;
+  if (const char* env = std::getenv("GLM53_MTP_DRAFTS")) {
+    mtp_drafts_opt = std::strtoll(env, nullptr, 10);
+  }
   if (const auto* val = ext::FindOption<std::int64_t>(options.provider_options,
                                                       "--mtp-drafts")) {
     mtp_drafts_opt = *val;

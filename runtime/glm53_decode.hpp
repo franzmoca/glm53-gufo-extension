@@ -178,6 +178,8 @@ private:
               std::uint32_t pos_start, std::uint32_t n, bool compute_logits,
               float* h_out);
   bool Matvec(const DeviceTensor& w, const float* x, float* y);
+  bool MatvecHalf(const DeviceTensor& w, const std::uint16_t* xh,
+                  const float* xf, float* y);
   bool Grouped(const DeviceTensor& w, const float* x, float* y, int M, int K,
                int groups);
   bool BoundRoutedGrid();
@@ -258,6 +260,16 @@ private:
   std::uint32_t* d_pos_ = nullptr;
   std::uint32_t mtp_slot_ = 0;
   float* pending_h_ = nullptr;  // [d_model], post-output_norm h_{pos - 1}
+  float** kda_dst_ptrs_ = nullptr;
+  const float** kda_src_ptrs_ = nullptr;
+  float** conv_dst_ptrs_ = nullptr;
+  const float** conv_src_ptrs_ = nullptr;
+  void* argmax_scratch_ = nullptr;
+  std::int32_t* argmax_idx_ = nullptr;
+  float* argmax_prob_ = nullptr;
+  bool mtp_drafted_step0_ = false;
+  std::int32_t mtp_drafted_tok0_ = -1;
+  std::uint32_t mtp_drafted_pos0_ = 0;
   float draft_min_p_ = 0.7F;
   std::vector<std::int32_t> pending_verify_tokens_;
   std::vector<float> pass_logits_;
