@@ -1,0 +1,160 @@
+#ifndef GLM53FLASH_RUNTIME_GLM53_MODEL_HPP_
+#define GLM53FLASH_RUNTIME_GLM53_MODEL_HPP_
+
+// Multi-shard GGUF loader for GLM-5.3 Flash (`glm5-next`) with every weight
+// resident on the GPU. Weight types are ggml type codes, which the vendored
+// matvecs dispatch on.
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <gufo/ext/gguf_reader.hpp>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "runtime/tokenizer.hpp"
+
+namespace gufo::models::glm53 {
+
+struct Config {
+  std::uint32_t n_layer = 45;      // trunk layers
+  std::uint32_t nextn_layers = 1;  // blk.45
+  std::uint32_t context_length = 1048576;
+  std::uint32_t d_model = 4096;
+  std::uint32_t n_vocab = 154880;
+  std::uint32_t leading_dense = 3;
+  std::uint32_t d_ff = 12288;
+  float rms_eps = 1e-5F;
+
+  // mHC residual streams
+  std::uint32_t hc_mult = 4;
+  std::uint32_t hc_sinkhorn_iters = 20;
+  float hc_eps = 1e-6F;
+
+  // KDA
+  std::uint32_t n_head = 64;
+  std::uint32_t kda_head_dim = 128;
+  std::uint32_t ssm_d_conv = 4;
+  float kda_gate_lower_bound = -5.0F;
+
+  // MLA (no RoPE) and the k-pool indexer
+  std::uint32_t q_lora_rank = 1536;
+  std::uint32_t kv_lora_rank = 512;
+  std::uint32_t mla_head_dim = 256;  // qk and v
+  std::uint32_t indexer_n_head = 32;
+  std::uint32_t indexer_head_dim = 128;
+  std::uint32_t indexer_top_k = 2048;
+  std::uint32_t indexer_kpool = 4;
+  bool indexer_select_tail = false;
+
+  // MoE
+  std::uint32_t n_expert = 288;
+  std::uint32_t n_expert_used = 8;
+  std::uint32_t d_ff_exp = 2048;
+  std::uint32_t d_ff_shexp = 2048;
+  bool expert_weights_norm = true;
+  float expert_weights_scale = 2.5F;
+
+  std::vector<bool> is_mla;  // per block, MTP included
+  std::vector<float> swiglu_clamp_exp;
+  std::vector<float> swiglu_clamp_shexp;
+
+  [[nodiscard]] std::uint32_t kda_d_inner() const noexcept {
+    return n_head * kda_head_dim;
+  }
+};
+
+struct DeviceTensor {
+  void* ptr = nullptr;
+  int type = -1;  // ggml type code
+  std::size_t bytes = 0;
+  std::vector<std::uint64_t> dims;
+};
+
+struct LayerWeights {
+  bool is_mla = false;
+  bool is_dense_ffn = false;
+  bool is_mtp = false;
+  float clamp_exp = 0.0F;
+  float clamp_shexp = 0.0F;
+
+  // mHC mixers: fn [hc*d][(2+hc)*hc], base [(2+hc)*hc], scale [3]
+  DeviceTensor hc_attn_fn, hc_attn_base, hc_attn_scale;
+  DeviceTensor hc_ffn_fn, hc_ffn_base, hc_ffn_scale;
+
+  DeviceTensor attn_norm;
+  DeviceTensor attn_output;
+
+  // KDA
+  DeviceTensor attn_q, attn_k, attn_v;
+  DeviceTensor conv_q, conv_k, conv_v;  // F32 [4][8192]
+  DeviceTensor ssm_a, ssm_dt_b, ssm_beta;
+  DeviceTensor ssm_f_a, ssm_f_b, ssm_g_a, ssm_g_b, ssm_norm;
+
+  // MLA
+  DeviceTensor attn_q_a, attn_q_a_norm, attn_q_b;
+  DeviceTensor attn_kv_a_mqa, attn_kv_a_norm, attn_k_b, attn_v_b;
+  // k-pool indexer
+  DeviceTensor idx_q_b, idx_k, idx_k_norm, idx_k_norm_b, idx_proj;
+  DeviceTensor idx_pool_gate, idx_pool_ape;
+
+  // FFN
+  DeviceTensor ffn_norm;
+  DeviceTensor ffn_gate, ffn_up, ffn_down;  // dense layers
+  DeviceTensor ffn_gate_inp, exp_probs_b;
+  DeviceTensor ffn_gate_exps, ffn_up_exps, ffn_down_exps;
+  DeviceTensor ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
+
+  // nextn (MTP)
+  DeviceTensor eh_proj, enorm, hnorm, shared_head_norm;
+};
+
+class Model {
+public:
+  ~Model();
+  Model(const Model&) = delete;
+  Model& operator=(const Model&) = delete;
+
+  /// `gguf_path` is the first shard; the others are found beside it.
+  static std::unique_ptr<Model> Load(const std::filesystem::path& gguf_path,
+                                     std::string* error);
+
+  [[nodiscard]] const Config& config() const noexcept { return config_; }
+  [[nodiscard]] const Tokenizer& tokenizer() const noexcept {
+    return *tokenizer_;
+  }
+  [[nodiscard]] std::uint64_t weight_bytes() const noexcept {
+    return weight_bytes_;
+  }
+  [[nodiscard]] const std::vector<LayerWeights>& layers() const noexcept {
+    return layers_;
+  }
+  [[nodiscard]] const LayerWeights& mtp() const noexcept { return mtp_; }
+  [[nodiscard]] const DeviceTensor& output_norm() const noexcept {
+    return output_norm_;
+  }
+  [[nodiscard]] const DeviceTensor& output() const noexcept { return output_; }
+
+  /// Dequantizes token `id`'s embedding row on the host (the table stays in
+  /// the mapped GGUF).
+  void Embed(std::int32_t id, float* out) const;
+
+private:
+  Model() = default;
+
+  Config config_;
+  std::unique_ptr<core::GgufReader> reader_;
+  std::unique_ptr<Tokenizer> tokenizer_;
+  const core::GgufTensorInfo* token_embd_ = nullptr;
+  DeviceTensor output_norm_;
+  DeviceTensor output_;
+  std::vector<LayerWeights> layers_;
+  LayerWeights mtp_;
+  std::uint64_t weight_bytes_ = 0;
+  std::vector<void*> owned_;
+};
+
+}  // namespace gufo::models::glm53
+
+#endif  // GLM53FLASH_RUNTIME_GLM53_MODEL_HPP_

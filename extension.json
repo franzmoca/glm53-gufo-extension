@@ -52,6 +52,18 @@
         "hip"
       ],
       "role": "test"
+    },
+    "gufo_glm53flash_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "glm53flash_load_probe": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
     }
   },
   "licenses": [

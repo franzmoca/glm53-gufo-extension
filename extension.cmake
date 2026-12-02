@@ -61,6 +61,23 @@ if(ENGINE_ENABLE_HIP)
   target_link_libraries(gufo_glm53flash_mmq PUBLIC hip::host roc::hipblas)
 endif()
 
+# Device side: model loader, decoder and kernels.
+gufo_extension_target(
+  NAME gufo_glm53flash_hip
+  SOURCES
+    runtime/glm53_model.cpp
+  LINK_LIBRARIES
+    gufo_glm53flash
+    gufo_glm53flash_mmq
+    gufo_ext_runtime
+    gufo_ext_core
+    gufo_ext_hip
+)
+if(TARGET gufo_glm53flash_hip)
+  target_compile_options(gufo_glm53flash_hip PRIVATE
+    -O3 $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-command-line-argument>)
+endif()
+
 # Probes against a model GGUF: built by `glm53flash_probes`.
 if(BUILD_TESTING AND NOT TARGET glm53flash_probes)
   add_custom_target(glm53flash_probes)
@@ -74,6 +91,17 @@ if(TARGET glm53flash_tokenize_probe)
   set_target_properties(glm53flash_tokenize_probe PROPERTIES
     EXCLUDE_FROM_ALL TRUE OUTPUT_NAME glm53_tokenize_probe)
   add_dependencies(glm53flash_probes glm53flash_tokenize_probe)
+endif()
+
+gufo_extension_target(
+  NAME glm53flash_load_probe
+  SOURCES tools/probe/load_probe.cpp
+  LINK_LIBRARIES gufo_glm53flash_hip gufo_glm53flash gufo_ext_hip gufo_ext_core gufo_ext_runtime
+)
+if(TARGET glm53flash_load_probe)
+  set_target_properties(glm53flash_load_probe PROPERTIES
+    EXCLUDE_FROM_ALL TRUE OUTPUT_NAME glm53_load_probe)
+  add_dependencies(glm53flash_probes glm53flash_load_probe)
 endif()
 
 # Tests. Host contracts need no GPU.
