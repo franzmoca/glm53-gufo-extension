@@ -345,9 +345,8 @@ bool Decoder::Kda(const LayerWeights& L, std::uint32_t slot, int il) {
                       c.n_head, n_, c.kda_gate_lower_bound, stream_) == 0;
   Emit("kda_g1", il, g_, di);
   Emit("kda_beta", il, beta_, c.n_head);
-  ok = ok && (n_ > 1 ? glm53_kda_chunk : glm53_kda_scan)(
-                 kda_state_[slot], qc_, kc_, vc_, g_, beta_, o_, c.n_head, n_,
-                 stream_) == 0;
+  ok = ok && glm53_kda_scan(kda_state_[slot], qc_, kc_, vc_, g_, beta_, o_,
+                            c.n_head, n_, stream_) == 0;
   Emit("kda_scan_out", il, o_, di);
   ok = ok && Matvec(L.ssm_g_a, xn_, lr_) && Matvec(L.ssm_g_b, lr_, g2_) &&
        glm53_kda_out(o_, g2_, F32(L.ssm_norm), gated_, c.n_head * n_, c.rms_eps,

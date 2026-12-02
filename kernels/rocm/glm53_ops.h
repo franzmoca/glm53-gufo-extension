@@ -70,7 +70,9 @@ int glm53_kda_scan(float* state, const float* q, const float* k, const float* v,
                    uint32_t heads, uint32_t n, hipStream_t stream);
 
 // glm53_kda_scan's recurrence in the chunked (WY) form, 16 tokens at a
-// time: the same state and outputs up to rounding.
+// time: the same state and outputs up to rounding (tests/kda_chunk_test).
+// Not used yet: on SIMD lanes it is slower than the scan (24.7 against
+// 19.1 ms for 64 heads x 2048 tokens); the base for a matrix-core version.
 int glm53_kda_chunk(float* state, const float* q, const float* k,
                     const float* v, const float* g, const float* beta,
                     float* out, uint32_t heads, uint32_t n, hipStream_t stream);

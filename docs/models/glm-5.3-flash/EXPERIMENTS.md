@@ -1,0 +1,61 @@
+# GLM-5.3 Flash experiments
+
+Accuracy is measured against `tools/oracle/fp64_ref.py` (the quantized
+model's float64 forward, PLAN.md "Correctness oracle"). Any change of about
+1e-5 inside the model grows to a logits KL near 0.03 through near-tied expert
+choices, so ulp-level changes are judged by per-layer relative error
+(`compare_dump.py`, `l_out-N`), not by end KL. Prefill speed is the decode
+probe on the first 2,048 tokens of the markdown text, one chunk of 2,048,
+UD-Q2_K_XL resident.
+
+| # | Experiment | Result | Status |
+|---|---|---|---|
+| E1 | MMQ partial sums from quantized activations | Q5_K batched error 6.4e-3 → 2.5e-3 on real data | retained |
+| E2 | Prefill kernels: grid bound, tiled attention, tiled small GEMM, FP16 dense and routed | 139 → 373 tok/s; end KL 0.0255 → 0.0194 | retained |
+| E3 | Chunked (WY) KDA on SIMD lanes | state within 2e-7 of the scan, 24.7 vs 19.1 ms | kept unused |
+
+## E1: MMQ partial sums from quantized activations
+
+Chunked prefill had twice the token-by-token error at layer 0 (3.0e-2 against
+1.5e-2 relative, vs FP64). Switching one weight type at a time to the vector
+kernel isolated Q5_K. On layer 0's real `attn_q` and its inputs
+(`glm53_matmul_probe`), MMQ's error was 6.4e-3 against mmvq's 2.4e-3. A
+float64 emulation of both kernels' roundings reproduced both numbers and
+showed the cause: MMQ subtracts the min/offset term with the sum of the
+unquantized activations while the scaled term uses the quantized ones, so
+their rounding no longer cancels; FP16 scale products are harmless. The
+quantizer now stores `d * sum(q)` for the DS4 and D2S6 layouts (as mmvq
+effectively does): 2.46e-3 on the same data. Upstream llama.cpp master
+(`18264f8ee`) has the same code. Random test activations did not show the
+effect, so the check is the real-data probe.
+
+## E2: prefill kernels
+
+Each step kept decode logits byte-identical (the n = 1 paths are unchanged)
+and was checked per layer against FP64 on 256 tokens and end to end on 2,820.
+
+| Step | 2,048 tokens | Accuracy |
+|---|---|---|
+| Chunked forward through MMQ (chunk 256) | 139 tok/s | = token by token |
+| Routed grid bounded by the real expert buckets (+ tile width) | 176 tok/s (chunk 2,048) | row bound byte-identical; tile width 2e-5 at layer 3 |
+| MLA attention: one block per query over 64 heads | 234 tok/s | layer 3 unchanged |
+| Tiled GEMM for the F32 router and rank-128 Q8_0 projections | 274 tok/s | layers 0-3 within 1% |
+| FP16 matrix-core dense projections (ds41 `dense_f16`) | 291 tok/s | layer 0 1.5e-2 → 1.0e-3 |
+| FP16 routed experts (ds41 `routed_f16`, device plan) | 370 tok/s | layer 3 5.5e-3 → 1.6e-3 |
+
+End to end on 2,820 tokens: KL 0.0194, top-1 92.7% (positions past 2,051:
+0.0174, 91.8%), against 0.0255 / 92.0% for MMQ prefill and 0.0253 / 92.1% for
+token-by-token decode.
+
+## E3: chunked KDA on SIMD lanes
+
+`glm53_kda_chunk` runs the KDA recurrence in the WY form, 16 tokens per chunk:
+the unit-lower-triangular correction system is inverted once per chunk and
+shared by the state rows, which split over four blocks per head. Against
+`glm53_kda_scan` it agrees to 1-2e-7 (state) and 3e-7 (outputs), including
+partial chunks and decays near the -5 bound (`tests/kda_chunk_test.cpp`, the
+PLAN's 1e-5 gate). It is slower: 24.7 ms against the scan's 19.1 ms for
+64 heads x 2,048 tokens (`GLM53_KDA_BENCH=1`). A phase ablation found no
+dominant phase (each 2-6 ms, fixed overhead 1.2 ms): the kernel is latency
+bound at one 50 KB workgroup per CU. Prefill keeps the scan; the kernel is the
+base for a matrix-core version with 64-token chunks.

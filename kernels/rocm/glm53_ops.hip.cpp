@@ -419,33 +419,47 @@ __global__ void KdaScanKernel(float* state, const float* q, const float* k,
 //   o_t  = S0 (q_t e^G[t]) + sum_{s<=t} P[t][s] U[s],
 //     P[t][s] = sum_i q_t,i k_s,i e^(G[t]i - G[s]i)
 //   S    = S0 diag(e^G[last]) + sum_s U[s] (k_s e^(G[last] - G[s]))^T
-// Every exponent is <= 0. One block of 256 threads per head; thread (j, half)
-// keeps state row j, keys 64 half .. 64 half + 63, in registers.
+// P and A factor as (q_t e^G[t]) . (k_s e^-G[s]): within a 16-token chunk
+// |G| <= 16 * 5 = 80, so e^-G stays below 2^116, inside FP32's range. State
+// rows (value index j) evolve independently, so a head splits into
+// kKdaRowBlocks blocks of kKdaRows rows; each block recomputes A and P.
+// Thread (row, part) keeps state row j, keys part + kKdaParts * ii, in
+// registers. Rows of 128 are padded to 129 floats against bank conflicts.
 constexpr int kKdaChunk = 16;
-constexpr int kKdaHalf = kKdaDim / 2;
+constexpr int kKdaRows = 32;
+constexpr int kKdaRowBlocks = kKdaDim / kKdaRows;
+constexpr int kKdaParts = 256 / kKdaRows;      // 8 threads per row
+constexpr int kKdaKeys = kKdaDim / kKdaParts;  // 16 keys per thread
+constexpr int kKdaPitch = kKdaDim + 1;
 
 __global__ void __launch_bounds__(256)
     KdaChunkKernel(float* state, const float* q, const float* k, const float* v,
                    const float* g, const float* beta, float* out,
                    uint32_t heads, uint32_t n) {
-  __shared__ float sq[kKdaChunk][kKdaDim];
-  __shared__ float sk[kKdaChunk][kKdaDim];
-  __shared__ float sv[kKdaChunk][kKdaDim];
-  __shared__ float sg[kKdaChunk][kKdaDim];   // cumulative log decay G
-  __shared__ float skg[kKdaChunk][kKdaDim];  // k e^G, then k e^(G[last] - G)
-  __shared__ float sqg[kKdaChunk][kKdaDim];  // q e^G
-  __shared__ float su[kKdaChunk][kKdaDim];   // B, then U
+  __shared__ float sk[kKdaChunk][kKdaPitch];
+  __shared__ float sg[kKdaChunk][kKdaPitch];   // cumulative log decay G
+  __shared__ float skg[kKdaChunk][kKdaPitch];  // k e^G, then k e^(G[last] - G)
+  __shared__ float sqg[kKdaChunk][kKdaPitch];  // q e^G (q before the prefix)
+  __shared__ float skn[kKdaChunk][kKdaPitch];  // k e^-G
+  __shared__ float sv[kKdaChunk][kKdaRows];
+  __shared__ float su[kKdaChunk][kKdaRows];  // U = T B
   __shared__ float sa[kKdaChunk][kKdaChunk];
   __shared__ float sp[kKdaChunk][kKdaChunk];
+  __shared__ float stt[kKdaChunk][kKdaChunk];  // T = (I + diag(beta) A)^-1
+  __shared__ float spt[kKdaChunk][kKdaChunk];  // P T
+  __shared__ float sb[kKdaChunk][kKdaRows];    // beta (v - S0 k e^G)
+  __shared__ float so[kKdaChunk][kKdaRows];    // S0 (q e^G)
   __shared__ float sbeta[kKdaChunk];
   const uint32_t h = blockIdx.x;
   const int tid = static_cast<int>(threadIdx.x);
-  const int j = tid / 2;
-  const int i0 = (tid % 2) * kKdaHalf;
-  float* row = state + (static_cast<size_t>(h) * kKdaDim + j) * kKdaDim + i0;
-  float st[kKdaHalf];
-  for (int ii = 0; ii < kKdaHalf; ++ii)
-    st[ii] = row[ii];
+  const int jl = tid / kKdaParts;
+  const int j = static_cast<int>(blockIdx.y) * kKdaRows + jl;
+  const int part = tid % kKdaParts;
+  const bool lead = part == 0;
+  float* row = state + (static_cast<size_t>(h) * kKdaDim + j) * kKdaDim;
+  float st[kKdaKeys];  // keys part + kKdaParts * ii
+  for (int ii = 0; ii < kKdaKeys; ++ii)
+    st[ii] = row[part + kKdaParts * ii];
   const float out_scale = 1.0F / sqrtf(static_cast<float>(kKdaDim));
   for (uint32_t c0 = 0; c0 < n; c0 += kKdaChunk) {
     const int cnt =
@@ -457,10 +471,17 @@ __global__ void __launch_bounds__(256)
       const bool live = s < cnt;
       const size_t at =
           ((static_cast<size_t>(c0) + s) * heads + h) * kKdaDim + d;
-      sq[s][d] = live ? q[at] : 0.0F;
+      sqg[s][d] = live ? q[at] : 0.0F;
       sk[s][d] = live ? k[at] : 0.0F;
-      sv[s][d] = live ? v[at] : 0.0F;
       sg[s][d] = live ? g[at] : 0.0F;
+    }
+    for (int e = tid; e < kKdaChunk * kKdaRows; e += 256) {
+      const int s = e / kKdaRows;
+      const int r = e % kKdaRows;
+      sv[s][r] = s < cnt
+                     ? v[((static_cast<size_t>(c0) + s) * heads + h) * kKdaDim +
+                         blockIdx.y * kKdaRows + r]
+                     : 0.0F;
     }
     if (tid < kKdaChunk) {
       sbeta[tid] =
@@ -474,7 +495,8 @@ __global__ void __launch_bounds__(256)
         sg[s][tid] = acc;
         const float e = expf(acc);
         skg[s][tid] = sk[s][tid] * e;
-        sqg[s][tid] = sq[s][tid] * e;
+        skn[s][tid] = sk[s][tid] / e;
+        sqg[s][tid] *= e;
       }
     }
     __syncthreads();
@@ -485,46 +507,66 @@ __global__ void __launch_bounds__(256)
       float a = 0.0F;
       if (s <= t) {
         for (int d = 0; d < kKdaDim; ++d) {
-          const float e = expf(sg[t][d] - sg[s][d]);
-          p += sq[t][d] * sk[s][d] * e;
-          a += sk[t][d] * sk[s][d] * e;
+          p += sqg[t][d] * skn[s][d];
+          a += skg[t][d] * skn[s][d];
         }
       }
       sp[t][s] = p;
       sa[t][s] = s < t ? a : 0.0F;
     }
-    // S0 (k_s e^G[s]) and S0 (q_t e^G[t]) for row j, halves summed in pairs.
-    float o_inter[kKdaChunk];
+    // S0 (k_s e^G[s]) and S0 (q_t e^G[t]) for row j, parts summed.
     for (int s = 0; s < kKdaChunk; ++s) {
       float w = 0.0F;
       float o = 0.0F;
-      for (int ii = 0; ii < kKdaHalf; ++ii) {
-        w += st[ii] * skg[s][i0 + ii];
-        o += st[ii] * sqg[s][i0 + ii];
+      for (int ii = 0; ii < kKdaKeys; ++ii) {
+        w += st[ii] * skg[s][part + kKdaParts * ii];
+        o += st[ii] * sqg[s][part + kKdaParts * ii];
       }
-      w += __shfl_xor(w, 1);
-      o += __shfl_xor(o, 1);
-      o_inter[s] = o;
-      if (i0 == 0)
-        su[s][j] = sbeta[s] * (sv[s][j] - w);
+      for (int m = 1; m < kKdaParts; m <<= 1) {
+        w += __shfl_xor(w, m);
+        o += __shfl_xor(o, m);
+      }
+      if (lead) {
+        sb[s][jl] = sbeta[s] * (sv[s][jl] - w);
+        so[s][jl] = o;
+      }
     }
     __syncthreads();
-    if (i0 == 0) {  // forward substitution, column j
-      for (int s = 1; s < cnt; ++s) {
+    if (tid < kKdaChunk) {  // column c of T by forward substitution
+      const int c = tid;
+      float col[kKdaChunk];
+      for (int s = 0; s < kKdaChunk; ++s) {
         float acc = 0.0F;
-        for (int r = 0; r < s; ++r)
-          acc += sa[s][r] * su[r][j];
-        su[s][j] -= sbeta[s] * acc;
+        for (int r = c; r < s; ++r)
+          acc += sa[s][r] * col[r];
+        col[s] = (s == c ? 1.0F : 0.0F) - (s > c ? sbeta[s] * acc : 0.0F);
+        stt[s][c] = col[s];
       }
     }
     __syncthreads();
-    if (i0 == 0) {
-      for (int t = 0; t < cnt; ++t) {
-        float o = o_inter[t];
-        for (int s = 0; s <= t; ++s)
-          o += sp[t][s] * su[s][j];
-        out[((static_cast<size_t>(c0) + t) * heads + h) * kKdaDim + j] =
-            o * out_scale;
+    {  // P T (both lower triangular)
+      const int t = tid / kKdaChunk;
+      const int c = tid % kKdaChunk;
+      float acc = 0.0F;
+      for (int r = c; r <= t; ++r)
+        acc += sp[t][r] * stt[r][c];
+      spt[t][c] = acc;
+    }
+    __syncthreads();
+    // U = T B and o = S0 q e^G + (P T) B, kKdaRows columns by 16 rows.
+    for (int e = tid; e < kKdaChunk * kKdaRows; e += 256) {
+      const int t = e / kKdaRows;
+      const int col = e % kKdaRows;
+      float u = 0.0F;
+      float o = so[t][col];
+      for (int r = 0; r <= t; ++r) {
+        u += stt[t][r] * sb[r][col];
+        o += spt[t][r] * sb[r][col];
+      }
+      su[t][col] = u;
+      if (t < cnt) {
+        out[((static_cast<size_t>(c0) + t) * heads + h) * kKdaDim +
+            blockIdx.y * kKdaRows + col] = o * out_scale;
       }
     }
     // k e^(G[last] - G) for the state update (skg is free again).
@@ -535,15 +577,16 @@ __global__ void __launch_bounds__(256)
       skg[s][d] = sk[s][d] * expf(sg[last][d] - sg[s][d]);
     }
     __syncthreads();
-    for (int ii = 0; ii < kKdaHalf; ++ii) {
-      float acc = st[ii] * expf(sg[last][i0 + ii]);
+    for (int ii = 0; ii < kKdaKeys; ++ii) {
+      const int key = part + kKdaParts * ii;
+      float acc = st[ii] * expf(sg[last][key]);
       for (int s = 0; s < cnt; ++s)
-        acc += su[s][j] * skg[s][i0 + ii];
+        acc += su[s][jl] * skg[s][key];
       st[ii] = acc;
     }
   }
-  for (int ii = 0; ii < kKdaHalf; ++ii)
-    row[ii] = st[ii];
+  for (int ii = 0; ii < kKdaKeys; ++ii)
+    row[part + kKdaParts * ii] = st[ii];
 }
 
 __global__ void KdaOutKernel(const float* o, const float* gate, const float* w,
@@ -1005,8 +1048,8 @@ int glm53_kda_chunk(float* state, const float* q, const float* k,
                     hipStream_t stream) {
   if (n == 0)
     return 0;
-  KdaChunkKernel<<<heads, 256, 0, stream>>>(state, q, k, v, g, beta, out, heads,
-                                            n);
+  KdaChunkKernel<<<dim3(heads, kKdaRowBlocks), 256, 0, stream>>>(
+      state, q, k, v, g, beta, out, heads, n);
   return LaunchStatus();
 }
 

@@ -4,9 +4,11 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <vector>
 
@@ -101,7 +103,42 @@ int Check(int heads, int n, std::mt19937& rng, float shift = 3.0F) {
 
 }  // namespace
 
+// GLM53_KDA_BENCH=1: times scan and chunk over 64 heads x 2048 tokens.
+void Bench() {
+  constexpr int kHeads = 64, kN = 2048;
+  const std::size_t rows = static_cast<std::size_t>(kHeads) * kN;
+  std::vector<float> zeros(rows * kDim, 0.01F);
+  std::vector<float> st(static_cast<std::size_t>(kHeads) * kDim * kDim, 0.0F);
+  float *s = Device(st), *x = Device(zeros), *o = Device(zeros);
+  std::vector<float> gate(rows * kDim, -0.2F), b(rows, 0.5F);
+  float *g = Device(gate), *db = Device(b);
+  hipEvent_t e0, e1;
+  (void)hipEventCreate(&e0);
+  (void)hipEventCreate(&e1);
+  for (int which = 0; which < 2; ++which) {
+    float best = 1e9F;
+    for (int rep = 0; rep < 5; ++rep) {
+      (void)hipEventRecord(e0, nullptr);
+      if (which == 0)
+        (void)glm53_kda_scan(s, x, x, x, g, db, o, kHeads, kN, nullptr);
+      else
+        (void)glm53_kda_chunk(s, x, x, x, g, db, o, kHeads, kN, nullptr);
+      (void)hipEventRecord(e1, nullptr);
+      (void)hipEventSynchronize(e1);
+      float ms = 0;
+      (void)hipEventElapsedTime(&ms, e0, e1);
+      best = std::min(best, ms);
+    }
+    std::printf("%s: %.2f ms for %d heads x %d tokens\n",
+                which == 0 ? "scan " : "chunk", best, kHeads, kN);
+  }
+}
+
 int main() {
+  if (std::getenv("GLM53_KDA_BENCH") != nullptr) {
+    Bench();
+    return 0;
+  }
   int count = 0;
   if (hipGetDeviceCount(&count) != hipSuccess || count == 0) {
     std::printf("no HIP device\n");
