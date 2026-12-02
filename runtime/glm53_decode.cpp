@@ -167,6 +167,36 @@ bool Decoder::Matvec(const DeviceTensor& w, const float* x, float* y) {
   return status == 0;
 }
 
+// Batched routed launches size their grid for the largest real expert
+// bucket and pick the column tile from the bucket sizes, instead of assuming
+// any expert may receive the whole chunk. The row bound leaves results
+// unchanged; the tile width changes the routed sums in the last ulp.
+bool Decoder::BoundRoutedGrid() {
+  if (n_ == 1)
+    return true;
+  const Config& c = model_.config();
+  const std::size_t count = static_cast<std::size_t>(n_) * c.n_expert_used;
+  ids_host_.resize(count);
+  if (hipMemcpyAsync(ids_host_.data(), ids_, count * sizeof(std::int32_t),
+                     hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+      hipStreamSynchronize(stream_) != hipSuccess) {
+    failed_ = true;
+    return false;
+  }
+  expert_rows_.assign(c.n_expert, 0);
+  for (const std::int32_t id : ids_host_) {
+    if (id >= 0 && static_cast<std::uint32_t>(id) < c.n_expert) {
+      ++expert_rows_[static_cast<std::size_t>(id)];
+    }
+  }
+  const unsigned max_rows =
+      *std::max_element(expert_rows_.begin(), expert_rows_.end());
+  glm53_mmq_set_routed_max_expert_rows(static_cast<int>(max_rows));
+  glm53_mmq_set_routed_tile_cols(glm53_mmq_routed_tile_cols_for_counts(
+      expert_rows_.data(), static_cast<int>(c.n_expert)));
+  return true;
+}
+
 // `groups` [M, K] weights, each over its own K columns of every x row.
 bool Decoder::Grouped(const DeviceTensor& w, const float* x, float* y, int M,
                       int K, int groups) {
@@ -343,6 +373,7 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
       glm53_moe_route(router_, F32(L.exp_probs_b), ids_, weights_, c.n_expert,
                       k, c.expert_weights_norm ? 1 : 0, c.expert_weights_scale,
                       n_, stream_) == 0 &&
+      BoundRoutedGrid() &&
       Routed(L.ffn_gate_exps, xn_, ids_, gate_, fe, idm, n, ik) &&
       Routed(L.ffn_up_exps, xn_, ids_, up_, fe, idm, n, ik) &&
       glm53_swiglu(gate_, up_, act_, k * fe * n_, L.clamp_exp, stream_) == 0 &&

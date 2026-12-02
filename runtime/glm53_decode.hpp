@@ -58,6 +58,7 @@ private:
   bool Matvec(const DeviceTensor& w, const float* x, float* y);
   bool Grouped(const DeviceTensor& w, const float* x, float* y, int M, int K,
                int groups);
+  bool BoundRoutedGrid();
   bool Routed(const DeviceTensor& w, const float* x, const std::int32_t* ids,
               float* y, int M, int K, int tokens, int used);
   bool HcPre(const DeviceTensor& fn, const DeviceTensor& scale,
@@ -113,6 +114,8 @@ private:
   float *gate_ = nullptr, *up_ = nullptr, *act_ = nullptr, *y_ = nullptr;
   float *shared_ = nullptr, *mean_ = nullptr, *logits_ = nullptr;
   std::vector<float> embed_host_;
+  std::vector<std::int32_t> ids_host_;
+  std::vector<unsigned> expert_rows_;
 };
 
 }  // namespace gufo::models::glm53
