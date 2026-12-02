@@ -69,6 +69,8 @@ gufo_extension_target(
     runtime/glm53_decode.cpp
     kernels/rocm/glm53_ops.hip.cpp
     kernels/rocm/glm53_dense_f16.hip.cpp
+    kernels/rocm/glm53_kda_wmma.hip.cpp
+    kernels/rocm/glm53_mla_wmma.hip.cpp
     kernels/rocm/glm53_routed_f16.hip.cpp
   LINK_LIBRARIES
     gufo_glm53flash
@@ -81,8 +83,14 @@ if(TARGET gufo_glm53flash_hip)
   set_source_files_properties(
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_ops.hip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_dense_f16.hip.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_kda_wmma.hip.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_mla_wmma.hip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_routed_f16.hip.cpp
     TARGET_DIRECTORY gufo_glm53flash_hip PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_kda_wmma.hip.cpp
+    TARGET_DIRECTORY gufo_glm53flash_hip PROPERTIES
+    COMPILE_OPTIONS "-mllvm;-disable-lsr")
   target_include_directories(gufo_glm53flash_hip PUBLIC
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm)
   target_compile_options(gufo_glm53flash_hip PRIVATE
@@ -164,6 +172,8 @@ endfunction()
 _glm53flash_test(chat_template "cpu;tokenization;tools"
   LINK_LIBRARIES gufo_glm53flash gufo_ext_core)
 _glm53flash_test(kda_chunk "hip;gpu;gfx1151"
+  LINK_LIBRARIES gufo_glm53flash_hip gufo_ext_core gufo_ext_hip)
+_glm53flash_test(mla_wmma "hip;gpu;gfx1151"
   LINK_LIBRARIES gufo_glm53flash_hip gufo_ext_core gufo_ext_hip)
 _glm53flash_test(mmvq_typed "hip;gpu;gfx1151"
   LINK_LIBRARIES gufo_glm53flash_hip gufo_glm53flash_mmq gufo_ext_core

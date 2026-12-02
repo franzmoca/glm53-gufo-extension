@@ -42,6 +42,12 @@ int glm53_hc_post(const float* x, const float* residual, const float* post,
                   const float* comb, float* out, uint32_t dim, uint32_t n,
                   hipStream_t stream);
 
+// Fused hc_post + RMSNorm(out -> flat) for prefill: writes both `out`
+// [n][4][dim] and its unit-weight RMSNorm `flat` [n][4][dim].
+int glm53_hc_post_norm(const float* x, const float* residual, const float* post,
+                       const float* comb, float* out, float* flat, uint32_t dim,
+                       uint32_t n, float eps, hipStream_t stream);
+
 // out [n][dim] = mean over the 4 streams of h [n][4][dim].
 int glm53_hc_mean(const float* h, float* out, uint32_t dim, uint32_t n,
                   hipStream_t stream);

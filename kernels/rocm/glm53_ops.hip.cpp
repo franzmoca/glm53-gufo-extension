@@ -305,6 +305,42 @@ __global__ void HcPostKernel(const float* x, const float* residual,
   }
 }
 
+__global__ void HcPostNormKernel(const float* x, const float* residual,
+                                 const float* post, const float* comb,
+                                 float* out, float* flat, uint32_t dim,
+                                 float eps) {
+  __shared__ float red[32];
+  const size_t t = blockIdx.x;
+  const float* rt = residual + t * kHc * dim;
+  float* ot = out + t * kHc * dim;
+  float* ft = flat + t * kHc * dim;
+  const float* xt = x + t * dim;
+  float pt[kHc];
+  float ct[kHc * kHc];
+  for (int i = 0; i < kHc; ++i)
+    pt[i] = post[t * kHc + i];
+  for (int i = 0; i < kHc * kHc; ++i)
+    ct[i] = comb[t * kHc * kHc + i];
+  float ss = 0.0F;
+  for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
+    float r[kHc];
+    for (int s = 0; s < kHc; ++s)
+      r[s] = rt[s * dim + i];
+    const float xv = xt[i];
+    for (int d = 0; d < kHc; ++d) {
+      float sum = xv * pt[d];
+      for (int s = 0; s < kHc; ++s)
+        sum += r[s] * ct[d + kHc * s];
+      ot[d * dim + i] = sum;
+      ss += sum * sum;
+    }
+  }
+  ss = BlockSum(ss, red);
+  const float inv = 1.0F / sqrtf(ss / static_cast<float>(kHc * dim) + eps);
+  for (uint32_t i = threadIdx.x; i < kHc * dim; i += blockDim.x)
+    ft[i] = ot[i] * inv;
+}
+
 __global__ void HcMeanKernel(const float* h, float* out, uint32_t dim) {
   const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= dim)
@@ -749,6 +785,95 @@ __global__ void KpoolPoolKernel(const float* keys, const float* gates,
   pooled[static_cast<size_t>(pool) * dim + c] = acc / sum;
 }
 
+// WMMA FP16 k-pool scorer for prefill (heads = 32, dim = 128): one block of
+// 256 threads (8 waves) per (query, 512-pool slice). Q[t] (32x128) is staged
+// once in LDS; each wave scores 16 pools per step via 2x8 WMMA f16 products
+// (heads as the M dimension, 16 pools as N) and reduces the 32 ReLU-weighted
+// heads in registers with one permlanex16.
+typedef __attribute__((__vector_size__(16 * sizeof(__fp16)))) __fp16 kpool_h16;
+typedef __attribute__((__vector_size__(8 * sizeof(float)))) float kpool_f8;
+
+__device__ __forceinline__ uint16_t KpoolF2H(float x) {
+  const float s = fminf(fmaxf(x, -65504.0F), 65504.0F);
+  return __builtin_bit_cast(uint16_t, static_cast<_Float16>(s));
+}
+
+__device__ __forceinline__ kpool_h16 KpoolLd16(const uint16_t* base, int row,
+                                               int ld, int col) {
+  const uint4* p = reinterpret_cast<const uint4*>(base + row * ld + col);
+  kpool_h16 f;
+  reinterpret_cast<uint4*>(&f)[0] = p[0];
+  reinterpret_cast<uint4*>(&f)[1] = p[1];
+  return f;
+}
+
+__global__ void __launch_bounds__(256)
+    KpoolScoresWmmaKernel(const float* __restrict__ q_all,
+                          const float* __restrict__ w_all,
+                          const float* __restrict__ pooled, uint32_t n_pool,
+                          float scale, float* __restrict__ scores,
+                          uint32_t stride) {
+  __shared__ __attribute__((aligned(16))) uint16_t sQ[32 * 128];
+  __shared__ __attribute__((aligned(16))) uint16_t sK[8][16 * 128];
+  __shared__ float sW[32];
+
+  const uint32_t t = blockIdx.y;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wv = tid >> 5;
+  const int lane = tid & 31;
+  const int ll = lane & 15;
+  const int half = lane >> 4;
+
+  const float* q = q_all + static_cast<size_t>(t) * 32 * 128;
+  const float* w = w_all + static_cast<size_t>(t) * 32;
+  for (int i = tid; i < 32 * 128; i += 256)
+    sQ[i] = KpoolF2H(q[i]);
+  if (tid < 32)
+    sW[tid] = w[tid];
+  __syncthreads();
+
+  const uint32_t p_tile0 = blockIdx.x * 512;
+  for (uint32_t sub = 0; sub < 4; ++sub) {
+    const uint32_t p_base =
+        p_tile0 + sub * 128 + static_cast<uint32_t>(wv) * 16;
+    if (p_base >= n_pool)
+      break;
+    // Wave cooperatively loads its 16 pools (16 x 128 floats -> FP16).
+    uint16_t* sk = sK[wv];
+    for (int e = lane; e < 16 * 128; e += 32) {
+      const int pr = e >> 7;
+      const int d = e & 127;
+      const uint32_t p = p_base + static_cast<uint32_t>(pr);
+      sk[e] =
+          p < n_pool ? KpoolF2H(pooled[static_cast<size_t>(p) * 128 + d]) : 0;
+    }
+    kpool_f8 d0 = kpool_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    kpool_f8 d1 = d0;
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+      const kpool_h16 bf = KpoolLd16(sk, ll, 128, 16 * kt);
+      const kpool_h16 af0 = KpoolLd16(sQ, ll, 128, 16 * kt);
+      const kpool_h16 af1 = KpoolLd16(sQ, 16 + ll, 128, 16 * kt);
+      d0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af0, bf, d0);
+      d1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af1, bf, d1);
+    }
+    float acc = 0.0F;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      acc += fmaxf(d0[r], 0.0F) * sW[2 * r + half];
+      acc += fmaxf(d1[r], 0.0F) * sW[16 + 2 * r + half];
+    }
+    const uint32_t other_u = __builtin_amdgcn_permlanex16(
+        __builtin_bit_cast(uint32_t, acc), __builtin_bit_cast(uint32_t, acc),
+        0x76543210U, 0xfedcba98U, false, false);
+    acc += __builtin_bit_cast(float, other_u);
+    if (half == 0 && p_base + static_cast<uint32_t>(ll) < n_pool) {
+      scores[static_cast<size_t>(t) * stride + p_base +
+             static_cast<uint32_t>(ll)] = acc * scale;
+    }
+  }
+}
+
 // One wave per pool; blockIdx.y is the query. q and w are staged in shared
 // memory (heads * dim <= 4096).
 __global__ void KpoolScoresKernel(const float* q_all, const float* w_all,
@@ -1007,6 +1132,16 @@ int glm53_hc_post(const float* x, const float* residual, const float* post,
   return LaunchStatus();
 }
 
+int glm53_hc_post_norm(const float* x, const float* residual, const float* post,
+                       const float* comb, float* out, float* flat, uint32_t dim,
+                       uint32_t n, float eps, hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  HcPostNormKernel<<<n, kBlock, 0, stream>>>(x, residual, post, comb, out, flat,
+                                             dim, eps);
+  return LaunchStatus();
+}
+
 int glm53_hc_mean(const float* h, float* out, uint32_t dim, uint32_t n,
                   hipStream_t stream) {
   HcMeanKernel<<<dim3(Blocks(dim), n), kBlock, 0, stream>>>(h, out, dim);
@@ -1089,6 +1224,11 @@ int glm53_kpool_scores(const float* q, const float* w, const float* pooled,
                        hipStream_t stream) {
   if (heads * dim > 4096 || heads > 64 || n_pool == 0)
     return 1;
+  if (n > 1 && heads == 32 && dim == 128) {
+    KpoolScoresWmmaKernel<<<dim3((n_pool + 511) / 512, n), 256, 0, stream>>>(
+        q, w, pooled, n_pool, scale, scores, stride);
+    return LaunchStatus();
+  }
   const unsigned per_block = kBlock / WaveSize();
   KpoolScoresKernel<<<dim3((n_pool + per_block - 1) / per_block, n), kBlock, 0,
                       stream>>>(q, w, pooled, n_pool, heads, dim, scale, scores,

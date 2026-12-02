@@ -7,6 +7,8 @@
 #include <string>
 
 #include "glm53_dense_f16.h"
+#include "glm53_kda_wmma.h"
+#include "glm53_mla_wmma.h"
 #include "glm53_mmq.h"
 #include "glm53_ops.h"
 #include "glm53_routed_f16.h"
@@ -74,6 +76,8 @@ std::unique_ptr<Decoder> Decoder::Create(const Model& model,
     if (c.is_mla[il]) {
       d->slot_[il] = static_cast<std::uint32_t>(d->mla_cache_.size());
       d->mla_cache_.push_back(d->Alloc(max_context * lat));
+      d->mla_cache_f16_.push_back(reinterpret_cast<std::uint16_t*>(
+          d->Alloc((max_context * lat + 1) / 2)));
       d->idx_keys_.push_back(d->Alloc(max_context * ih));
       d->idx_gates_.push_back(d->Alloc(max_context * ih));
       d->idx_pooled_.push_back(d->Alloc(max_pools * ih));
@@ -107,6 +111,11 @@ std::unique_ptr<Decoder> Decoder::Create(const Model& model,
   d->beta_ = d->Alloc(T * heads);
   d->o_ = d->Alloc(T * di);
   d->gated_ = d->Alloc(T * di);
+  if (T > 1) {
+    const std::size_t bytes = glm53_kda_wmma_scratch_bytes(
+        static_cast<std::uint32_t>(heads), static_cast<std::uint32_t>(T));
+    d->kda_scratch_ = d->Alloc((bytes + sizeof(float) - 1) / sizeof(float));
+  }
   d->qa_ = d->Alloc(T * heads * c.mla_head_dim);
   d->qabs_ = d->Alloc(T * heads * lat);
   d->kv_ = d->Alloc(T * lat);
@@ -310,11 +319,12 @@ bool Decoder::Routed(const DeviceTensor& w, const float* x,
 
 bool Decoder::HcPre(const DeviceTensor& fn, const DeviceTensor& scale,
                     const DeviceTensor& base, const DeviceTensor& norm, int il,
-                    const char* pre_name, const char* norm_name) {
+                    const char* pre_name, const char* norm_name,
+                    bool flat_ready) {
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
-  bool ok = glm53_rmsnorm(h_, nullptr, flat_, kHc * dm, n_, c.rms_eps,
-                          stream_) == 0 &&
+  bool ok = (flat_ready || glm53_rmsnorm(h_, nullptr, flat_, kHc * dm, n_,
+                                         c.rms_eps, stream_) == 0) &&
             Matvec(fn, flat_, mixes_) &&
             glm53_hc_coeffs(mixes_, F32(scale), F32(base), pre_, post_, comb_,
                             c.hc_eps, c.hc_sinkhorn_iters, n_, stream_) == 0 &&
@@ -345,8 +355,11 @@ bool Decoder::Kda(const LayerWeights& L, std::uint32_t slot, int il) {
                       c.n_head, n_, c.kda_gate_lower_bound, stream_) == 0;
   Emit("kda_g1", il, g_, di);
   Emit("kda_beta", il, beta_, c.n_head);
-  ok = ok && glm53_kda_scan(kda_state_[slot], qc_, kc_, vc_, g_, beta_, o_,
-                            c.n_head, n_, stream_) == 0;
+  ok = ok &&
+       (n_ > 1 ? glm53_kda_wmma(kda_state_[slot], qc_, kc_, vc_, g_, beta_, o_,
+                                kda_scratch_, c.n_head, n_, stream_) == 0
+               : glm53_kda_scan(kda_state_[slot], qc_, kc_, vc_, g_, beta_, o_,
+                                c.n_head, n_, stream_) == 0);
   Emit("kda_scan_out", il, o_, di);
   ok = ok && Matvec(L.ssm_g_a, xn_, lr_) && Matvec(L.ssm_g_b, lr_, g2_) &&
        glm53_kda_out(o_, g2_, F32(L.ssm_norm), gated_, c.n_head * n_, c.rms_eps,
@@ -405,7 +418,9 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
   const std::uint32_t lat = c.kv_lora_rank;
   const std::uint32_t hd = c.mla_head_dim;
   float* cache = mla_cache_[slot];
+  std::uint16_t* cache_f16 = mla_cache_f16_[slot];
   float* rows = cache + static_cast<std::size_t>(pos_) * lat;
+  std::uint16_t* rows_f16 = cache_f16 + static_cast<std::size_t>(pos_) * lat;
   bool ok = Matvec(L.attn_q_a, xn_, lr_) &&
             glm53_rmsnorm(lr_, F32(L.attn_q_a_norm), lr_, c.q_lora_rank, n_,
                           c.rms_eps, stream_) == 0;
@@ -413,6 +428,8 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
   ok = ok && Matvec(L.attn_q_b, lr_, qa_) &&
        Matvec(L.attn_kv_a_mqa, xn_, kv_) &&
        glm53_rmsnorm(kv_, F32(L.attn_kv_a_norm), rows, lat, n_, c.rms_eps,
+                     stream_) == 0 &&
+       glm53_to_half(rows, rows_f16, static_cast<std::uint64_t>(n_) * lat,
                      stream_) == 0;
   Emit("kv_cmpr", il, rows, lat);
   ok = ok && Grouped(L.attn_k_b, qa_, qabs_, static_cast<int>(lat),
@@ -420,11 +437,15 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
   Emit("q_absorbed", il, qabs_, static_cast<std::size_t>(c.n_head) * lat);
   ok = ok && Indexer(L, slot, il);
   const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
-  ok = ok &&
-       glm53_mla_attn(qabs_, cache, cells_, n_cells_, max_cells_, scale,
-                      scores_, lat_, c.n_head, n_, stream_) == 0 &&
-       Grouped(L.attn_v_b, lat_, vout_, static_cast<int>(hd),
-               static_cast<int>(lat), static_cast<int>(c.n_head));
+  ok =
+      ok &&
+      (n_ > 1 && c.n_head == 64
+           ? glm53_mla_attn_wmma(qabs_, cache_f16, cells_, n_cells_, max_cells_,
+                                 scale, lat_, c.n_head, n_, stream_) == 0
+           : glm53_mla_attn(qabs_, cache, cells_, n_cells_, max_cells_, scale,
+                            scores_, lat_, c.n_head, n_, stream_) == 0) &&
+      Grouped(L.attn_v_b, lat_, vout_, static_cast<int>(hd),
+              static_cast<int>(lat), static_cast<int>(c.n_head));
   Emit("kqv_out", il, vout_, static_cast<std::size_t>(c.n_head) * hd);
   ok = ok && Matvec(L.attn_output, vout_, out_);
   Emit("attn_out", il, out_, c.d_model);
@@ -498,19 +519,29 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
                            hipMemcpyHostToDevice, stream_) == hipSuccess &&
             glm53_hc_init(x_, h_, dm, n_, stream_) == 0;
   Emit("inp_embd", -1, x_, dm);
+  bool flat_ready = false;
   for (std::uint32_t il = 0; ok && il < c.n_layer; ++il) {
     const LayerWeights& L = model_.layers()[il];
     const int li = static_cast<int>(il);
+    const bool fuse = n_ > 1;
     ok = HcPre(L.hc_attn_fn, L.hc_attn_scale, L.hc_attn_base, L.attn_norm, li,
-               "hc_attn_pre", "attn_norm") &&
+               "hc_attn_pre", "attn_norm", flat_ready) &&
          (L.is_mla ? Mla(L, slot_[il], li) : Kda(L, slot_[il], li)) &&
-         glm53_hc_post(out_, h_, post_, comb_, h_, dm, n_, stream_) == 0;
+         (fuse ? glm53_hc_post_norm(out_, h_, post_, comb_, h_, flat_, dm, n_,
+                                    c.rms_eps, stream_) == 0
+               : glm53_hc_post(out_, h_, post_, comb_, h_, dm, n_, stream_) ==
+                     0);
     Emit("hc_attn_post", li, h_, kHc * dm);
+    const bool fuse_next = fuse && (il + 1 < c.n_layer);
     ok = ok &&
          HcPre(L.hc_ffn_fn, L.hc_ffn_scale, L.hc_ffn_base, L.ffn_norm, li,
-               "hc_ffn_pre", "ffn_norm") &&
+               "hc_ffn_pre", "ffn_norm", fuse) &&
          Ffn(L, li) &&
-         glm53_hc_post(out_, h_, post_, comb_, h_, dm, n_, stream_) == 0;
+         (fuse_next ? glm53_hc_post_norm(out_, h_, post_, comb_, h_, flat_, dm,
+                                         n_, c.rms_eps, stream_) == 0
+                    : glm53_hc_post(out_, h_, post_, comb_, h_, dm, n_,
+                                    stream_) == 0);
+    flat_ready = fuse_next;
     Emit("l_out", li, h_, kHc * dm);
   }
   ok = ok && glm53_hc_mean(h_, mean_, dm, n_, stream_) == 0;

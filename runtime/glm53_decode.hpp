@@ -65,7 +65,8 @@ private:
               float* y, int M, int K, int tokens, int used);
   bool HcPre(const DeviceTensor& fn, const DeviceTensor& scale,
              const DeviceTensor& base, const DeviceTensor& norm, int il,
-             const char* pre_name, const char* norm_name);
+             const char* pre_name, const char* norm_name,
+             bool flat_ready = false);
   bool Kda(const LayerWeights& L, std::uint32_t slot, int il);
   bool Mla(const LayerWeights& L, std::uint32_t slot, int il);
   bool Indexer(const LayerWeights& L, std::uint32_t slot, int il);
@@ -88,9 +89,10 @@ private:
   // Per-layer state: KDA layers own conv windows and the recurrent state,
   // MLA layers a latent cache.
   std::vector<std::uint32_t> slot_;
-  std::vector<float*> conv_state_;  // [3 (q, k, v)][3][d_inner]
-  std::vector<float*> kda_state_;   // [heads][128][128]
-  std::vector<float*> mla_cache_;   // [max_context][kv_lora_rank]
+  std::vector<float*> conv_state_;             // [3 (q, k, v)][3][d_inner]
+  std::vector<float*> kda_state_;              // [heads][128][128]
+  std::vector<float*> mla_cache_;              // [max_context][kv_lora_rank]
+  std::vector<std::uint16_t*> mla_cache_f16_;  // FP16 copy for WMMA prefill
   // k-pool indexer per MLA layer: normalized keys and gate logits per token,
   // pooled keys per complete pool.
   std::vector<float*> idx_keys_;    // [max_context][indexer_head_dim]
@@ -105,6 +107,7 @@ private:
   float *qc_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
   float *lr_ = nullptr, *f_ = nullptr, *g_ = nullptr, *g2_ = nullptr;
   float *beta_ = nullptr, *o_ = nullptr, *gated_ = nullptr;
+  void* kda_scratch_ = nullptr;
   float *qa_ = nullptr, *qabs_ = nullptr, *kv_ = nullptr, *scores_ = nullptr;
   float *lat_ = nullptr, *vout_ = nullptr;
   float *ik_ = nullptr, *iq_ = nullptr, *iw_ = nullptr, *pool_scores_ = nullptr;

@@ -13,6 +13,7 @@ UD-Q2_K_XL resident.
 | E1 | MMQ partial sums from quantized activations | Q5_K batched error 6.4e-3 → 2.5e-3 on real data | retained |
 | E2 | Prefill kernels: grid bound, tiled attention, tiled small GEMM, FP16 dense and routed | 139 → 373 tok/s; end KL 0.0255 → 0.0194 | retained |
 | E3 | Chunked (WY) KDA on SIMD lanes | state within 2e-7 of the scan, 24.7 vs 19.1 ms | kept unused |
+| E4 | WMMA FP16 prefill: MLA, 64-token KDA, k-pool scorer, fused mHC post-norm | 2K 373 → 489, 8K 306 → 470, 16K 456 tok/s; KL 0.0194 → 0.0179 | retained |
 
 ## E1: MMQ partial sums from quantized activations
 
@@ -59,3 +60,36 @@ PLAN's 1e-5 gate). It is slower: 24.7 ms against the scan's 19.1 ms for
 dominant phase (each 2-6 ms, fixed overhead 1.2 ms): the kernel is latency
 bound at one 50 KB workgroup per CU. Prefill keeps the scan; the kernel is the
 base for a matrix-core version with 64-token chunks.
+
+## E4: WMMA FP16 prefill (MLA, 64-token KDA, k-pool scorer, fused mHC)
+
+Four prefill optimizations ported/adapted from kyojin (MIT license) onto
+`gfx1151` FP16 wave32 matrix cores, keeping all `n = 1` decode paths
+untouched (decode logits byte-identical):
+
+1. **WMMA MLA attention (`glm53_mla_attn_wmma`)**: 16 waves (512 threads) per
+   query over all 64 heads and 512-dim no-RoPE latent, reading an FP16 copy of
+   the latent cache (`mla_cache_f16_`). Microbenchmark (`n = 2048`, 2,048
+   cells): 209.9 → 32.1 ms (6.5× faster), relative error 2.2–2.8e-4 vs FP32
+   (`tests/mla_wmma_test.cpp`). 8K prefill: 306 → 419 tok/s.
+2. **WMMA 64-token chunked KDA (`glm53_kda_wmma`)**: two-stage HIP kernel
+   (4×16 block inversion + fused state recurrence keeping the 128×128 FP32
+   state in registers, 8 waves per head). Microbenchmark (64 heads × 2,048
+   tokens): 19.2 → 8.7 ms (2.2× faster than scan), state/output relative error
+   2.1–4.1e-4 across partial chunks and extreme decay (`tests/kda_chunk_test.cpp`).
+   8K prefill: 419 → 446 tok/s.
+3. **WMMA k-pool scorer (`KpoolScoresWmmaKernel`)** + **fused mHC post-norm
+   (`glm53_hc_post_norm`)**: heads (32) as the WMMA M dimension over 16 pools
+   per wave (512 pools per block), plus fusing `hc_post` with the next layer's
+   unit-weight RMSNorm. 8K prefill: 446 → 470 tok/s.
+
+End-to-end prefill speeds (`glm53_decode_probe`, chunk 2,048, UD-Q2_K_XL
+resident):
+- 2,048 tokens: **489.4 tok/s** (4.18 s, up from 373 tok/s)
+- 8,192 tokens: **470.3 tok/s** (17.42 s, up from 306 tok/s)
+- 16,384 tokens: **455.7 tok/s** (35.95 s)
+
+FP64 oracle gate on 2,820 markdown tokens (`compare_dump.py --split 2051`):
+- All 2,820 positions: mean KL **0.0179**, top-1 **93.0%** (vs E2's 0.0194 / 92.7%)
+- Positions < 2,051: mean KL **0.0184**, top-1 **93.6%**
+- Positions >= 2,051 (sparse): mean KL **0.0165**, top-1 **91.5%**

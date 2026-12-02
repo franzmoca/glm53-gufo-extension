@@ -12,6 +12,7 @@
 #include <random>
 #include <vector>
 
+#include "glm53_kda_wmma.h"
 #include "glm53_ops.h"
 
 namespace {
@@ -79,25 +80,37 @@ int Check(int heads, int n, std::mt19937& rng, float shift = 3.0F) {
     b = 1.0F / (1.0F + std::exp(-normal(rng)));
   float* s_scan = Device(state);
   float* s_chunk = Device(state);
+  float* s_wmma = Device(state);
   float *dq = Device(q), *dk = Device(k), *dv = Device(v), *dg = Device(g),
         *db = Device(beta);
-  float *o_scan = Device(v), *o_chunk = Device(v);
+  float *o_scan = Device(v), *o_chunk = Device(v), *o_wmma = Device(v);
+  void* scratch = nullptr;
+  (void)hipMalloc(&scratch, glm53_kda_wmma_scratch_bytes(heads, n));
   int status =
       glm53_kda_scan(s_scan, dq, dk, dv, dg, db, o_scan, heads, n, nullptr);
   status |=
       glm53_kda_chunk(s_chunk, dq, dk, dv, dg, db, o_chunk, heads, n, nullptr);
+  status |= glm53_kda_wmma(s_wmma, dq, dk, dv, dg, db, o_wmma, scratch, heads,
+                           n, nullptr);
   const auto want_s = Host(s_scan, state.size());
   const auto got_s = Host(s_chunk, state.size());
+  const auto wmma_s = Host(s_wmma, state.size());
   const auto want_o = Host(o_scan, v.size());
   const auto got_o = Host(o_chunk, v.size());
+  const auto wmma_o = Host(o_wmma, v.size());
   const double ds = RelDiff(got_s, want_s);
   const double dout = RelDiff(got_o, want_o);
-  const bool ok = status == 0 && ds <= 1e-5 && dout <= 1e-5;
+  const double wds = RelDiff(wmma_s, want_s);
+  const double wdout = RelDiff(wmma_o, want_o);
+  const bool ok =
+      status == 0 && ds <= 1e-5 && dout <= 1e-5 && wds <= 2e-3 && wdout <= 2e-3;
   std::printf(
-      "%s heads=%d n=%-4d shift=%+.0f state rel diff %.2e, outputs %.2e\n",
-      ok ? "PASS" : "FAIL", heads, n, shift, ds, dout);
-  for (float* p : {s_scan, s_chunk, dq, dk, dv, dg, db, o_scan, o_chunk})
+      "%s heads=%d n=%-4d shift=%+.0f chunk(%.2e, %.2e) wmma(%.2e, %.2e)\n",
+      ok ? "PASS" : "FAIL", heads, n, shift, ds, dout, wds, wdout);
+  for (float* p :
+       {s_scan, s_chunk, s_wmma, dq, dk, dv, dg, db, o_scan, o_chunk, o_wmma})
     (void)hipFree(p);
+  (void)hipFree(scratch);
   return ok ? 0 : 1;
 }
 
@@ -112,26 +125,33 @@ void Bench() {
   float *s = Device(st), *x = Device(zeros), *o = Device(zeros);
   std::vector<float> gate(rows * kDim, -0.2F), b(rows, 0.5F);
   float *g = Device(gate), *db = Device(b);
+  void* scratch = nullptr;
+  (void)hipMalloc(&scratch, glm53_kda_wmma_scratch_bytes(kHeads, kN));
   hipEvent_t e0, e1;
   (void)hipEventCreate(&e0);
   (void)hipEventCreate(&e1);
-  for (int which = 0; which < 2; ++which) {
+  const char* names[3] = {"scan ", "chunk", "wmma "};
+  for (int which = 0; which < 3; ++which) {
     float best = 1e9F;
     for (int rep = 0; rep < 5; ++rep) {
       (void)hipEventRecord(e0, nullptr);
       if (which == 0)
         (void)glm53_kda_scan(s, x, x, x, g, db, o, kHeads, kN, nullptr);
-      else
+      else if (which == 1)
         (void)glm53_kda_chunk(s, x, x, x, g, db, o, kHeads, kN, nullptr);
+      else
+        (void)glm53_kda_wmma(s, x, x, x, g, db, o, scratch, kHeads, kN,
+                             nullptr);
       (void)hipEventRecord(e1, nullptr);
       (void)hipEventSynchronize(e1);
       float ms = 0;
       (void)hipEventElapsedTime(&ms, e0, e1);
       best = std::min(best, ms);
     }
-    std::printf("%s: %.2f ms for %d heads x %d tokens\n",
-                which == 0 ? "scan " : "chunk", best, kHeads, kN);
+    std::printf("%s: %.2f ms for %d heads x %d tokens\n", names[which], best,
+                kHeads, kN);
   }
+  (void)hipFree(scratch);
 }
 
 int main() {
