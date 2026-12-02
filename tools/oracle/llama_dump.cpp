@@ -3,14 +3,15 @@
 //
 //   llama_dump MODEL.gguf PROMPT OUT_DIR [REGEX]
 //
-// OUT_DIR/<name>.bin holds the raw F32 tensor ([tokens][...] row-major as
-// ggml lays it out), OUT_DIR/logits.bin [tokens][n_vocab] and
+// OUT_DIR/<name>.bin holds the raw tensor as F32 (F16 widened) ([tokens][...]
+// row-major as ggml lays it out), OUT_DIR/logits.bin [tokens][n_vocab] and
 // OUT_DIR/tokens.txt the prompt ids. Build against a llama.cpp checkout:
 //
 //   c++ -O2 -std=c++17 tools/oracle/llama_dump.cpp -I$L/include \
 //     -I$L/ggml/include -L$L/build-cpu/bin -lllama -lggml -lggml-base \
 //     -Wl,-rpath,$L/build-cpu/bin -o llama_dump
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <regex>
@@ -31,12 +32,23 @@ struct DumpState {
 bool OnTensor(struct ggml_tensor* t, bool ask, void* user) {
   auto* st = static_cast<DumpState*>(user);
   const std::string name = ggml_get_name(t);
-  const bool want = t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+  const bool want = (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16) &&
+                    ggml_is_contiguous(t) &&
                     std::regex_match(name, st->pattern);
-  if (ask) return want;
-  if (!want) return true;
+  if (ask)
+    return want;
+  if (!want)
+    return true;
   std::vector<float> data(ggml_nelements(t));
-  ggml_backend_tensor_get(t, data.data(), 0, data.size() * sizeof(float));
+  if (t->type == GGML_TYPE_F16) {
+    std::vector<ggml_fp16_t> half(data.size());
+    ggml_backend_tensor_get(t, half.data(), 0,
+                            half.size() * sizeof(ggml_fp16_t));
+    ggml_fp16_to_fp32_row(half.data(), data.data(),
+                          static_cast<int64_t>(data.size()));
+  } else {
+    ggml_backend_tensor_get(t, data.data(), 0, data.size() * sizeof(float));
+  }
   const std::string path = st->dir + "/" + name + ".bin";
   if (FILE* f = std::fopen(path.c_str(), "wb")) {
     std::fwrite(data.data(), sizeof(float), data.size(), f);
@@ -56,26 +68,28 @@ int main(int argc, char** argv) {
   llama_backend_init();
   auto mp = llama_model_default_params();
   llama_model* model = llama_model_load_from_file(argv[1], mp);
-  if (model == nullptr) return 1;
+  if (model == nullptr)
+    return 1;
   const llama_vocab* vocab = llama_model_get_vocab(model);
   const std::string prompt = argv[2];
   std::vector<llama_token> tokens(prompt.size() + 16);
-  const int n = llama_tokenize(vocab, prompt.c_str(),
-                               static_cast<int32_t>(prompt.size()),
-                               tokens.data(),
-                               static_cast<int32_t>(tokens.size()), false,
-                               false);
-  if (n <= 0) return 1;
+  const int n = llama_tokenize(
+      vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()), tokens.data(),
+      static_cast<int32_t>(tokens.size()), false, false);
+  if (n <= 0)
+    return 1;
   tokens.resize(n);
 
   auto cp = llama_context_default_params();
-  cp.n_ctx = 4096;
-  cp.n_batch = 4096;
-  cp.n_ubatch = 4096;
+  const auto window = static_cast<uint32_t>(std::max(4096, n + 16));
+  cp.n_ctx = window;
+  cp.n_batch = window;
+  cp.n_ubatch = window;
   cp.cb_eval = OnTensor;
   cp.cb_eval_user_data = &st;
   llama_context* ctx = llama_init_from_model(model, cp);
-  if (ctx == nullptr) return 1;
+  if (ctx == nullptr)
+    return 1;
   llama_batch batch = llama_batch_init(n, 0, 1);
   for (int i = 0; i < n; ++i) {
     batch.token[i] = tokens[i];
@@ -85,7 +99,8 @@ int main(int argc, char** argv) {
     batch.logits[i] = 1;
   }
   batch.n_tokens = n;
-  if (llama_decode(ctx, batch) != 0) return 1;
+  if (llama_decode(ctx, batch) != 0)
+    return 1;
 
   const int n_vocab = llama_vocab_n_tokens(vocab);
   FILE* f = std::fopen((st.dir + "/logits.bin").c_str(), "wb");
@@ -94,7 +109,8 @@ int main(int argc, char** argv) {
   }
   std::fclose(f);
   f = std::fopen((st.dir + "/tokens.txt").c_str(), "w");
-  for (int i = 0; i < n; ++i) std::fprintf(f, "%d\n", tokens[i]);
+  for (int i = 0; i < n; ++i)
+    std::fprintf(f, "%d\n", tokens[i]);
   std::fclose(f);
   std::printf("dumped %d tokens to %s\n", n, st.dir.c_str());
   llama_batch_free(batch);

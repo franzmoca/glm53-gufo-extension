@@ -59,20 +59,40 @@ int glm53_kda_prep(float* q, float* k, const float* f, const float* dt_b,
 
 // One KDA recurrence step: state [heads][128][128] (state[j][i] = S[i][j]),
 // out[heads][128] scaled by 1/sqrt(128).
-int glm53_kda_step(float* state, const float* q, const float* k,
-                   const float* v, const float* g, const float* beta,
-                   float* out, uint32_t heads, hipStream_t stream);
+int glm53_kda_step(float* state, const float* q, const float* k, const float* v,
+                   const float* g, const float* beta, float* out,
+                   uint32_t heads, hipStream_t stream);
 
 // out = rmsnorm(o per head, w[128]) * sigmoid(gate).
-int glm53_kda_out(const float* o, const float* gate, const float* w,
-                  float* out, uint32_t heads, float eps, hipStream_t stream);
+int glm53_kda_out(const float* o, const float* gate, const float* w, float* out,
+                  uint32_t heads, float eps, hipStream_t stream);
 
-// Dense absorbed-MLA attention over the latent cache: q [heads][512],
-// cache [n][512], out [heads][512] = softmax(scale q . c) c. scores is a
-// [heads][n] scratch.
-int glm53_mla_attn(const float* q, const float* cache, uint32_t n,
-                   float scale, float* scores, float* out, uint32_t heads,
+// Absorbed-MLA attention over the cache rows listed in cells[*n_cells]
+// (device count): q [heads][512], cache [*][512], out [heads][512] =
+// softmax(scale q . c) c. scores is a [heads][max_cells] scratch.
+int glm53_mla_attn(const float* q, const float* cache, const int32_t* cells,
+                   const uint32_t* n_cells, uint32_t max_cells, float scale,
+                   float* scores, float* out, uint32_t heads,
                    hipStream_t stream);
+
+// k-pool indexer. Pools pool `pool` (cells kpool*pool ...) of the per-token
+// keys [*][dim] and gate logits [*][dim]: pooled[pool][c] = sum_j
+// softmax_j(gate[j][c] + ape[j][c]) key[j][c].
+int glm53_kpool_pool(const float* keys, const float* gates, const float* ape,
+                     float* pooled, uint32_t pool, uint32_t kpool, uint32_t dim,
+                     hipStream_t stream);
+
+// scores[p] = scale * sum_h relu(q[h] . pooled[p]) * w[h] for p < n_pool.
+int glm53_kpool_scores(const float* q, const float* w, const float* pooled,
+                       uint32_t n_pool, uint32_t heads, uint32_t dim,
+                       float scale, float* scores, hipStream_t stream);
+
+// Writes the attended cells: every cell of the top `top` pools by score
+// (all n_pool pools when n_pool <= top, scores then unread), then cells
+// [tail_begin, tail_end). *n_cells receives the count.
+int glm53_kpool_select(const float* scores, uint32_t n_pool, uint32_t top,
+                       uint32_t kpool, uint32_t tail_begin, uint32_t tail_end,
+                       int32_t* cells, uint32_t* n_cells, hipStream_t stream);
 
 // Sigmoid router: top-k of sigmoid(logits) + bias, weights the unbiased
 // sigmoids, normalized to sum 1 if `norm`, times `scale`.
@@ -86,9 +106,8 @@ int glm53_swiglu(const float* gate, const float* up, float* out, uint32_t n,
                  float limit, hipStream_t stream);
 
 // out[dim] = shared[dim] + sum_s weights[s] * y[s, dim].
-int glm53_moe_combine(const float* y, const float* weights,
-                      const float* shared, float* out, uint32_t k,
-                      uint32_t dim, hipStream_t stream);
+int glm53_moe_combine(const float* y, const float* weights, const float* shared,
+                      float* out, uint32_t k, uint32_t dim, hipStream_t stream);
 
 }  // extern "C"
 

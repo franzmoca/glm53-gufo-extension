@@ -26,6 +26,7 @@ struct Config {
   std::uint32_t leading_dense = 3;
   std::uint32_t d_ff = 12288;
   float rms_eps = 1e-5F;
+  float norm_eps = 1e-6F;  // indexer key LayerNorm
 
   // mHC residual streams
   std::uint32_t hc_mult = 4;
@@ -46,7 +47,9 @@ struct Config {
   std::uint32_t indexer_head_dim = 128;
   std::uint32_t indexer_top_k = 2048;
   std::uint32_t indexer_kpool = 4;
-  bool indexer_select_tail = false;
+  // The incomplete last pool is always attended (the reference config's
+  // index_kpool_always_select_tail).
+  bool indexer_select_tail = true;
 
   // MoE
   std::uint32_t n_expert = 288;

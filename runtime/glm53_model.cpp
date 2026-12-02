@@ -68,6 +68,7 @@ bool ParseConfig(const core::GgufReader& r, Config* c, std::string* error) {
   c->leading_dense = u32("leading_dense_block_count", 3);
   c->d_ff = u32("feed_forward_length", 12288);
   c->rms_eps = f32("attention.layer_norm_rms_epsilon", 1e-5F);
+  c->norm_eps = f32("attention.layer_norm_epsilon", 1e-6F);
   c->hc_mult = u32("hyper_connection.count", 4);
   c->hc_sinkhorn_iters = u32("hyper_connection.sinkhorn_iterations", 20);
   c->hc_eps = f32("hyper_connection.epsilon", 1e-6F);
@@ -84,7 +85,8 @@ bool ParseConfig(const core::GgufReader& r, Config* c, std::string* error) {
   c->indexer_kpool = u32("attention.indexer.kpool", 4);
   c->indexer_select_tail =
       r.GetMetadataBool(Key("attention.indexer.kpool_select_tail"))
-          .value_or(false);
+          .value_or(true);  // GGUFs converted before the key default to the
+                            // reference behavior
   c->n_expert = u32("expert_count", 288);
   c->n_expert_used = u32("expert_used_count", 8);
   c->d_ff_exp = u32("expert_feed_forward_length", 2048);
