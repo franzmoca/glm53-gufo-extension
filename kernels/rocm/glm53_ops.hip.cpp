@@ -407,6 +407,80 @@ __global__ void MlaAttnKernel(const float* q_all, const float* cache,
   }
 }
 
+// Prefill MLA attention: one block of 512 threads per query covers all 64
+// heads, 8 threads per head, thread part p owning dims p, p + 8, ... of the
+// latent. Attended cache rows are staged in shared memory kTile at a time and
+// read once per query for every head; the softmax is online.
+constexpr int kAttnHeads = 64;
+constexpr int kAttnParts = 8;
+constexpr int kAttnDims = kLatent / kAttnParts;  // 64 per thread
+constexpr int kAttnTile = 16;
+
+__global__ void __launch_bounds__(kAttnHeads* kAttnParts)
+    MlaAttnTiledKernel(const float* q_all, const float* cache,
+                       const int32_t* cells_all, const uint32_t* n_cells,
+                       uint32_t max_cells, float scale, float* out_all) {
+  __shared__ float rows[kAttnTile][kLatent];
+  const uint32_t t = blockIdx.x;
+  const int h = static_cast<int>(threadIdx.x) / kAttnParts;
+  const int part = static_cast<int>(threadIdx.x) % kAttnParts;
+  const size_t qrow = static_cast<size_t>(t) * kAttnHeads + h;
+  const float* q = q_all + qrow * kLatent;
+  const int32_t* cells = cells_all + static_cast<size_t>(t) * max_cells;
+  const uint32_t n = n_cells[t];
+  float qr[kAttnDims];
+  float acc[kAttnDims];
+  for (int i = 0; i < kAttnDims; ++i) {
+    qr[i] = q[i * kAttnParts + part];
+    acc[i] = 0.0F;
+  }
+  float m = -INFINITY;
+  float l = 0.0F;
+  for (uint32_t base = 0; base < n; base += kAttnTile) {
+    const uint32_t count = min(static_cast<uint32_t>(kAttnTile), n - base);
+    __syncthreads();
+    for (uint32_t i = threadIdx.x; i < count * kLatent; i += blockDim.x) {
+      const uint32_t c = i / kLatent;
+      const uint32_t d = i % kLatent;
+      rows[c][d] = cache[static_cast<size_t>(cells[base + c]) * kLatent + d];
+    }
+    __syncthreads();
+    float s[kAttnTile];
+    float tile_max = -INFINITY;
+    for (int c = 0; c < kAttnTile; ++c) {
+      float dot = 0.0F;
+      if (static_cast<uint32_t>(c) < count) {
+        for (int i = 0; i < kAttnDims; ++i) {
+          dot += qr[i] * rows[c][i * kAttnParts + part];
+        }
+      }
+      for (int o = 1; o < kAttnParts; o <<= 1)
+        dot += __shfl_xor(dot, o);
+      s[c] = static_cast<uint32_t>(c) < count ? dot * scale : -INFINITY;
+      tile_max = fmaxf(tile_max, s[c]);
+    }
+    const float m_new = fmaxf(m, tile_max);
+    const float alpha = expf(m - m_new);
+    l *= alpha;
+    for (int i = 0; i < kAttnDims; ++i)
+      acc[i] *= alpha;
+    for (int c = 0; c < kAttnTile; ++c) {
+      if (static_cast<uint32_t>(c) >= count)
+        break;
+      const float p = expf(s[c] - m_new);
+      l += p;
+      for (int i = 0; i < kAttnDims; ++i) {
+        acc[i] += p * rows[c][i * kAttnParts + part];
+      }
+    }
+    m = m_new;
+  }
+  float* out = out_all + qrow * kLatent;
+  const float inv = 1.0F / l;
+  for (int i = 0; i < kAttnDims; ++i)
+    out[i * kAttnParts + part] = acc[i] * inv;
+}
+
 // One thread per (pool, channel): blockIdx.y the pool offset.
 __global__ void KpoolPoolKernel(const float* keys, const float* gates,
                                 const float* ape, float* pooled, uint32_t first,
@@ -723,8 +797,13 @@ int glm53_mla_attn(const float* q, const float* cache, const int32_t* cells,
                    const uint32_t* n_cells, uint32_t max_cells, float scale,
                    float* scores, float* out, uint32_t heads, uint32_t n,
                    hipStream_t stream) {
-  MlaAttnKernel<<<dim3(heads, n), kBlock, 0, stream>>>(
-      q, cache, cells, n_cells, max_cells, scale, scores, out, heads);
+  if (n > 1 && heads == kAttnHeads) {
+    MlaAttnTiledKernel<<<n, kAttnHeads * kAttnParts, 0, stream>>>(
+        q, cache, cells, n_cells, max_cells, scale, out);
+  } else {
+    MlaAttnKernel<<<dim3(heads, n), kBlock, 0, stream>>>(
+        q, cache, cells, n_cells, max_cells, scale, scores, out, heads);
+  }
   return LaunchStatus();
 }
 

@@ -74,7 +74,8 @@ int glm53_kda_out(const float* o, const float* gate, const float* w, float* out,
 
 // Absorbed-MLA attention: query i (q [n][heads][512]) attends the cache rows
 // cells[i][0 .. n_cells[i]) of cache [*][512]: out [n][heads][512] =
-// softmax(scale q . c) c. scores is an [n][heads][max_cells] scratch.
+// softmax(scale q . c) c. scores is an [n][heads][max_cells] scratch, used
+// for n == 1 only: chunks of 64 heads take a tiled online-softmax kernel.
 int glm53_mla_attn(const float* q, const float* cache, const int32_t* cells,
                    const uint32_t* n_cells, uint32_t max_cells, float scale,
                    float* scores, float* out, uint32_t heads, uint32_t n,
