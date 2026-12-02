@@ -122,6 +122,17 @@ if(TARGET glm53flash_decode_probe)
   add_dependencies(glm53flash_probes glm53flash_decode_probe)
 endif()
 
+gufo_extension_target(
+  NAME glm53flash_matmul_probe
+  SOURCES tools/probe/matmul_probe.cpp
+  LINK_LIBRARIES gufo_glm53flash_hip gufo_ext_hip gufo_ext_core gufo_ext_runtime
+)
+if(TARGET glm53flash_matmul_probe)
+  set_target_properties(glm53flash_matmul_probe PROPERTIES
+    EXCLUDE_FROM_ALL TRUE OUTPUT_NAME glm53_matmul_probe)
+  add_dependencies(glm53flash_probes glm53flash_matmul_probe)
+endif()
+
 # Tests. Host contracts need no GPU.
 if(BUILD_TESTING AND NOT TARGET glm53flash_tests)
   add_custom_target(glm53flash_tests)
