@@ -68,6 +68,7 @@ gufo_extension_target(
     runtime/glm53_model.cpp
     runtime/glm53_decode.cpp
     kernels/rocm/glm53_ops.hip.cpp
+    kernels/rocm/glm53_dense_f16.hip.cpp
   LINK_LIBRARIES
     gufo_glm53flash
     gufo_glm53flash_mmq
@@ -78,6 +79,7 @@ gufo_extension_target(
 if(TARGET gufo_glm53flash_hip)
   set_source_files_properties(
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_ops.hip.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_dense_f16.hip.cpp
     TARGET_DIRECTORY gufo_glm53flash_hip PROPERTIES LANGUAGE HIP)
   target_include_directories(gufo_glm53flash_hip PUBLIC
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm)
@@ -160,7 +162,8 @@ endfunction()
 _glm53flash_test(chat_template "cpu;tokenization;tools"
   LINK_LIBRARIES gufo_glm53flash gufo_ext_core)
 _glm53flash_test(mmvq_typed "hip;gpu;gfx1151"
-  LINK_LIBRARIES gufo_glm53flash_mmq gufo_ext_core gufo_ext_hip)
+  LINK_LIBRARIES gufo_glm53flash_hip gufo_glm53flash_mmq gufo_ext_core
+    gufo_ext_hip)
 
 install(FILES
   "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"

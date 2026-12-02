@@ -6,6 +6,7 @@
 #include <cmath>
 #include <string>
 
+#include "glm53_dense_f16.h"
 #include "glm53_mmq.h"
 #include "glm53_ops.h"
 
@@ -147,6 +148,13 @@ void Decoder::Emit(const char* name, int layer, const float* p,
   tap_(name, layer, p, per_token * n_);
 }
 
+// Chunks of Q8_0, Q5_K and Q6_K with 256-aligned shapes run on the FP16
+// matrix cores (FP16 activations, more precise than MMQ's 8-bit ones).
+static bool DenseF16(int type, std::uint32_t M, std::uint32_t K) {
+  return (type == 8 || type == 13 || type == 14) && M % 256 == 0 &&
+         K % 256 == 0;
+}
+
 // y [n_][M] = x [n_][K] W^T. One token keeps the mmvq path.
 bool Decoder::Matvec(const DeviceTensor& w, const float* x, float* y) {
   const auto K = static_cast<std::uint32_t>(w.dims[0]);
@@ -157,6 +165,8 @@ bool Decoder::Matvec(const DeviceTensor& w, const float* x, float* y) {
   } else if (n_ == 1) {
     status = glm53_mmq_dense_vec_typed(w.type, w.ptr, x, y, static_cast<int>(M),
                                        1, static_cast<int>(K), stream_);
+  } else if (DenseF16(w.type, M, K)) {
+    status = glm53_dense_f16(w.type, w.ptr, x, y, M, n_, K, 1, 0, stream_);
   } else {
     status = glm53_mmq_dense_typed(w.type, w.ptr, x, y, static_cast<int>(M),
                                    static_cast<int>(n_), static_cast<int>(K),
@@ -201,11 +211,19 @@ bool Decoder::BoundRoutedGrid() {
 bool Decoder::Grouped(const DeviceTensor& w, const float* x, float* y, int M,
                       int K, int groups) {
   const int n = static_cast<int>(n_);
-  const int status = n_ == 1
-                         ? glm53_mmq_grouped_vec_typed(w.type, w.ptr, x, y, M,
-                                                       1, K, groups, stream_)
-                         : glm53_mmq_dense_grouped_typed(w.type, w.ptr, x, y, M,
-                                                         n, K, groups, stream_);
+  int status = 0;
+  if (n_ == 1) {
+    status = glm53_mmq_grouped_vec_typed(w.type, w.ptr, x, y, M, 1, K, groups,
+                                         stream_);
+  } else if (DenseF16(w.type, static_cast<std::uint32_t>(M),
+                      static_cast<std::uint32_t>(K))) {
+    status = glm53_dense_f16(w.type, w.ptr, x, y, static_cast<std::uint32_t>(M),
+                             n_, static_cast<std::uint32_t>(K),
+                             static_cast<std::uint32_t>(groups), 0, stream_);
+  } else {
+    status = glm53_mmq_dense_grouped_typed(w.type, w.ptr, x, y, M, n, K, groups,
+                                           stream_);
+  }
   if (status != 0)
     failed_ = true;
   return status == 0;

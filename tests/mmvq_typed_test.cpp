@@ -12,6 +12,7 @@
 #include <random>
 #include <vector>
 
+#include "glm53_dense_f16.h"
 #include "glm53_mmq.h"
 
 namespace {
@@ -153,6 +154,43 @@ void CheckDense(const TypeCase& t, std::mt19937& rng, int N,
   (void)hipFree(dy);
 }
 
+// glm53_dense_f16 (FP16 matrix cores) for Q8_0, Q5_K and Q6_K: one full
+// 128-token tile plus a remainder, and two groups.
+void CheckDenseF16(const TypeCase& t, std::mt19937& rng, int N, int groups) {
+  constexpr int M = 256, K = 512;
+  const auto w = RandomBlocks(
+      t, static_cast<std::size_t>(groups) * M * K / t.block_values, rng);
+  const std::vector<float> x = Activations(rng, N, groups * K, true);
+  const std::size_t matrix_bytes =
+      static_cast<std::size_t>(M) * K / t.block_values * t.block_bytes;
+  std::vector<double> want(static_cast<std::size_t>(N) * groups * M);
+  for (int n = 0; n < N; ++n) {
+    for (int z = 0; z < groups; ++z) {
+      for (int r = 0; r < M; ++r) {
+        want[(static_cast<std::size_t>(n) * groups + z) * M + r] =
+            RowDot(t, w.data() + z * matrix_bytes, r, K,
+                   x.data() + (static_cast<std::size_t>(n) * groups + z) * K);
+      }
+    }
+  }
+  auto* dw = Device(w);
+  auto* dx = Device(x);
+  float* dy = nullptr;
+  (void)hipMalloc(&dy, want.size() * sizeof(float));
+  const int status =
+      glm53_dense_f16(t.type, dw, dx, dy, M, N, K, groups, 0, nullptr);
+  const double error =
+      status == 0 ? RelativeError(Host(dy, want.size()), want) : INFINITY;
+  const bool ok = error < 2e-2;
+  std::printf("%s %-8s f16    N=%-3d groups=%d rel_err=%.2e\n",
+              ok ? "PASS" : "FAIL", t.name, N, groups, error);
+  if (!ok)
+    ++g_failures;
+  (void)hipFree(dw);
+  (void)hipFree(dx);
+  (void)hipFree(dy);
+}
+
 void CheckRouted(const TypeCase& t, std::mt19937& rng, int kTokens) {
   constexpr int kExperts = 7, kUsed = 3, M = 64, K = 512;
   const std::size_t expert_blocks =
@@ -221,6 +259,10 @@ int main() {
     CheckDense(t, rng, 40, true);
     CheckRouted(t, rng, 2);
     CheckRouted(t, rng, 12);
+    if (t.type == 8 || t.type == 13 || t.type == 14) {
+      CheckDenseF16(t, rng, 130, 1);
+      CheckDenseF16(t, rng, 40, 2);
+    }
   }
   if (g_failures != 0) {
     std::printf("%d failures\n", g_failures);
