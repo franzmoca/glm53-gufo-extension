@@ -195,3 +195,30 @@ extensions (`ds41`, `hy4`, `gemma4`, `ling32`) identified four concrete bottlene
 - **Release `./result/bin/gufo bench -p 2048 -n 128 -d 0` (`nix build`)**:
   - AR (`--speculative none`): `pp2048` **515.6 tok/s** (+11.3% over 463.1), `tg128` **19.22 tok/s**.
   - MTP (`--speculative mtp`, 2 drafts): `pp2048` **454.8 tok/s** (+13.5% over 400.7), `tg128` **56.90 tok/s** (dev build up to 58.79 tok/s; ~3.0x AR).
+
+
+## E8: Routed FP16 IQ4_XS + paired IQ3_XXS + coalesced LDS stores, Q3_K expert GEMV, and n==1 side-stream shared expert
+
+1. **Prefill routed FP16 (`glm53_routed_f16.hip.cpp`, `glm53_routed_f16.h`)**:
+   - Added `Format<23>` (`IQ4_XS`) and enabled paired `Format<18>` (`IQ3_XXS`),
+     removing the remaining `mul_mat_q<18>`/`<23>` fallbacks and
+     `BoundRoutedGrid()` host syncs on `UD-Q2_K_XL` (and preparing `UD-Q3_K_XL`).
+   - Replaced scattered 4-byte stores in `routed_f16_kernel` with coalesced
+     128-bit `float4` / 64-bit `half4` stores transposed through the idle `act`
+     LDS buffer.
+   - FP64 oracle (`t128.txt`, `chunk=128`): mean KL dropped **0.03773 → 0.02876**,
+     top-1 agree **85.2% → 89.1%**.
+2. **Decode & verify (`glm53_expert_gemv.hip.cpp`, `glm53_decode.cpp`)**:
+   - Added `Format<11>` (`Q3_K`) to `glm53_expert_gemv` (removing `mmvq<11>` in
+     `blk.45` MTP).
+   - Overlapped shared expert (`ffn_gate_shexp`+`up_shexp`+`down_shexp`) on a
+     non-blocking `side_stream_` for `n == 1` AR decode (+2.7% AR: `18.93` →
+     `19.44 tok/s`, byte-identical logits). Gated to `n == 1` only because
+     `n > 1` `split_gemv_kernel` shares `SplitScratch` and saturates all 40 CUs
+     (overlapping `n > 1` regressed MTP `57.6` → `49.8 tok/s`).
+   - Re-enabled `n == 1` HIP graph capture when `mtp_enabled_` is set.
+3. **Real-prompt served corpus (`./result/bin/gufo serve llm`, greedy, 192 tok, `--think off`)**:
+   - Exact greedy match between AR, MTP-2, and MTP-3 on all 4 prompts.
+   - AR decode: **19.46–19.90 tok/s**; MTP-2: **25.91–32.28 tok/s** (1.33×–1.63×,
+     mean ~29.5 tok/s = **1.50×** AR); MTP-3 (`min_p=0.5`): up to **33.05 tok/s** (1.66×).
+   - Served markdown prefill: **459.1 tok/s** (2,796 tok), **454.8 tok/s** (13,196 tok).

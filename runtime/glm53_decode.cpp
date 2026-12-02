@@ -116,6 +116,7 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
   s->gate = s->Alloc(T * ff);
   s->up = s->Alloc(T * ff);
   s->act = s->Alloc(T * ff);
+  s->sh_act = s->Alloc(static_cast<std::size_t>(kVerifyMax) * c.d_ff_shexp);
   s->y = s->Alloc(T * c.n_expert_used * dm);
   s->shared = s->Alloc(T * dm);
   s->mean = s->Alloc(T * dm);
@@ -169,6 +170,12 @@ Decoder::~Decoder() {
     (void)hipGraphExecDestroy(decode_graph_exec_);
   for (void* p : owned_)
     (void)hipFree(p);
+  if (ev_norm_ != nullptr)
+    (void)hipEventDestroy(ev_norm_);
+  if (ev_shexp_ != nullptr)
+    (void)hipEventDestroy(ev_shexp_);
+  if (side_stream_ != nullptr)
+    (void)hipStreamDestroy(side_stream_);
   if (stream_ != nullptr)
     (void)hipStreamDestroy(stream_);
 }
@@ -198,6 +205,26 @@ std::unique_ptr<Decoder> Decoder::Create(
     return nullptr;
   }
   glm53_pool_set_stream(d->stream_);
+  if (std::getenv("GLM53_NO_SIDE_STREAM") == nullptr) {
+    if (hipStreamCreateWithFlags(&d->side_stream_, hipStreamNonBlocking) ==
+            hipSuccess &&
+        hipEventCreateWithFlags(&d->ev_norm_, hipEventDisableTiming) ==
+            hipSuccess &&
+        hipEventCreateWithFlags(&d->ev_shexp_, hipEventDisableTiming) ==
+            hipSuccess) {
+      // Ready for shared-expert overlap.
+    } else {
+      if (d->ev_norm_ != nullptr)
+        (void)hipEventDestroy(d->ev_norm_);
+      if (d->ev_shexp_ != nullptr)
+        (void)hipEventDestroy(d->ev_shexp_);
+      if (d->side_stream_ != nullptr)
+        (void)hipStreamDestroy(d->side_stream_);
+      d->ev_norm_ = nullptr;
+      d->ev_shexp_ = nullptr;
+      d->side_stream_ = nullptr;
+    }
+  }
   d->max_context_ = max_context;
   d->max_chunk_ = std::max<std::uint32_t>(max_chunk, 1);
   d->mtp_enabled_ = enable_mtp && model.has_mtp();
@@ -324,6 +351,7 @@ std::unique_ptr<Decoder> Decoder::Create(
   d->gate_ = s.gate;
   d->up_ = s.up;
   d->act_ = s.act;
+  d->sh_act_ = s.sh_act;
   d->y_ = s.y;
   d->shared_ = s.shared;
   d->mean_ = s.mean;
@@ -369,8 +397,9 @@ static bool GemvDenseType(int type) {
 }
 
 static bool GemvExpertType(int type) {
-  return type == 10 || type == 12 || type == 14 || type == 16 || type == 17 ||
-         type == 18 || type == 19 || type == 22 || type == 23 || type == 29;
+  return type == 10 || type == 11 || type == 12 || type == 14 || type == 16 ||
+         type == 17 || type == 18 || type == 19 || type == 22 || type == 23 ||
+         type == 29;
 }
 
 // y [n_][M] = x [n_][K] W^T.
@@ -793,10 +822,29 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
   const int idm = static_cast<int>(dm);
   const int n = static_cast<int>(n_);
   const int ik = static_cast<int>(k);
-  bool ok = Matvec(L.ffn_gate_inp, xn_, router_) &&
-            glm53_moe_route(router_, F32(L.exp_probs_b), ids_, weights_,
-                            c.n_expert, k, c.expert_weights_norm ? 1 : 0,
-                            c.expert_weights_scale, n_, stream_) == 0;
+  const bool fused_sh = n_ <= kVerifyMax &&
+                        L.ffn_gate_shexp.type == L.ffn_up_shexp.type &&
+                        GemvDenseType(L.ffn_gate_shexp.type) && dm % 256 == 0;
+  const bool side_sh = n_ == 1 && fused_sh && !tap_ &&
+                       side_stream_ != nullptr && sh_act_ != nullptr &&
+                       GemvDenseType(L.ffn_down_shexp.type) &&
+                       c.d_ff_shexp % 256 == 0;
+  bool ok = true;
+  if (side_sh) {
+    ok = hipEventRecord(ev_norm_, stream_) == hipSuccess &&
+         hipStreamWaitEvent(side_stream_, ev_norm_, 0) == hipSuccess &&
+         glm53_gemv_swiglu(L.ffn_gate_shexp.type, L.ffn_gate_shexp.ptr,
+                           L.ffn_up_shexp.ptr, xn_, sh_act_, c.d_ff_shexp, dm,
+                           L.clamp_shexp, 0, n_, side_stream_) == 0 &&
+         glm53_gemv(L.ffn_down_shexp.type, L.ffn_down_shexp.ptr, sh_act_,
+                    shared_, dm, c.d_ff_shexp, 0, 0, n_, c.d_ff_shexp, dm,
+                    side_stream_) == 0 &&
+         hipEventRecord(ev_shexp_, side_stream_) == hipSuccess;
+  }
+  ok = ok && Matvec(L.ffn_gate_inp, xn_, router_) &&
+       glm53_moe_route(router_, F32(L.exp_probs_b), ids_, weights_, c.n_expert,
+                       k, c.expert_weights_norm ? 1 : 0, c.expert_weights_scale,
+                       n_, stream_) == 0;
   // The y_ rows' weights for the combine: fused gate/up kernels apply them.
   const float* combine_w = weights_;
   if (ok && n_ > kVerifyMax && RoutedF16Pair(L)) {
@@ -855,26 +903,27 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
                                  stream_) == 0;
     Emit("ffn_moe_out", il, out_, dm);
   }
-  const bool fused_sh = n_ <= kVerifyMax &&
-                        L.ffn_gate_shexp.type == L.ffn_up_shexp.type &&
-                        GemvDenseType(L.ffn_gate_shexp.type) && dm % 256 == 0;
-  const bool pair_sh =
-      prefill_half && DenseF16Pair(L.ffn_gate_shexp, L.ffn_up_shexp, dm);
-  ok =
-      ok &&
-      (fused_sh
-           ? glm53_gemv_swiglu(L.ffn_gate_shexp.type, L.ffn_gate_shexp.ptr,
-                               L.ffn_up_shexp.ptr, xn_, act_, c.d_ff_shexp, dm,
-                               L.clamp_shexp, 0, n_, stream_) == 0
-           : (pair_sh ? glm53_dense_f16_pair(
-                            L.ffn_gate_shexp.type, L.ffn_gate_shexp.ptr, gate_,
-                            c.d_ff_shexp, L.ffn_up_shexp.ptr, up_, c.d_ff_shexp,
-                            x_half_, n_, dm, GLM53_DENSE_X_HALF, stream_) == 0
-                      : MatvecHalf(L.ffn_gate_shexp, x_half_, xn_, gate_) &&
-                            MatvecHalf(L.ffn_up_shexp, x_half_, xn_, up_)) &&
-                 glm53_swiglu(gate_, up_, act_, c.d_ff_shexp * n_,
-                              L.clamp_shexp, stream_) == 0) &&
-      Matvec(L.ffn_down_shexp, act_, shared_);
+  if (side_sh) {
+    ok = ok && hipStreamWaitEvent(stream_, ev_shexp_, 0) == hipSuccess;
+  } else {
+    const bool pair_sh =
+        prefill_half && DenseF16Pair(L.ffn_gate_shexp, L.ffn_up_shexp, dm);
+    ok = ok &&
+         (fused_sh
+              ? glm53_gemv_swiglu(L.ffn_gate_shexp.type, L.ffn_gate_shexp.ptr,
+                                  L.ffn_up_shexp.ptr, xn_, act_, c.d_ff_shexp,
+                                  dm, L.clamp_shexp, 0, n_, stream_) == 0
+              : (pair_sh
+                     ? glm53_dense_f16_pair(
+                           L.ffn_gate_shexp.type, L.ffn_gate_shexp.ptr, gate_,
+                           c.d_ff_shexp, L.ffn_up_shexp.ptr, up_, c.d_ff_shexp,
+                           x_half_, n_, dm, GLM53_DENSE_X_HALF, stream_) == 0
+                     : MatvecHalf(L.ffn_gate_shexp, x_half_, xn_, gate_) &&
+                           MatvecHalf(L.ffn_up_shexp, x_half_, xn_, up_)) &&
+                    glm53_swiglu(gate_, up_, act_, c.d_ff_shexp * n_,
+                                 L.clamp_shexp, stream_) == 0) &&
+         Matvec(L.ffn_down_shexp, act_, shared_);
+  }
   Emit("ffn_shexp", il, shared_, dm);
   ok = ok &&
        glm53_moe_combine(y_, combine_w, shared_, out_, k, dm, n_, stream_) == 0;
@@ -989,8 +1038,7 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
     write_hook_(write_hook_data_, pos_, pos_ + n);
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
-  const bool can_graph =
-      n == 1 && use_graph_ && !tap_ && !all_logits_ && !mtp_enabled_;
+  const bool can_graph = n == 1 && use_graph_ && !tap_ && !all_logits_;
   bool ok = true;
   if (can_graph) {
     model_.Embed(tokens[0], embed_host_.data());

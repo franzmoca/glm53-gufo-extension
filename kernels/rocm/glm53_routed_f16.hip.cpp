@@ -404,6 +404,50 @@ struct Format<10> {
   }
 };
 
+/* IQ4_XS (136 bytes, word aligned): d (f16), scales_h (u16), scales_l (u32),
+ * qs[128] (8 sub-blocks x 16 bytes; low nibbles are values 0..15, high nibbles
+ * are values 16..31). */
+template <>
+struct Format<23> {
+  static constexpr int kBytes = 136, kWords = 34;
+  static constexpr bool kAligned = true;
+  static constexpr bool kShareActivations = false;
+  struct Tables {
+    _Float16 lut[16];
+  };
+  static __device__ void fill(Tables& t, int tid) {
+    if (tid < 16) t.lut[tid] = static_cast<_Float16>(kvalues_iq4nl[tid]);
+  }
+  struct Sub {
+    uint32_t q[4];
+    uint32_t scale;  // half2 (dl, dl)
+  };
+  static __device__ __forceinline__ Sub sub(const Raw<kWords>& b, int ib) {
+    const float d = half_bits(b.w[0]);
+    const uint32_t sh = b.w[0] >> 16;
+    const int ls = static_cast<int>(((b.w[1] >> (4 * ib)) & 0xFu) |
+                                    (((sh >> (2 * ib)) & 3u) << 4));
+    const float dl = d * static_cast<float>(ls - 32);
+    return {{b.w[2 + 4 * ib], b.w[3 + 4 * ib], b.w[4 + 4 * ib], b.w[5 + 4 * ib]},
+            pack_half2(dl, dl)};
+  }
+  static __device__ __forceinline__ void decode(const Sub& s, int l, const Tables& t, uint32_t* out) {
+    const uint32_t w0 = (l & 1) ? s.q[2] : s.q[0];
+    const uint32_t w1 = (l & 1) ? s.q[3] : s.q[1];
+    const uint32_t sh = (l >= 2) ? 4u : 0u;
+    const half2_t sc = __builtin_bit_cast(half2_t, s.scale);
+    const auto pair = [&](uint32_t w, uint32_t byte_lo) {
+      const uint32_t i0 = ((w >> (8 * byte_lo + sh)) & 0xFu);
+      const uint32_t i1 = ((w >> (8 * (byte_lo + 1) + sh)) & 0xFu);
+      return __builtin_bit_cast(uint32_t, half2_t{t.lut[i0], t.lut[i1]} * sc);
+    };
+    out[0] = pair(w0, 0);
+    out[1] = pair(w0, 2);
+    out[2] = pair(w1, 0);
+    out[3] = pair(w1, 2);
+  }
+};
+
 /* Lane L's word from lane L ^ 16, without the destination's old value
  * (fetch-inactive and bound-control set; every lane is active here), so no
  * register is copied for it before each permute. */
@@ -562,35 +606,73 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
     }
   }
 
-  /* The weights are the product's first operand: accumulator element e of a
-   * lane is (weight row 2 e + lane / 16, slot lane % 16). Half 1 holds each
-   * K16 step with its groups swapped, so a value's sum order follows the
-   * parity of its weight row; with the slots there it followed the route's
-   * place in its expert's list, which changes with the batch (E114). */
+  /* Transpose each 16-slot tile through `act` (now idle) so every slot writes
+   * coalesced 128-bit float4 (or 64-bit half4) vectors instead of scattered
+   * 4-byte stores across 16 distinct slots per wave. */
+  constexpr int kBlockRows = 8 * kWaveRows;  // 128 (pair) or 256 (single)
+  constexpr int kStagePitch = kBlockRows + 4;
+  static_assert(16 * kStagePitch * sizeof(float) <= sizeof(act));
+  float* stage = reinterpret_cast<float*>(act);
+  const uint32_t r_block = blockIdx.x * kBlockRows;
+  typedef _Float16 half4_t __attribute__((ext_vector_type(4)));
 #pragma unroll
   for (int t = 0; t < 4; ++t) {
-    if (t >= live) continue;
-    const int32_t slot = slot_of[t * 16 + lane % 16];
-    if (slot < 0) continue;
+    if (t >= live) break;
+    __syncthreads();
+    const int32_t lane_slot = slot_of[t * 16 + lane % 16];
+    const float rw = (kPair && lane_slot >= 0) ? route_w[lane_slot] : 0.0f;
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
-      const uint32_t r = r_wave + 2 * e + lane / 16;
+      const uint32_t r_loc = wave * kWaveRows + 2 * e + lane / 16;
       if constexpr (kPair) {
-        if (r >= m) continue;
         float g = finite_or_zero(acc[0][t][e]), u = finite_or_zero(acc[1][t][e]);
         if (limit > 1.0e-6f) {
           g = __builtin_fminf(g, limit);
           u = __builtin_fminf(__builtin_fmaxf(u, -limit), limit);
         }
-        const float v = g / (1.0f + __builtin_amdgcn_exp2f(0x1.715476p+0f * -g)) * u * route_w[slot];
-        if constexpr (kHalfOut)
-          static_cast<_Float16*>(y)[(uint64_t)slot * m + r] = static_cast<_Float16>(v);
-        else
-          static_cast<float*>(y)[(uint64_t)slot * m + r] = v;
+        stage[(lane % 16) * kStagePitch + r_loc] =
+            g / (1.0f + __builtin_amdgcn_exp2f(0x1.715476p+0f * -g)) * u * rw;
       } else {
 #pragma unroll
         for (int p = 0; p < 2; ++p)
-          if (r + 16 * p < m) static_cast<float*>(y)[(uint64_t)slot * m + r + 16 * p] = finite_or_zero(acc[p][t][e]);
+          stage[(lane % 16) * kStagePitch + r_loc + 16 * p] = finite_or_zero(acc[p][t][e]);
+      }
+    }
+    __syncthreads();
+    constexpr int kVecsPerSlot = kBlockRows / 4;  // 32 (pair) or 64 (single)
+    constexpr int kSlotsPerIter = 256 / kVecsPerSlot;  // 8 (pair) or 4 (single)
+    const uint32_t col = (tid % kVecsPerSlot) * 4;
+    const uint32_t s_base = tid / kVecsPerSlot;
+    if (r_block + col + 4 <= m) {
+#pragma unroll
+      for (int it = 0; it < 16 / kSlotsPerIter; ++it) {
+        const uint32_t s = it * kSlotsPerIter + s_base;
+        const int32_t slot = slot_of[t * 16 + s];
+        if (slot < 0) continue;
+        const float4 v = *reinterpret_cast<const float4*>(stage + s * kStagePitch + col);
+        const uint64_t off = (uint64_t)slot * m + r_block + col;
+        if constexpr (kPair && kHalfOut) {
+          *reinterpret_cast<half4_t*>(static_cast<_Float16*>(y) + off) =
+              half4_t{static_cast<_Float16>(v.x), static_cast<_Float16>(v.y),
+                      static_cast<_Float16>(v.z), static_cast<_Float16>(v.w)};
+        } else {
+          *reinterpret_cast<float4*>(static_cast<float*>(y) + off) = v;
+        }
+      }
+    } else if (r_block + col < m) {
+#pragma unroll
+      for (int it = 0; it < 16 / kSlotsPerIter; ++it) {
+        const uint32_t s = it * kSlotsPerIter + s_base;
+        const int32_t slot = slot_of[t * 16 + s];
+        if (slot < 0) continue;
+        for (uint32_t c = 0; c < 4 && r_block + col + c < m; ++c) {
+          const float v = stage[s * kStagePitch + col + c];
+          const uint64_t off = (uint64_t)slot * m + r_block + col + c;
+          if constexpr (kPair && kHalfOut)
+            static_cast<_Float16*>(y)[off] = static_cast<_Float16>(v);
+          else
+            static_cast<float*>(y)[off] = v;
+        }
       }
     }
   }
@@ -602,8 +684,8 @@ void launch_routed(const uint8_t* w, const uint8_t* w_up, const uint8_t* const* 
                    const int32_t* rows, const int32_t* bounds, const int32_t* tiles, uint32_t n_tiles,
                    const float* route_w, float limit, void* y, int y_half, uint32_t m, uint32_t k,
                    hipStream_t stream) {
-  /* IQ3_XXS and Q2_K serve down projections only: no pair kernels. */
-  if constexpr (kType == 18 || kType == 10)
+  /* Q2_K and IQ4_XS serve down projections only: no pair kernels. */
+  if constexpr (kType == 10 || kType == 23)
     routed_f16_kernel<kType, false, false><<<dim3((m + 255) / 256, n_tiles), 256, 0, stream>>>(
         w, nullptr, w_table, w_up_table, expert_bytes, x, x_div, rows, bounds, tiles, nullptr, 0.0f, y, m, k);
   else if (w_up && y_half)
@@ -650,15 +732,19 @@ extern "C" int glm53_routed_f16(int type, const void* w, const void* w_up, uint6
     launch_routed<22>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds, tiles, n_tiles, route_w, limit, y, y_half,
                       m, k, stream);
     break;
-  /* Down projections only (the Unsloth Dynamic builds' IQ3_XXS and Q2_K). */
   case 18:
-    if (b) return 1;
     launch_routed<18>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds, tiles, n_tiles, route_w, limit, y, y_half,
                       m, k, stream);
     break;
+  /* Down projections only (Q2_K and IQ4_XS). */
   case 10:
     if (b) return 1;
     launch_routed<10>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds, tiles, n_tiles, route_w, limit, y, y_half,
+                      m, k, stream);
+    break;
+  case 23:
+    if (b) return 1;
+    launch_routed<23>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds, tiles, n_tiles, route_w, limit, y, y_half,
                       m, k, stream);
     break;
   default:

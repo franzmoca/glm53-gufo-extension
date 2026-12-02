@@ -767,6 +767,91 @@ struct Format<23> {
   }
 };
 
+/* Q3_K (110 bytes: hmask[32], qs[64], scales[12], d): 8 tasks of 32 contiguous
+ * values (half n = t >> 2, sub-half r = t & 3, two 16-value sub-blocks). */
+template <>
+struct Format<11> {
+  static constexpr int kBlockBytes = 110;
+  static constexpr bool kIq1Grid = false;
+  static constexpr int kIq2Words = 0;
+  static constexpr bool kXReg = true;
+  struct Raw {
+    uint32_t hm[8];
+    uint32_t qs[8];
+    uint32_t sc[3];
+    uint32_t d;
+  };
+  static __device__ __forceinline__ Raw Load(const uint8_t* b, int t) {
+    const int n = t >> 2;
+    Raw r{};
+    __builtin_memcpy(r.hm, b, 32);
+    __builtin_memcpy(r.qs, b + 32 + 32 * n, 32);
+    __builtin_memcpy(r.sc, b + 96, 12);
+    __builtin_memcpy(&r.d, b + 108, 2);
+    return r;
+  }
+  struct Decoded {
+    float w[32];
+  };
+  static __device__ __forceinline__ Decoded Decode(const Raw& a, int t,
+                                                   const uint32_t*,
+                                                   const Iq2Tab&) {
+    Decoded r;
+    const float d = HalfBits(a.d);
+    const auto* sb = reinterpret_cast<const uint8_t*>(a.sc);
+    const auto* qb = reinterpret_cast<const uint8_t*>(a.qs);
+    const auto* hb = reinterpret_cast<const uint8_t*>(a.hm);
+    const int n = t >> 2;
+    const int rr = t & 3;
+    const int qshift = 2 * rr;
+    const int hshift = 4 * n + rr;
+    const auto get_sc = [&](int is) {
+      const int lo = (sb[is % 8] >> (4 * (is / 8))) & 0xF;
+      const int hi = ((sb[8 + (is % 4)] >> (2 * (is / 4))) & 3) << 4;
+      return d * static_cast<float>((lo | hi) - 32);
+    };
+    const float dl0 = get_sc(8 * n + 2 * rr);
+    const float dl1 = get_sc(8 * n + 2 * rr + 1);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int q0 = ((qb[i] >> qshift) & 3) - (((hb[i] >> hshift) & 1) ? 0 : 4);
+      const int q1 =
+          ((qb[16 + i] >> qshift) & 3) - (((hb[16 + i] >> hshift) & 1) ? 0 : 4);
+      r.w[i] = dl0 * static_cast<float>(q0);
+      r.w[16 + i] = dl1 * static_cast<float>(q1);
+    }
+    return r;
+  }
+  static __device__ __forceinline__ float AccDecoded(float acc,
+                                                     const Decoded& r, int,
+                                                     const float* x) {
+    return acc + Accumulate<32>(0.0f, r.w, x);
+  }
+  template <bool kReg>
+  static __device__ __forceinline__ float AccT(float acc, const Raw& a, int t,
+                                               const float* x,
+                                               const float (&xr)[32],
+                                               const uint32_t* g,
+                                               const Iq2Tab& tab) {
+    const Decoded r = Decode(a, t, g, tab);
+    if constexpr (kReg)
+      return acc + AccumulateR(0.0f, r.w, xr);
+    return acc + Accumulate<32>(0.0f, r.w, x);
+  }
+  static __device__ __forceinline__ float Acc(float acc, const Raw& a, int t,
+                                              const float* x, const uint32_t* g,
+                                              const Iq2Tab& tab) {
+    float xr[32] = {};
+    return AccT<false>(acc, a, t, x, xr, g, tab);
+  }
+  static __device__ __forceinline__ float AccR(float acc, const Raw& a, int t,
+                                               const float (&xr)[32],
+                                               const uint32_t* g,
+                                               const Iq2Tab& tab) {
+    return AccT<true>(acc, a, t, nullptr, xr, g, tab);
+  }
+};
+
 /* Q2_K (84 bytes): d, dmin, 16 scale/min bytes (one per 16-value sub-block)
  * and 64 qs bytes (two bits per value). Task t holds sub-blocks 2t and 2t+1
  * contiguously: one scale word and one 8-byte payload load. Weight =
@@ -1590,6 +1675,9 @@ int dispatch(int type, const void* w, const void* w_up, const void* const* w_tab
   case 10:
     return launch<10, 1>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
                          slots_per_x, y, m, k, zero_dropped, stream);
+  case 11:
+    return launch<11, 1>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
+                         slots_per_x, y, m, k, zero_dropped, stream);
   case 12:
     return launch<12, 1>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
                          slots_per_x, y, m, k, zero_dropped, stream);
@@ -1673,6 +1761,11 @@ extern "C" int glm53_gemv_experts_grouped(int type, const void* w, const void* w
   switch (type) {
   case 10:
     return dispatch_group<10, 1>(w, w_up, w_table, w_up_table, route_w, limit,
+                                 expert_bytes, plan, slots, cols, x, x_slot,
+                                 slots_per_x, y, m, k, zero_dropped, min_cols,
+                                 stream);
+  case 11:
+    return dispatch_group<11, 1>(w, w_up, w_table, w_up_table, route_w, limit,
                                  expert_bytes, plan, slots, cols, x, x_slot,
                                  slots_per_x, y, m, k, zero_dropped, min_cols,
                                  stream);

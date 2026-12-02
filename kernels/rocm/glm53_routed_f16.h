@@ -45,10 +45,11 @@ int glm53_routed_plan_device(const int32_t* ids, uint32_t slots,
 // Whether glm53_routed_f16 takes `type` as a gate/up pair, and as a single
 // (down) projection.
 inline bool glm53_routed_f16_pair_type(int type) {
-  return type == 16 || type == 17 || type == 19 || type == 22 || type == 29;
+  return type == 16 || type == 17 || type == 18 || type == 19 || type == 22 ||
+         type == 29;
 }
 inline bool glm53_routed_f16_single_type(int type) {
-  return glm53_routed_f16_pair_type(type) || type == 18 || type == 10;
+  return glm53_routed_f16_pair_type(type) || type == 10 || type == 23;
 }
 
 }  // extern "C"

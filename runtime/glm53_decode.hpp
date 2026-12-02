@@ -52,7 +52,8 @@ struct DecoderScratch {
   std::uint32_t* n_cells = nullptr;
   float *router = nullptr, *weights = nullptr;
   std::int32_t* ids = nullptr;
-  float *gate = nullptr, *up = nullptr, *act = nullptr, *y = nullptr;
+  float *gate = nullptr, *up = nullptr, *act = nullptr, *sh_act = nullptr,
+        *y = nullptr;
   float *shared = nullptr, *mean = nullptr, *logits = nullptr;
   std::size_t logits_rows_cap = 0;
   std::uint16_t *x_half = nullptr, *mid_half = nullptr;
@@ -199,6 +200,9 @@ private:
 
   const Model& model_;
   hipStream_t stream_ = nullptr;
+  hipStream_t side_stream_ = nullptr;
+  hipEvent_t ev_norm_ = nullptr;
+  hipEvent_t ev_shexp_ = nullptr;
   std::uint32_t max_context_ = 0;
   std::uint32_t pos_ = 0;
   std::uint32_t max_chunk_ = 1;
@@ -241,7 +245,8 @@ private:
   std::uint32_t max_cells_ = 0;
   float *router_ = nullptr, *weights_ = nullptr;
   std::int32_t* ids_ = nullptr;
-  float *gate_ = nullptr, *up_ = nullptr, *act_ = nullptr, *y_ = nullptr;
+  float *gate_ = nullptr, *up_ = nullptr, *act_ = nullptr, *sh_act_ = nullptr,
+        *y_ = nullptr;
   float *shared_ = nullptr, *mean_ = nullptr, *logits_ = nullptr;
   std::uint16_t *x_half_ = nullptr, *mid_half_ = nullptr;
   std::int32_t *plan_rows_ = nullptr, *plan_bounds_ = nullptr;
