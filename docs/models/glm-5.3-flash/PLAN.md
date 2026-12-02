@@ -103,19 +103,36 @@ unknown. Streamed builds also pay for expert misses in prefill: a
 
 ## Correctness oracle
 
-llama.cpp at `649dcb103` or later, run with ROCm or Vulkan on the same GGUF
-(`~/projects/llama.cpp` already has it):
+The semantic reference is the authors' implementation: transformers'
+`models/glm5_next/modeling_glm5_next.py` (5.25 or later) with
+`zai-org/GLM-5.3-Flash`'s `config.json`. Notably the config sets
+`index_kpool_always_select_tail`, so the incomplete last pool is always
+attended; the Unsloth GGUF lacks the key, and llama.cpp then defaults it off.
 
-- `llama-eval-callback` dumps per-layer tensors (`attn_out`, `kda_out`,
-  `ffn_moe_out`, mHC streams) for a fixed set of prompts.
-- `llama-perplexity --kl-divergence-base` records logits for KL against the
-  extension.
-- Gate for every kernel change: greedy tokens identical for 256 tokens on 8
-  prompts (chat, code, tool call, Chinese, 16K and 64K document), mean KL
-  ≤ 0.002, and per-layer cosine ≥ 0.999.
+The numeric reference is `tools/oracle/fp64_ref.py`: the same weights
+dequantized exactly, every operation in float64. It is the quantized model's
+true output, so it measures every implementation's own error; llama.cpp is
+one more implementation measured against it, not the reference.
 
-A CPU FP32 reference for KDA, the k-pool indexer and mHC (Python, under
-`tools/glm53/ref/`) covers one layer at a time, before llama.cpp is needed.
+- `glm53_decode_probe --tokens IDS --dump DIR` and `tools/oracle/llama_dump.cpp`
+  write logits (and chosen intermediates) for the same token ids;
+  `tools/oracle/compare_dump.py` reports per-layer cosine and logit KL.
+- Gate for every kernel change: against FP64, mean KL and top-1 agreement no
+  worse than llama.cpp master's on the same text, and no worse than the
+  previous build (the bar moves with each accepted change).
+
+Activation rounding inside the quantized matvecs (8-bit activations) is the
+remaining error for any fast implementation; it compounds over 45 layers and
+occasionally flips a near-tied expert choice. A 0.002 KL bound is below what
+any such implementation reaches.
+
+Results on 2026-12-02 (UD-Q2_K_XL, mean KL / top-1 agreement vs FP64):
+
+| Text | llama.cpp CPU | Extension decoder |
+|---|---|---|
+| Prose, 155 tokens (llama.cpp `78a8ae14`) | 0.0108 / 94.8% | 0.0088 / 96.1% |
+| Markdown, first 512 tokens (llama.cpp master `18264f8ee`) | 0.0389 / 87.7% | 0.0315 / 88.9% |
+| Markdown, 2,820 tokens: positions < 2,051 / >= 2,051 (sparse selection) | — | 0.0255 / 92.8%, 0.0248 / 90.0% |
 
 ## Phases
 

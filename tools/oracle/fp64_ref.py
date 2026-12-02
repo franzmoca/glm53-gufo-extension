@@ -3,8 +3,9 @@
 Every weight is dequantized exactly (llama.cpp's gguf-py) and every
 operation runs in float64, so the only error left is the weights' own
 quantization: this is the quantized model's true output, against which both
-llama.cpp and the extension's decoder can be measured. Attention is dense
-causal, which equals the k-pool selection up to indexer_top_k tokens.
+llama.cpp and the extension's decoder can be measured. Attention covers the cells
+selected by the k-pool indexer as in transformers' Glm5NextTextIndexer
+(the incomplete tail pool always attended, per the reference config).
 
     LLAMA_GGUF_PY=.../llama.cpp/gguf-py uv run -q --no-project \\
       --with numpy --with pyyaml python -I tools/oracle/fp64_ref.py \\
@@ -145,6 +146,43 @@ def kda(xn, p, cfg):
     return o.reshape(T, -1) @ weight(p + "attn_output.weight").T
 
 
+def indexer_mask(xn, qr, p, cfg):
+    """Additive [T][T] mask from the k-pool indexer, after transformers'
+    Glm5NextTextIndexer: complete pools of `kpool` tokens are selectable once
+    their last token is visible, the top index_topk / kpool by score are
+    kept, and the incomplete tail pool is always attended."""
+    T = xn.shape[0]
+    kp, top, nh, hd = cfg["kpool"], cfg["top_k"] // cfg["kpool"], 32, 128
+    allowed = np.zeros((T, T), dtype=bool)
+    n_pool = T // kp
+    if n_pool > top:
+        k = xn @ weight(p + "indexer.attn_k.weight").T
+        mu = k.mean(axis=1, keepdims=True)
+        var = ((k - mu) ** 2).mean(axis=1, keepdims=True)
+        k = (k - mu) / np.sqrt(var + cfg["norm_eps"])
+        k = k * weight(p + "indexer.k_norm.weight") + weight(p + "indexer.k_norm.bias")
+        gate = xn @ weight(p + "indexer_compressor_gate.weight").T
+        ape = weight(p + "indexer_compressor_ape.weight").reshape(kp, hd)
+        logits = gate[:n_pool * kp].reshape(n_pool, kp, hd) + ape[None]
+        prob = np.exp(logits - logits.max(axis=1, keepdims=True))
+        prob /= prob.sum(axis=1, keepdims=True)
+        pooled = (prob * k[:n_pool * kp].reshape(n_pool, kp, hd)).sum(axis=1)
+        q = (qr @ weight(p + "indexer.attn_q_b.weight").T).reshape(T, nh, hd)
+        w = (xn @ weight(p + "indexer.proj.weight").T) / np.sqrt(nh)
+        sc = np.maximum(np.einsum("thd,pd->thp", q, pooled) / np.sqrt(hd), 0)
+        score = np.einsum("th,thp->tp", w, sc)
+    for t in range(T):
+        visible = (t + 1) // kp  # complete pools ending at or before t
+        if visible > top:
+            pools = np.argsort(-score[t, :visible], kind="stable")[:top]
+            cells = (pools[:, None] * kp + np.arange(kp)).ravel()
+            allowed[t, cells] = True
+        else:
+            allowed[t, :visible * kp] = True
+        allowed[t, visible * kp:t + 1] = True  # the incomplete tail
+    return np.where(allowed, 0.0, -np.inf)
+
+
 def mla(xn, p, cfg):
     T = xn.shape[0]
     H = cfg["heads"]
@@ -157,7 +195,7 @@ def mla(xn, p, cfg):
     vb = weight(p + "attn_v_b.weight").reshape(H, 256, 512)
     qa = np.einsum("thd,hld->thl", q, kb)
     s = np.einsum("thl,sl->hts", qa, c) / 16.0
-    s = s + np.triu(np.full((T, T), -np.inf), 1)[None]
+    s = s + indexer_mask(xn, qr, p, cfg)[None]
     s = np.exp(s - s.max(axis=2, keepdims=True))
     s /= s.sum(axis=2, keepdims=True)
     lat = np.einsum("hts,sl->thl", s, c)
@@ -226,6 +264,9 @@ def main():
         "heads": meta(f"{ARCH}.attention.head_count"),
         "lower_bound": meta(f"{ARCH}.kda.gate_lower_bound", -5.0),
         "dense": meta(f"{ARCH}.leading_dense_block_count"),
+        "norm_eps": meta(f"{ARCH}.attention.layer_norm_epsilon", 1e-6),
+        "kpool": meta(f"{ARCH}.attention.indexer.kpool", 4),
+        "top_k": meta(f"{ARCH}.attention.indexer.top_k", 2048),
         "k": meta(f"{ARCH}.expert_used_count"),
         "scale": meta(f"{ARCH}.expert_weights_scale"),
         "clamp_exp": clamp_exp,

@@ -25,6 +25,8 @@ def main():
     ap.add_argument("probe")
     ap.add_argument("--tokens", type=int, default=0,
                     help="compare only the first N positions")
+    ap.add_argument("--split", type=int, default=0,
+                    help="also report logits for positions < N and >= N")
     args = ap.parse_args()
 
     def rows(path):
@@ -52,19 +54,31 @@ def main():
         rel = np.linalg.norm(a - b) / max(np.linalg.norm(a), 1e-30)
         print(f"{name:20s} cos min {cos.min():.5f} mean {cos.mean():.5f}"
               f"  rel {rel:.3e}")
-    la = load(args.ref, "logits")
-    lb = load(args.probe, "logits")
+    la = load(args.ref, "logits").astype(np.float32)
+    lb = load(args.probe, "logits").astype(np.float32)
 
     def logp(x):
+        x = x.astype(np.float64)
         x = x - x.max(1, keepdims=True)
         return x - np.log(np.exp(x).sum(1, keepdims=True))
 
-    pa, pb = logp(la), logp(lb)
-    kl = (np.exp(pa) * (pa - pb)).sum(1)
-    top = (la.argmax(1) == lb.argmax(1)).mean()
-    print(f"logits: KL mean {kl.mean():.5f} median {np.median(kl):.5f}"
-          f" max {kl.max():.5f} (pos {kl.argmax()}), top-1 agree {top:.3f}"
-          f" over {tokens} positions")
+    kl = np.empty(tokens)
+    agree = np.empty(tokens, dtype=bool)
+    for r0 in range(0, tokens, 256):  # bounded memory for long prompts
+        pa, pb = logp(la[r0:r0 + 256]), logp(lb[r0:r0 + 256])
+        kl[r0:r0 + 256] = (np.exp(pa) * (pa - pb)).sum(1)
+        agree[r0:r0 + 256] = pa.argmax(1) == pb.argmax(1)
+
+    def report(label, sel):
+        k = kl[sel]
+        print(f"logits{label}: KL mean {k.mean():.5f} median {np.median(k):.5f}"
+              f" max {k.max():.5f}, top-1 agree {agree[sel].mean():.3f}"
+              f" over {k.size} positions")
+
+    report("", slice(None))
+    if 0 < args.split < tokens:
+        report(f" [<{args.split}]", slice(0, args.split))
+        report(f" [>={args.split}]", slice(args.split, None))
 
 
 if __name__ == "__main__":
