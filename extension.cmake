@@ -21,6 +21,46 @@ if(TARGET gufo_glm53flash)
     "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>")
 endif()
 
+if(ENGINE_ENABLE_HIP)
+  set(GLM53FLASH_MMQ_DIR "${GUFO_EXTENSION_BUILD_ROOT}/kernels/rocm/mmq")
+
+  # Vendored llama.cpp quantized-matmul tier (from the DeepSeek V4.1 Flash
+  # extension): its own C++17 dialect, GGML feature macros and tile size, so
+  # it stays a separate target. See kernels/rocm/mmq/VENDOR.md.
+  set(GLM53FLASH_MMQ_SOURCES
+    ${GLM53FLASH_MMQ_DIR}/glm53_ggml_stubs.hip.cpp
+    ${GLM53FLASH_MMQ_DIR}/glm53_mmq.hip.cpp
+    ${GLM53FLASH_MMQ_DIR}/glm53_mmq_d2r.hip.cpp
+    ${GLM53FLASH_MMQ_DIR}/mmid.hip.cpp
+    ${GLM53FLASH_MMQ_DIR}/mmvq.hip.cpp
+    ${GLM53FLASH_MMQ_DIR}/quantize.hip.cpp)
+  add_library(gufo_glm53flash_mmq STATIC ${GLM53FLASH_MMQ_SOURCES})
+  # One object per batched weight type outside llama.cpp's default set, from
+  # one source.
+  foreach(glm53_mmq_type Q5_K Q6_K IQ1_S IQ1_M IQ2_XS IQ2_S)
+    set(glm53_mmq_type_source
+      "${CMAKE_CURRENT_BINARY_DIR}/glm53_mmq_types_${glm53_mmq_type}.hip.cpp")
+    file(GENERATE OUTPUT ${glm53_mmq_type_source} CONTENT
+      "#define GLM53_MMQ_TYPE GGML_TYPE_${glm53_mmq_type}\n#include \"glm53_mmq_v41_types.hip.cpp\"\n")
+    target_sources(gufo_glm53flash_mmq PRIVATE ${glm53_mmq_type_source})
+    list(APPEND GLM53FLASH_MMQ_SOURCES ${glm53_mmq_type_source})
+  endforeach()
+  set_source_files_properties(${GLM53FLASH_MMQ_SOURCES} PROPERTIES LANGUAGE HIP)
+  set_target_properties(gufo_glm53flash_mmq PROPERTIES
+    HIP_STANDARD 17
+    HIP_STANDARD_REQUIRED ON
+    POSITION_INDEPENDENT_CODE ON)
+  target_compile_definitions(gufo_glm53flash_mmq PRIVATE
+    GGML_USE_HIP
+    GGML_HIP_NO_VMM
+    GLM53_ROCM_WMMA_MMQ_Y=64)
+  target_compile_options(gufo_glm53flash_mmq PRIVATE
+    -O3 -ffast-math -fno-finite-math-only -Wno-unused-value
+    -Wno-unused-command-line-argument)
+  target_include_directories(gufo_glm53flash_mmq SYSTEM PUBLIC ${GLM53FLASH_MMQ_DIR})
+  target_link_libraries(gufo_glm53flash_mmq PUBLIC hip::host roc::hipblas)
+endif()
+
 # Probes against a model GGUF: built by `glm53flash_probes`.
 if(BUILD_TESTING AND NOT TARGET glm53flash_probes)
   add_custom_target(glm53flash_probes)
@@ -62,6 +102,8 @@ endfunction()
 
 _glm53flash_test(chat_template "cpu;tokenization;tools"
   LINK_LIBRARIES gufo_glm53flash gufo_ext_core)
+_glm53flash_test(mmvq_typed "hip;gpu;gfx1151"
+  LINK_LIBRARIES gufo_glm53flash_mmq gufo_ext_core gufo_ext_hip)
 
 install(FILES
   "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"

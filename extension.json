@@ -45,6 +45,13 @@
         "testing"
       ],
       "role": "test"
+    },
+    "glm53flash_mmvq_typed_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
     }
   },
   "licenses": [
