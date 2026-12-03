@@ -18,6 +18,7 @@ UD-Q2_K_XL resident.
 | E10 | Streamed experts (`--stream-experts`) through Gufo's expert store; routed FP16 Q6_K down and IQ4_XS gate/up | Q2 streamed logits byte-identical to resident; `UD-Q3_K_XL` smoke `tg128` 14.2 AR / 43.0 MTP tok/s | retained |
 | E11 | Cache seed from public imatrix expert counts (Unsloth, AesSedai) | no better than an unranked seed on our text (82.3% hits unranked, 78.4–82.0% seeded) | no built-in ranking; histogram file support kept |
 | E12 | Verify rows bit-identical to decode: IQ4_XS gate/up fixed-order sums; tap-free probe logits | Q3 chunk 3 == chunk 1 bitwise, AR == MTP; Q2 AR KL vs FP64 0.00614 → 0.00604 | retained |
+| E13 | Fused KDA decode against the unfused chain, against FP64 | rounding noise, not a defect: 512 tokens mean KL 0.00668 fused, 0.00762 unfused | fused kept |
 
 ## E1: MMQ partial sums from quantized activations
 
@@ -351,8 +352,31 @@ is 0.94–1.00, the busiest expert of a layer takes a median 4.3× (up to
 - `UD-Q2_K_XL` resident AR logits change (IQ4_XS down projections), against
   FP64 on `t128` (first 128 positions of `fp64_long`): mean KL
   **0.00614 → 0.00604**, top-1 93.0% both.
-- The tap-free AR path is at mean KL 0.0060 against FP64, the tapped
-  (unfused) one at 0.00034: the fused serving kernels cost accuracy, still
-  to be located.
+- The tap-free AR path is at mean KL 0.0060 against FP64 on these 128
+  tokens, the tapped (unfused) one at 0.00034; E13 shows this is not a
+  defect of the fused kernels.
 - `gufo bench -p 512 -n 128 --speculative none`, resident Q2, two runs
   (not ABBA): `tg128` 19.85, 19.85 tok/s (card: 19.60).
+
+## E13: Fused KDA decode accuracy
+
+E12 found the serving AR path (tap-free) at mean KL 0.0060 against FP64 on
+`t128` and the tapped path at 0.00034. Turning off one fusion at a time on
+the tap-free path (resident `UD-Q2_K_XL`, chunk 1): unfused mHC 0.00621,
+unfused KDA (`kda_prep` + `kda_scan` + `kda_out` instead of
+`glm53_kda_fused_decode`) **0.00033**, both 0.00037. So the whole gap is
+the fused KDA.
+
+- Layer by layer from identical inputs, fused and unfused KDA outputs
+  differ by 2.8e-7 relative at `blk.0` (summation order: four-product
+  partial sums and shuffle reductions against sequential sums), 8e-6 at
+  `l_out-20`, then 3e-2 at `l_out-30`, where a near-tied expert choice
+  flips. The math is the same.
+- On 512 tokens (`t512`, first 512 positions of `fp64_long`), mean KL
+  against FP64: fused **0.00668** (positions < 128: 0.00604, >= 128:
+  0.00689), unfused **0.00762** (0.00033, 0.01005); top-1 94.1% against
+  96.7%. Which path lands near FP64 depends on where each flips an expert,
+  not on a systematic error, and neither is better over the longer text.
+- Decision: keep the fused kernel. Single short prompts cannot rank
+  kernels by end KL; per-layer relative error (as the header of this file
+  says) or long texts can.
