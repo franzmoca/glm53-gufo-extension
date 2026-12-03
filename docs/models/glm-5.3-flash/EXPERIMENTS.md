@@ -702,3 +702,29 @@ all eight cap-256 runs prefill averages 365.2 tok/s (-1.4% against cap 16):
 the second pass of a two-pass prompt meets the first pass's experts ranked
 higher. That costs about 0.6 s on this prompt against about 1.2 s saved over
 the first 256 decoded tokens.
+
+## E23: Decode budget (P7 sizing)
+
+Streamed `UD-Q3_K_XL`, probe, 36-token prompt then 256 greedy tokens
+(autoregressive, 11.96 tok/s), kernel trace over the last 10 s (warm cache):
+
+- The non-expert trunk is 8.33 GiB of `Q8_0`, read once per token. Its GEMVs
+  are about 45 ms of each token. Alone (48 rotating copies, so nothing is
+  cached) the `Q8_0` GEMV reads 220-225 GB/s for the attention matrices
+  and the shared expert's down projection, and 207 GB/s for its fused
+  gate/up. A plain read kernel reaches 241 GB/s on this machine, so the
+  kernel itself has at most about 7% left.
+- The routed expert GEMVs (`IQ3_XXS` gate/up, `IQ4_XS` down) are about
+  20 ms per token, also at read bandwidth.
+- The GPU is idle 16% of the window, about 13 ms per token. Most of that
+  is about six waits of about 1 ms per token for routed experts read on a
+  cache miss (copies after a host read), and 0.6 ms at the token boundary.
+  Gaps between launches inside a layer (6-9 us each) total about 1.7%.
+- Small kernels (mHC pre/post, KDA step, router, MoE route and combine)
+  are about 6 ms per token together.
+
+So decode is bound by bytes read: trunk plus experts is about 12 GB per
+token, 53 ms at 225 GB/s, against about 80 ms measured. The rest is cache
+misses (cache size and prediction, E14-E16, E20, E22) and the small
+kernels. HIP graphs are already in use. The P7 items "MoE route round trip"
+and "launch gaps" are each worth under 2% here.
