@@ -26,6 +26,7 @@ UD-Q2_K_XL resident.
 | E18 | Shared expert on the side stream after routing, for decode and verify batches | served streamed decode 17.09 -> 17.68 tok/s (+3.5%), probe decode +2.5%, results unchanged | kept |
 | E19 | IQ4_XS routed down GEMV pairs rows | kernel 180 -> 171 us, streamed decode 11.69 -> 11.83 tok/s, results unchanged | kept |
 | E20 | Sliced passes predict each block from its first slice's routes | server prefill on 14,700 tokens 361.4 -> 369.5 tok/s, decode after it 16.89 -> 16.80 | kept |
+| E21 | KDA low-rank projections of prompt batches on the side stream | prefill streamed 366.9 -> 373.6 tok/s, resident 495.5 -> 501.0, results unchanged | kept |
 
 ## E1: MMQ partial sums from quantized activations
 
@@ -624,3 +625,22 @@ at least `n_tokens / 32` times; 8, 32 and 128 tried) changes neither. Over
 
 So a long prompt gains its prefill saving less about a second, however
 long the reply.
+
+## E21: KDA low-rank projections beside q, k and v
+
+Kernel trace of the streamed 8,458-token prefill: the dense FP16 launches
+with 64 or 128 output rows (KDA's `ssm_f_a`, `ssm_g_a`, `ssm_beta`) run 2 to
+16 workgroups on 40 CUs, about 2.5 TFLOPS, and take about 1 s together. For
+prompt batches they now run on the side stream once the FP16 input is
+ready, beside the q, k and v projections, and the stream joins before the
+gate preparation; g's low-rank rows take the second half of `lr_`. The
+kernels are unchanged: logits bit-identical (`UD-Q2_K_XL`, 512 tokens in
+128-token slices).
+
+| 8,458-token prompt, probe, ABBA | Before | After |
+| --- | ---: | ---: |
+| Streamed `UD-Q3_K_XL`, 8,192-token passes in 2,048 slices | 366.9 tok/s | 373.6 tok/s |
+| Resident `UD-Q2_K_XL`, 2,048-token passes | 495.5 tok/s | 501.0 tok/s |
+
+Larger slices instead (4,096): prefill 371.2 -> 374.7 tok/s, but 1.8 GiB
+less cache and decode 11.81 -> 11.45 tok/s; slices stay at 2,048.

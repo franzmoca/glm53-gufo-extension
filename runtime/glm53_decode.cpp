@@ -697,30 +697,54 @@ bool Decoder::Kda(const LayerWeights& L, std::uint32_t slot, int il) {
   const bool prefill_half = n_ > kVerifyMax;
   const bool need_x_half = prefill_half && !x_half_ready_;
   x_half_ready_ = false;
+  // Prompt batches run the low-rank f, g and beta projections (64 or 128
+  // rows: a few workgroups each) on the side stream beside q, k and v; g
+  // takes the second half of lr_. Same kernels, so results are unchanged
+  // (prefill of 8,458 tokens: streamed UD-Q3_K_XL 366.9 -> 373.6 tok/s,
+  // resident UD-Q2_K_XL 495.5 -> 501.0, E21).
+  const bool side_lr = prefill_half && !tap_ && side_stream_ != nullptr;
+  float* const lr_g = side_lr ? lr_ + static_cast<std::size_t>(n_) * 128 : lr_;
+  const auto low_rank = [&] {
+    return MatvecHalf(L.ssm_f_a, x_half_, xn_, lr_) &&
+           Matvec(L.ssm_f_b, lr_, f_) &&
+           MatvecHalf(L.ssm_beta, x_half_, xn_, beta_);
+  };
+  const auto low_rank_g = [&] {
+    return MatvecHalf(L.ssm_g_a, x_half_, xn_, lr_g) &&
+           Matvec(L.ssm_g_b, lr_g, g2_);
+  };
   bool ok =
       (!need_x_half ||
        glm53_to_half(xn_, x_half_, static_cast<std::uint64_t>(n_) * c.d_model,
-                     stream_) == 0) &&
-      (n_ <= kVerifyMax && L.attn_q.type == L.attn_k.type &&
-               GemvDenseType(L.attn_q.type) && c.d_model % 256 == 0
-           ? glm53_gemv_pair(L.attn_q.type, L.attn_q.ptr, q_, di, L.attn_k.ptr,
-                             k_, di, xn_, c.d_model, 0, n_, stream_) == 0
-       : prefill_half && DenseF16Pair(L.attn_q, L.attn_k, c.d_model)
-           ? glm53_dense_f16_pair(L.attn_q.type, L.attn_q.ptr, q_, di,
-                                  L.attn_k.ptr, k_, di, x_half_, n_, c.d_model,
-                                  GLM53_DENSE_X_HALF, stream_) == 0
-           : MatvecHalf(L.attn_q, x_half_, xn_, q_) &&
-                 MatvecHalf(L.attn_k, x_half_, xn_, k_)) &&
-      MatvecHalf(L.attn_v, x_half_, xn_, v_) &&
-      glm53_conv_qkv(q_, k_, v_, conv, conv_snap, conv_snap_stride,
-                     F32(L.conv_q), F32(L.conv_k), F32(L.conv_v), qc_, kc_, vc_,
-                     di, n_, stream_) == 0;
+                     stream_) == 0);
+  if (side_lr && ok) {
+    ok = hipEventRecord(ev_norm_, stream_) == hipSuccess &&
+         hipStreamWaitEvent(side_stream_, ev_norm_, 0) == hipSuccess;
+    std::swap(stream_, side_stream_);
+    ok = ok && low_rank() && low_rank_g() &&
+         hipEventRecord(ev_shexp_, stream_) == hipSuccess;
+    std::swap(stream_, side_stream_);
+  }
+  ok = ok &&
+       (n_ <= kVerifyMax && L.attn_q.type == L.attn_k.type &&
+                GemvDenseType(L.attn_q.type) && c.d_model % 256 == 0
+            ? glm53_gemv_pair(L.attn_q.type, L.attn_q.ptr, q_, di, L.attn_k.ptr,
+                              k_, di, xn_, c.d_model, 0, n_, stream_) == 0
+        : prefill_half && DenseF16Pair(L.attn_q, L.attn_k, c.d_model)
+            ? glm53_dense_f16_pair(L.attn_q.type, L.attn_q.ptr, q_, di,
+                                   L.attn_k.ptr, k_, di, x_half_, n_, c.d_model,
+                                   GLM53_DENSE_X_HALF, stream_) == 0
+            : MatvecHalf(L.attn_q, x_half_, xn_, q_) &&
+                  MatvecHalf(L.attn_k, x_half_, xn_, k_)) &&
+       MatvecHalf(L.attn_v, x_half_, xn_, v_) &&
+       glm53_conv_qkv(q_, k_, v_, conv, conv_snap, conv_snap_stride,
+                      F32(L.conv_q), F32(L.conv_k), F32(L.conv_v), qc_, kc_,
+                      vc_, di, n_, stream_) == 0;
   Emit("kda_q_conv", il, qc_, di);
   Emit("kda_k_conv", il, kc_, di);
   Emit("kda_v_conv", il, vc_, di);
-  ok = ok && MatvecHalf(L.ssm_f_a, x_half_, xn_, lr_) &&
-       Matvec(L.ssm_f_b, lr_, f_) &&
-       MatvecHalf(L.ssm_beta, x_half_, xn_, beta_);
+  ok = ok && (side_lr ? hipStreamWaitEvent(stream_, ev_shexp_, 0) == hipSuccess
+                      : low_rank());
   if (n_ <= kVerifyMax && !tap_) {
     ok = ok && MatvecHalf(L.ssm_g_a, x_half_, xn_, lr_) &&
          Matvec(L.ssm_g_b, lr_, g2_) &&
@@ -750,8 +774,7 @@ bool Decoder::Kda(const LayerWeights& L, std::uint32_t slot, int il) {
     Emit("kda_scan_out", il, o_, di);
     const bool out_half =
         prefill_half && !tap_ && DenseF16(L.attn_output.type, c.d_model, di);
-    ok = ok && MatvecHalf(L.ssm_g_a, x_half_, xn_, lr_) &&
-         Matvec(L.ssm_g_b, lr_, g2_) &&
+    ok = ok && (side_lr || low_rank_g()) &&
          (out_half
               ? glm53_kda_out_half(o_, g2_, F32(L.ssm_norm), mid_half_,
                                    c.n_head * n_, c.rms_eps, stream_) == 0 &&
