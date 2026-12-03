@@ -881,10 +881,61 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
   return ok;
 }
 
+// The routed experts of up to kVerifyMax tokens through the expert GEMVs:
+// gate/up with SwiGLU into act_, then down into y_, for the route rows of
+// `ids` (-1 rows are skipped, or zeroed with zero_dropped). `tables` are a
+// streamed layer's per-piece tables, null when resident.
+bool Decoder::ExpertGemv(const LayerWeights& L, const void* const* tables,
+                         const std::int32_t* ids, int zero_dropped) {
+  const Config& c = model_.config();
+  const std::uint32_t dm = c.d_model;
+  const std::uint32_t k = c.n_expert_used;
+  const std::uint32_t slots = n_ * k;
+  const std::uint64_t gate_bytes = L.ffn_gate_exps.bytes / c.n_expert;
+  const std::uint64_t down_bytes = L.ffn_down_exps.bytes / c.n_expert;
+  const bool down_gemv =
+      GemvExpertType(L.ffn_down_exps.type) && c.d_ff_exp % 256 == 0;
+  if (!down_gemv && tables != nullptr)
+    return false;  // the MMQ fallback reads resident experts only
+  const ExpertWeights e = Experts(L, tables);
+  const int fe = static_cast<int>(c.d_ff_exp);
+  const int idm = static_cast<int>(dm);
+  if (n_ == 1) {
+    if (glm53_gemv_experts_swiglu(
+            L.ffn_gate_exps.type, e.gate, e.up, gate_bytes, ids, slots, xn_, dm,
+            k, weights_, L.clamp_exp, act_, c.d_ff_exp, dm, e.gate_table,
+            e.up_table, zero_dropped, stream_) != 0) {
+      return false;
+    }
+    if (down_gemv) {
+      return glm53_gemv_experts(L.ffn_down_exps.type, e.down, down_bytes, ids,
+                                slots, act_, c.d_ff_exp, 1, y_, dm, c.d_ff_exp,
+                                e.down_table, zero_dropped, stream_) == 0;
+    }
+    return Routed(L.ffn_down_exps, act_, ids, y_, idm, fe,
+                  static_cast<int>(slots), 1);
+  }
+  if (glm53_expert_plan(ids, slots, expert_plan_, stream_) != 0 ||
+      glm53_gemv_experts_grouped(
+          L.ffn_gate_exps.type, e.gate, e.up, weights_, L.clamp_exp, gate_bytes,
+          expert_plan_, slots, n_, xn_, dm, k, act_, c.d_ff_exp, dm,
+          e.gate_table, e.up_table, zero_dropped, stream_) != 0) {
+    return false;
+  }
+  if (down_gemv) {
+    return glm53_gemv_experts_grouped(
+               L.ffn_down_exps.type, e.down, nullptr, nullptr, 0.0F, down_bytes,
+               expert_plan_, slots, n_, act_, c.d_ff_exp, 1, y_, dm, c.d_ff_exp,
+               e.down_table, nullptr, zero_dropped, stream_) == 0;
+  }
+  return Routed(L.ffn_down_exps, act_, ids, y_, idm, fe,
+                static_cast<int>(slots), 1);
+}
+
 // Batches of at least this many tokens send wide (prompt-scale)
 // predictions, which only batches as large adopt (Policy::sweep_tokens).
 constexpr std::uint32_t kPrefillPredictTokens = 1024;
-// Batches up to this size (decode, MTP verify) never predict.
+// Batches up to this size (decode, MTP verify) predict only with tails.
 constexpr std::uint32_t kSmallPredictTokens = 16;
 
 // Routes block il on xn_ (another block's FFN input: a stale prediction) and
@@ -916,18 +967,22 @@ void Decoder::PredictLayer(int il) {
                                        n_ >= kPrefillPredictTokens);
 }
 
-// From block il's read overlap: predicts block il + 1 for prompt batches,
-// once a layer of the forward waited on reads (a cache that holds every
-// routed expert never pays for the extra router). Decode and verify batches
-// never predict: the GPU work a prediction can hide behind is about 24 ms
-// per token against 54 ms of reads, and the mispredicted experts added 32%
-// more reads (UD-Q3_K_XL, 48 GiB cache: decode 5.39 -> 5.12 tok/s, E14).
+// From block il's read overlap: predicts block il + 1. Prompt batches
+// predict once a layer of the forward waited on reads (a cache that holds
+// every routed expert never pays for the extra router). Decode and verify
+// batches predict only when this layer waited on reads (misses cluster in
+// neighbouring layers) and the experts' tails come from a second drive:
+// mispredictions add about 30% more reads, which only pay when the reads
+// are no slower than the GPU work they hide behind (UD-Q3_K_XL, 48 GiB
+// cache, decode: one drive 5.39 -> 5.12 tok/s, E14; with tails 6.88 ->
+// 7.14 tok/s, E16).
 void Decoder::PredictNext(int il, bool misses_now) {
   pass_missed_ = pass_missed_ || misses_now;
-  if (!predict_ || n_ <= kSmallPredictTokens || !pass_missed_ ||
-      il + 1 >= static_cast<int>(model_.config().n_layer)) {
+  if (!predict_ || il + 1 >= static_cast<int>(model_.config().n_layer))
     return;
-  }
+  const bool small = n_ <= kSmallPredictTokens;
+  if (small ? !(misses_now && model_.expert_tails()) : !pass_missed_)
+    return;
   PredictLayer(il + 1);
 }
 
@@ -1008,72 +1063,50 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
        glm53_moe_route(router_, F32(L.exp_probs_b), ids_, weights_, c.n_expert,
                        k, c.expert_weights_norm ? 1 : 0, c.expert_weights_scale,
                        n_, stream_) == 0;
+  const bool down_gemv =
+      GemvExpertType(L.ffn_down_exps.type) && c.d_ff_exp % 256 == 0;
+  const bool gemv = n_ <= kVerifyMax &&
+                    L.ffn_gate_exps.type == L.ffn_up_exps.type &&
+                    GemvExpertType(L.ffn_gate_exps.type) && dm % 256 == 0 &&
+                    n_ * k <= GLM53_EXPERT_PLAN_SLOTS;
   // A streamed layer's experts: the store reads the routed misses into its
   // cache and returns the layer's per-piece tables, ordered on stream_.
   const void* tables_store[3] = {};
   const void* const* tables = nullptr;
+  // GEMV batches whose routes both hit and miss compute the cached experts'
+  // rows while the store reads the others (the misses are -1 in hit_ids and
+  // skipped), then the read experts' rows: every row sees the arithmetic of
+  // a single pass.
+  struct Work {
+    Decoder* d;
+    const LayerWeights* L;
+    int il;
+    bool split;
+    const std::int32_t* miss_ids = nullptr;
+  } work{this, &L, il, gemv && down_gemv};
   if (const int el = model_.expert_layer(il); ok && el >= 0) {
-    // While the store reads this layer's misses, the next layer's router
-    // predicts its experts.
-    struct Work {
-      Decoder* d;
-      int il;
-    } work{this, il};
     const auto overlap = [](void* context, const expert_stream::Overlap* info) {
-      const auto& w = *static_cast<const Work*>(context);
+      auto& w = *static_cast<Work*>(context);
+      // First the next layer's prediction, so its ids land early.
       w.d->PredictNext(w.il, info != nullptr && info->miss_rows > 0);
-      return true;
+      if (!w.split || info == nullptr || info->hit_ids == nullptr)
+        return true;
+      w.miss_ids = info->miss_ids;
+      return w.d->ExpertGemv(*w.L, info->table, info->hit_ids, 0);
     };
     ok = model_.expert_store()->Prepare(static_cast<std::uint32_t>(el), ids_,
                                         n_, tables_store, overlap, &work,
                                         nullptr, stream_);
     tables = tables_store;
   }
-  const ExpertWeights e = Experts(L, tables);
   // The y_ rows' weights for the combine: fused gate/up kernels apply them.
   const float* combine_w = weights_;
   if (ok && n_ > kVerifyMax && RoutedF16Pair(L)) {
     ok = RoutedF16(L, tables);
     combine_w = ones_;
-  } else if (ok && n_ <= kVerifyMax &&
-             L.ffn_gate_exps.type == L.ffn_up_exps.type &&
-             GemvExpertType(L.ffn_gate_exps.type) && dm % 256 == 0 &&
-             n_ * k <= GLM53_EXPERT_PLAN_SLOTS) {
-    const std::uint32_t slots = n_ * k;
-    const std::uint64_t gate_bytes = L.ffn_gate_exps.bytes / c.n_expert;
-    const std::uint64_t down_bytes = L.ffn_down_exps.bytes / c.n_expert;
-    const bool down_gemv =
-        GemvExpertType(L.ffn_down_exps.type) && c.d_ff_exp % 256 == 0;
-    ok = ok && (down_gemv || tables == nullptr);
-    if (n_ == 1) {
-      ok = ok && glm53_gemv_experts_swiglu(
-                     L.ffn_gate_exps.type, e.gate, e.up, gate_bytes, ids_,
-                     slots, xn_, dm, k, weights_, L.clamp_exp, act_, c.d_ff_exp,
-                     dm, e.gate_table, e.up_table, 1, stream_) == 0;
-      if (ok && down_gemv) {
-        ok = glm53_gemv_experts(L.ffn_down_exps.type, e.down, down_bytes, ids_,
-                                slots, act_, c.d_ff_exp, 1, y_, dm, c.d_ff_exp,
-                                e.down_table, 1, stream_) == 0;
-      } else if (ok) {
-        ok = Routed(L.ffn_down_exps, act_, ids_, y_, idm, fe,
-                    static_cast<int>(slots), 1);
-      }
-    } else {
-      ok = ok && glm53_expert_plan(ids_, slots, expert_plan_, stream_) == 0 &&
-           glm53_gemv_experts_grouped(
-               L.ffn_gate_exps.type, e.gate, e.up, weights_, L.clamp_exp,
-               gate_bytes, expert_plan_, slots, n_, xn_, dm, k, act_,
-               c.d_ff_exp, dm, e.gate_table, e.up_table, 1, stream_) == 0;
-      if (ok && down_gemv) {
-        ok = glm53_gemv_experts_grouped(
-                 L.ffn_down_exps.type, e.down, nullptr, nullptr, 0.0F,
-                 down_bytes, expert_plan_, slots, n_, act_, c.d_ff_exp, 1, y_,
-                 dm, c.d_ff_exp, e.down_table, nullptr, 1, stream_) == 0;
-      } else if (ok) {
-        ok = Routed(L.ffn_down_exps, act_, ids_, y_, idm, fe,
-                    static_cast<int>(slots), 1);
-      }
-    }
+  } else if (ok && gemv) {
+    ok = work.miss_ids != nullptr ? ExpertGemv(L, tables, work.miss_ids, 0)
+                                  : ExpertGemv(L, tables, ids_, 1);
     combine_w = ones_;
   } else {
     // MMQ reads resident experts only.

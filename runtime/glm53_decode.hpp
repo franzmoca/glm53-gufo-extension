@@ -204,6 +204,8 @@ private:
   bool Mla(const LayerWeights& L, std::uint32_t slot, int il);
   bool Indexer(const LayerWeights& L, std::uint32_t slot, int il);
   bool Ffn(const LayerWeights& L, int il);
+  bool ExpertGemv(const LayerWeights& L, const void* const* tables,
+                  const std::int32_t* ids, int zero_dropped);
   void PredictNext(int il, bool misses_now);
   void PredictLayer(int il);
   void Emit(const char* name, int layer, const float* p, std::size_t n);
@@ -292,7 +294,7 @@ private:
   std::vector<float> draft_logits_;
   std::vector<std::int32_t> history_;
   std::vector<float> last_logits_;
-  // Streamed-expert prefetch for prompt batches: block il + 1's router runs
+  // Streamed-expert prefetch (see PredictNext): block il + 1's router runs
   // on block il's FFN input while the store reads il's misses; the store's
   // thread reads the predicted uncached experts once the ids land in pinned
   // memory (GLM53_NO_PREDICT turns it off).

@@ -168,6 +168,8 @@ public:
                ? il - static_cast<int>(config_.leading_dense)
                : -1;
   }
+  /// Whether a second drive serves the experts' tails (.expert-tails).
+  [[nodiscard]] bool expert_tails() const noexcept { return expert_tails_; }
   /// Sizes the streamed expert cache to the host's available memory less
   /// `headroom_bytes`, for tools that run without the server's claim. True
   /// without streaming.
@@ -192,6 +194,7 @@ private:
   std::vector<void*> owned_;
   // Reads through reader_'s shard handles, so it is destroyed first.
   std::unique_ptr<expert_stream::Store> expert_store_;
+  bool expert_tails_ = false;
 };
 
 }  // namespace gufo::models::glm53

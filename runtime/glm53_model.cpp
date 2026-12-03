@@ -404,7 +404,7 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     // store checks it against the layout and otherwise reads only the GGUF.
     const std::string tails = gguf_path.string() + ".expert-tails";
     if (std::error_code ec; std::filesystem::exists(tails, ec))
-      (void)m->expert_store_->AttachTails(tails.c_str());
+      m->expert_tails_ = m->expert_store_->AttachTails(tails.c_str());
   }
 
   std::uint64_t total = 0;

@@ -21,6 +21,7 @@ UD-Q2_K_XL resident.
 | E13 | Fused KDA decode against the unfused chain, against FP64 | rounding noise, not a defect: 512 tokens mean KL 0.00668 fused, 0.00762 unfused | fused kept |
 | E14 | Router-predicted expert prefetch (streamed `UD-Q3_K_XL`, 48 GiB cache) | 512-token prefill +11%, 2,048-token batches neutral, decode -5%; found nondeterministic k-pool cell order past 2,048 tokens | prompt batches predict, decode and verify do not; cell order fixed |
 | E15 | Expert tails on a second NVMe (`UD-Q3_K_XL`, 48 GiB cache) | prefill +60-87%, decode +28-35%, logits identical | kept; pack a tails file wherever a second drive exists |
+| E16 | Streamed decode with tails: decode-batch prediction, cached experts computed during reads | prediction +3.9%, hit/miss split +4.5%, logits identical; eviction tuning <1 point against Belady's 11 | both kept; eviction parameters unchanged |
 
 ## E1: MMQ partial sums from quantized activations
 
@@ -449,3 +450,34 @@ on, off), prediction as in E14; logits bit-identical in all eight runs:
 - Decode read wait (30 ms) is now close to the GPU work a prediction can
   hide behind (25 ms), so E14's decision for decode batches deserves a
   re-measurement with tails.
+
+## E16: Streamed decode with tails
+
+With tails (E15) a decode token's read wait comes close to the GPU work a
+prediction hides behind, so E14's decode rule was measured again, and the
+layer's cached experts now compute while its misses are read. Streamed
+`UD-Q3_K_XL`, 48 GiB cache, tails attached, 512-token prompt then 256
+decoded tokens, ABBA; logits bit-identical to the E15 runs in every arm.
+
+- **Decode-batch prediction** (predict the next layer when this one waited
+  on reads): 6.88 -> 7.14 tok/s (+3.9%), reads 309 -> 400 MiB per token,
+  read wait 30.4 -> 23.1 ms per token (whole-run averages). Without tails
+  it lost 5% (E14), so decode and verify batches predict only when the
+  loader attached a tails file (`Model::expert_tails`).
+- **Cached experts during the reads.** A decode or verify batch whose
+  routes both hit and miss gets `hit_ids` and `miss_ids` from the store
+  (route positions kept, the other side's rows -1). The overlap callback
+  now runs the expert GEMVs over `hit_ids` while the store reads, and
+  `Ffn` runs them over `miss_ids` after `Prepare`; -1 rows are skipped, so
+  each row keeps the single-pass arithmetic. Decode 6.94 -> 7.25 tok/s
+  (+4.5%).
+- **Eviction.** A trace of the 2,820-token prompt plus 512 decoded tokens
+  (`GLM53_EXPERT_TRACE`) replayed with Gufo's `evict_sim.py`: decode misses
+  19.3% for the store's frequency-class rule (`classlru:2048/1/16/0/4/0`),
+  17.5% for the older decayed score, 22.0% for LRU and 7.9% for Belady's
+  offline optimum. Half-life, clock rows, prefill uses and the per-use cap
+  move it between 18.4% and 19.5%: the gap to Belady needs knowledge of
+  future reuse, not tuning, so the policy stays at Gufo's defaults.
+- Streaming itself adds no decode cost: `UD-Q2_K_XL` streamed with every
+  expert cached (92 GiB) decodes at 19.4 tok/s against 19.5 resident, and
+  the HIP graph (off while streaming) makes no difference resident either.
