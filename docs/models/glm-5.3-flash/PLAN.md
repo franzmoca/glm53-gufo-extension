@@ -235,6 +235,12 @@ decode path; `gufo prompt` produces coherent chat.
 - Exit: identical replies resident (where they fit) and streamed; the card
   for `UD-Q3_K_XL`; a decision between `UD-IQ3_XXS` (112 GiB, about 90%
   cached) and `UD-IQ4_XS` from KL against cached-fraction speed.
+  Status: replies identical and the card written (BENCHMARKS.md, E17-E22).
+  The quant decision waits on storage: KL between quants needs reference
+  logits from `Q8_0` (the FP64 tool measures an implementation against
+  its own quantized weights, not one quant against another), which does
+  not fit beside the streamed builds, and the candidates (112.1 and 146.1
+  GiB) fit the model drive only after `UD-Q2_K_XL` moves off it.
 
 ### P6: vision
 
