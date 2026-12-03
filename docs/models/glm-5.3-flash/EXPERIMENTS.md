@@ -541,8 +541,8 @@ not the larger buffers.
   near four 2,048-token passes': decode 16.15 -> 16.37 tok/s (hits at
   decode start 89.0 -> 89.7%). Kept; decode and verify batches never reach
   the cap.
-- Net for a long prompt: 16 s saved on 14,700 tokens against about 3.3 ms
-  per decoded token afterwards (break-even near 4,800 tokens).
+- Net for a long prompt: 16 s saved on 14,700 tokens. The decode loss is
+  the cache's warm-up after the prompt, not a per-token rate (E20).
 
 ## E18: Shared expert after routing
 
@@ -608,5 +608,19 @@ route set.
   prediction, and the stale router pass is gone. Probe ABBA: prefill 363.5
   -> 373.2 tok/s; server ABBA (14,700-token prompt, then 256 tokens):
   prefill 361.4 -> 369.5 tok/s, decode after it 16.89 -> 16.80 tok/s
-  (replies identical). Net: 0.9 s saved per 14,700-token prompt against
-  0.3 ms per decoded token. Unsliced passes keep the stale prediction.
+  (replies identical). Unsliced passes keep the stale prediction.
+
+**Decode after a long prompt.** At the same cache (98 GiB, probe, 8,458
+tokens, ABBA) decode after 2,048-token passes starts at 94.7% route hits,
+after sliced 8,192-token passes at 92.5%; the hits meet within about 256
+tokens. The admission rule's divisor (a large batch admits experts routed
+at least `n_tokens / 32` times; 8, 32 and 128 tried) changes neither. Over
+1,024 decoded tokens the loss stays at about 1.3 s:
+
+| 8,458-token prompt, 98 GiB cache | Prefill | 1,024 decoded |
+| --- | ---: | ---: |
+| 2,048-token passes | 31.8 s | 81.5 s (12.56 tok/s) |
+| 8,192-token passes, 2,048-token slices | 23.0 s | 82.9 s (12.36 tok/s) |
+
+So a long prompt gains its prefill saving less about a second, however
+long the reply.
