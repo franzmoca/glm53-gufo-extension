@@ -675,3 +675,11 @@ only prompt passes see it.
 Server ABBA (fitted cache, replies identical): 14,700-token prompt then 256
 tokens, prefill 369.4 -> 363.1 tok/s, decode 16.76 -> 18.17 tok/s; 36-token
 prompt then 512 tokens, decode 17.28 -> 17.30 tok/s.
+
+Two more server ABBA rounds on the 14,700-token prompt: cap 16 against 256,
+prefill 370.5 against 362.5 tok/s, decode 16.82 against 18.26; cap 64
+against 256, prefill 365.4 against 367.9, decode 17.37 against 18.25. Over
+all eight cap-256 runs prefill averages 365.2 tok/s (-1.4% against cap 16):
+the second pass of a two-pass prompt meets the first pass's experts ranked
+higher. That costs about 0.6 s on this prompt against about 1.2 s saved over
+the first 256 decoded tokens.
