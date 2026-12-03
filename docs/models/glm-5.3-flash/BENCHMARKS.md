@@ -32,3 +32,22 @@ Exact greedy text match (`AR == MTP-2 == MTP-3`) on all 4 cases:
 | 8,192 | 2,048 | 16.03 | 511.1 |
 | 8,192 | 4,096 | 15.71 | 521.4 |
 | 16,384 | 2,048 | 35.95 | 455.7 |
+
+## Streamed `UD-Q3_K_XL` with expert tails (fitted cache, about 98 GiB)
+
+### `result/bin/gufo bench -p 2048 -n 128 -d 0 --stream-experts` (`nix build`)
+
+Arms run in the order AR, MTP, MTP, AR, each in a fresh process. A
+2,048-token prompt is a single pass, so no slicing.
+
+| Mode | `pp2048` (tok/s) | `tg128` (tok/s) |
+| --- | ---: | ---: |
+| AR (`--speculative none`) | 333.2–350.3 | 14.42 |
+| MTP (`--speculative mtp`, 2 drafts) | 311.0–323.7 | 40.0–45.2 |
+
+### Served, one greedy request (`gufo serve`, MTP, 256 tokens, E17)
+
+| Prompt | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| 36 tokens | 21.2 | 17.1 |
+| 14,700 tokens (8,192-token passes, 2,048-token slices) | 355.8 | 16.4 |
