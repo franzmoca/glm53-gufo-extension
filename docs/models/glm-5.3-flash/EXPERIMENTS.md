@@ -23,6 +23,7 @@ UD-Q2_K_XL resident.
 | E15 | Expert tails on a second NVMe (`UD-Q3_K_XL`, 48 GiB cache) | prefill +60-87%, decode +28-35%, logits identical | kept; pack a tails file wherever a second drive exists |
 | E16 | Streamed decode with tails: decode-batch prediction, cached experts computed during reads | prediction +3.9%, hit/miss split +4.5%, logits identical; eviction tuning <1 point against Belady's 11 | both kept; eviction parameters unchanged |
 | E17 | Streamed prompt passes: 8,192 tokens in 2,048-token slices, KDA/MLA workspace overlay, `use_cap` 16; MTP drafts | server prefill +37% on 14,700 tokens, decode unchanged after short prompts and -5% after long ones; 2 drafts best | kept |
+| E18 | Shared expert on the side stream after routing, for decode and verify batches | served streamed decode 17.09 -> 17.68 tok/s (+3.5%), probe decode +2.5%, results unchanged | kept |
 
 ## E1: MMQ partial sums from quantized activations
 
@@ -540,3 +541,31 @@ not the larger buffers.
   the cap.
 - Net for a long prompt: 16 s saved on 14,700 tokens against about 3.3 ms
   per decoded token afterwards (break-even near 4,800 tokens).
+
+## E18: Shared expert after routing
+
+Kernel trace of streamed `UD-Q3_K_XL` decode (rocprofv3, 128 tokens, cache
+fitted): the trunk's Q8_0 GEMVs and the routed expert GEMVs run at 195-230
+GB/s, near the 233 GB/s of the output head, so the kernels are not the
+loss. Per MoE block, routing to the first expert GEMV takes 187 us
+(median) for 31 MB of weights (140 us at the head's rate), the experts to
+the combine 438 us for 87 MB (387 us). In that first window the
+single-token shared expert ran on the side stream alongside the F32 router
+matvec (4.7 MB in 78 us, 21 us alone) and the route kernel (45 us, 8 us
+alone), and the GPU then idled about 35 us while the host prepared the
+routed experts.
+
+The shared expert now starts on the side stream once the routes are
+queued: the router reads alone and the shared expert covers the host's
+preparation. MTP verify batches (up to 8 tokens) take the same side path;
+its kernels are the ones `stream_` ran, so logits are unchanged (decode
+text identical in every arm; greedy AR == MTP on the 14,700-token prompt).
+
+| Streamed `UD-Q3_K_XL`, cache fitted | Before | After |
+| --- | ---: | ---: |
+| Probe AR, 8,458-token prompt then 256 (ABBA) | 11.53 tok/s | 11.82 tok/s |
+| Server MTP, 36-token prompt, 512 tokens (ABBA x2) | 17.09 tok/s | 17.68 tok/s |
+
+Resident `UD-Q2_K_XL` single-token decode is unchanged (19.88 against
+19.89 tok/s): without streaming, no host preparation waits between the
+router and the experts.

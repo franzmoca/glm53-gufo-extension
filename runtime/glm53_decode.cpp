@@ -1088,27 +1088,34 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
   const bool fused_sh = n_ <= kVerifyMax &&
                         L.ffn_gate_shexp.type == L.ffn_up_shexp.type &&
                         GemvDenseType(L.ffn_gate_shexp.type) && dm % 256 == 0;
-  const bool side_sh = part == FfnPart::kAll && n_ == 1 && fused_sh && !tap_ &&
+  // Decode and verify batches run the shared expert on the side stream,
+  // launched once the routes are on stream_: the router then reads alone,
+  // and the shared expert fills the GPU while the host prepares the routed
+  // experts (served decode 17.09 -> 17.68 tok/s, E18). Same kernels as on
+  // stream_, so results are unchanged.
+  const bool side_sh = part == FfnPart::kAll && fused_sh && !tap_ &&
                        side_stream_ != nullptr && sh_act_ != nullptr &&
                        GemvDenseType(L.ffn_down_shexp.type) &&
                        c.d_ff_shexp % 256 == 0;
   bool ok = true;
-  if (side_sh) {
-    ok = hipEventRecord(ev_norm_, stream_) == hipSuccess &&
-         hipStreamWaitEvent(side_stream_, ev_norm_, 0) == hipSuccess &&
-         glm53_gemv_swiglu(L.ffn_gate_shexp.type, L.ffn_gate_shexp.ptr,
-                           L.ffn_up_shexp.ptr, xn_, sh_act_, c.d_ff_shexp, dm,
-                           L.clamp_shexp, 0, n_, side_stream_) == 0 &&
-         glm53_gemv(L.ffn_down_shexp.type, L.ffn_down_shexp.ptr, sh_act_,
-                    shared_, dm, c.d_ff_shexp, 0, 0, n_, c.d_ff_shexp, dm,
-                    side_stream_) == 0 &&
-         hipEventRecord(ev_shexp_, side_stream_) == hipSuccess;
-  }
+  const auto launch_sh = [&] {
+    return hipEventRecord(ev_norm_, stream_) == hipSuccess &&
+           hipStreamWaitEvent(side_stream_, ev_norm_, 0) == hipSuccess &&
+           glm53_gemv_swiglu(L.ffn_gate_shexp.type, L.ffn_gate_shexp.ptr,
+                             L.ffn_up_shexp.ptr, xn_, sh_act_, c.d_ff_shexp, dm,
+                             L.clamp_shexp, 0, n_, side_stream_) == 0 &&
+           glm53_gemv(L.ffn_down_shexp.type, L.ffn_down_shexp.ptr, sh_act_,
+                      shared_, dm, c.d_ff_shexp, 0, 0, n_, c.d_ff_shexp, dm,
+                      side_stream_) == 0 &&
+           hipEventRecord(ev_shexp_, side_stream_) == hipSuccess;
+  };
   if (part != FfnPart::kExperts) {
     ok = ok && Matvec(L.ffn_gate_inp, xn_, router_) &&
          glm53_moe_route(router_, F32(L.exp_probs_b), ids_, weights_,
                          c.n_expert, k, c.expert_weights_norm ? 1 : 0,
                          c.expert_weights_scale, n_, stream_) == 0;
+    if (side_sh)
+      ok = ok && launch_sh();
     if (part == FfnPart::kRoute) {
       if (!ok)
         failed_ = true;
