@@ -651,6 +651,19 @@ workgroups per 2,048-token slice) run once over the whole sliced pass
 instead of per slice: logits bit-identical, prefill 374.4 against 375.0
 tok/s over 5 ABBA arms each, no measurable change; not kept.
 
+The FP32 small-batch GEMM (`GemmSmallKernel`: prompt batches' router and
+indexer weights, 0.63 s of the trace) with each thread's 4 x 4 outputs on
+adjacent rows and tokens, read from shared memory as float4 (same K order:
+logits bit-identical): prefill 8,458 tokens streamed 372.4 -> 376.1 tok/s,
+resident 500.4 -> 499.4, within noise; not kept.
+
+A microbenchmark of the routed IQ3_XXS gate/up kernel (evenly spread
+routes, 288 experts): 16 slots per expert 9.06 ms (17.1 TFLOPS), 32 11.51
+ms, 48 14.58 ms, 64 17.71 ms (34.9 TFLOPS). An expert tile costs about 30
+us of weight reads plus about 10 us per 16 live slots, so 128-slot tiles
+would gain only on experts routed over 64 times per slice: at most about
+8% of the routed time.
+
 ## E22: Use counts of long prompt passes
 
 Each Prepare adds at most `use_cap` of a batch's routes to an expert's
