@@ -216,8 +216,8 @@ decode path; `gufo prompt` produces coherent chat.
 ### P5: streamed experts (`UD-Q3_K_XL`)
 
 - Declare the layout to Gufo's `<gufo/ext/experimental/expert_stream.hpp>`:
-  three pieces per layer (gate, up, down), table width 288, 43 MoE layers
-  including `blk.45`. Kernels take per-projection tables, as ds41's do.
+  three pieces per layer (gate, up, down), table width 288, the 42 trunk MoE
+  layers (`blk.3`-`blk.44`). Kernels take per-projection tables, as ds41's do.
 - `--stream-experts`, `--expert-cache-bytes`, `TextRunnerExpertCacheClaim`.
 - An expert trace (`GLM53_EXPERT_TRACE`) for Gufo's
   `tools/expert_stream/{prefetch,evict}_sim.py`, and a static ranking from
@@ -225,9 +225,11 @@ decode path; `gufo prompt` produces coherent chat.
 - Router prediction: the next layer's router on this layer's FFN input
   feeds the store's background reads. Done for prompt batches; decode and
   verify do not predict (E14).
-- Decide where the MTP layer's experts live (3.2 GiB resident against
-  streamed) from the measured acceptance. Streamed decode with MTP: 2
-  drafts stay the best (E17).
+- The MTP layer's experts stay resident (3.2 GiB). Streaming them gains at
+  most the cache they free (3.2 GiB more cache: decode +3.6%, E18), and
+  their prompt passes would need FP16 routed kernels for Q3_K gate/up and
+  Q4_K down first (MMQ reads resident experts only). Streamed decode with
+  MTP: 2 drafts stay the best (E17).
 - `.expert-tails` on the second NVMe (`tools/glm53/pack_expert_tails.py`):
   done, E15.
 - Exit: identical replies resident (where they fit) and streamed; the card

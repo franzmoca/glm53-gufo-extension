@@ -566,6 +566,10 @@ text identical in every arm; greedy AR == MTP on the 14,700-token prompt).
 | Probe AR, 8,458-token prompt then 256 (ABBA) | 11.53 tok/s | 11.82 tok/s |
 | Server MTP, 36-token prompt, 512 tokens (ABBA x2) | 17.09 tok/s | 17.68 tok/s |
 
+Cache size near the fit (probe AR, same workload, ABBA): 96 GiB 11.12
+tok/s, 99.2 GiB 11.52 tok/s, so 3.2 GiB more cache (the MTP layer's
+experts) is worth about 3.6% of decode.
+
 Resident `UD-Q2_K_XL` single-token decode is unchanged (19.88 against
 19.89 tok/s): without streaming, no host preparation waits between the
 router and the experts.
