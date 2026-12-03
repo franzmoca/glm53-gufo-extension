@@ -164,10 +164,11 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
                                          std::uint32_t context,
                                          cache::Identity identity,
                                          std::uint32_t max_chunk,
-                                         bool enable_mtp)
+                                         bool enable_mtp, std::uint32_t slice)
     : model_(std::move(model)),
       context_(context),
       max_chunk_(max_chunk),
+      slice_(slice),
       enable_mtp_(enable_mtp && model_ && model_->has_mtp()),
       identity_(std::move(identity)) {
   if (!model_ || identity_.empty() || context < 2) {
@@ -341,7 +342,7 @@ std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
   std::string error;
   if (!shared_scratch_) {
     shared_scratch_ = DecoderScratch::Create(*model_, context_, max_chunk_,
-                                             &error, enable_mtp_);
+                                             &error, enable_mtp_, slice_);
     if (!shared_scratch_)
       throw std::runtime_error(error);
   }

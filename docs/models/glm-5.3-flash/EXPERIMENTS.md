@@ -22,6 +22,7 @@ UD-Q2_K_XL resident.
 | E14 | Router-predicted expert prefetch (streamed `UD-Q3_K_XL`, 48 GiB cache) | 512-token prefill +11%, 2,048-token batches neutral, decode -5%; found nondeterministic k-pool cell order past 2,048 tokens | prompt batches predict, decode and verify do not; cell order fixed |
 | E15 | Expert tails on a second NVMe (`UD-Q3_K_XL`, 48 GiB cache) | prefill +60-87%, decode +28-35%, logits identical | kept; pack a tails file wherever a second drive exists |
 | E16 | Streamed decode with tails: decode-batch prediction, cached experts computed during reads | prediction +3.9%, hit/miss split +4.5%, logits identical; eviction tuning <1 point against Belady's 11 | both kept; eviction parameters unchanged |
+| E17 | Streamed prompt passes: 8,192 tokens in 2,048-token slices, KDA/MLA workspace overlay, `use_cap` 16; MTP drafts | server prefill +37% on 14,700 tokens, decode unchanged after short prompts and -5% after long ones; 2 drafts best | kept |
 
 ## E1: MMQ partial sums from quantized activations
 
@@ -481,3 +482,61 @@ decoded tokens, ABBA; logits bit-identical to the E15 runs in every arm.
 - Streaming itself adds no decode cost: `UD-Q2_K_XL` streamed with every
   expert cached (92 GiB) decodes at 19.4 tok/s against 19.5 resident, and
   the HIP graph (off while streaming) makes no difference resident either.
+
+## E17: Streamed prompt passes
+
+Streamed `UD-Q3_K_XL` with tails. Probe runs fit the cache to free memory
+as serving does unless a size is given; server runs (`gufo serve`, fresh
+server per arm, MTP, fitted cache of about 98 GiB) send one greedy
+request.
+
+**MTP drafts while streaming.** Server, 36-token prompt, 512 tokens,
+arms 0-1-2-3-3-2-1-0, replies identical: no MTP 8.73 tok/s, 1 draft 9.81
+(77% accepted), 2 drafts 9.91 (67%), 3 drafts 9.69 (62%). The default of 2
+stays.
+
+**Pass size.** A streamed prompt pass reads nearly every uncached routed
+expert of each layer once, so longer passes read less. At a fixed 89 GiB
+cache (probe, 8,458 tokens, then 256 decoded) 2,048-token passes prefill at
+222 tok/s and 8,192-token passes at 347 tok/s, decode 10.24 against 10.17
+tok/s. But the decoder's workspaces grow with the pass (about 1.5 MB per
+token): with the cache fitted, 8,192-token passes leave 8.7 GiB less cache
+and decode after a 14,700-token prompt drops 16% (server: prefill 260 ->
+363 tok/s, decode 17.34 -> 14.63); 4,096-token passes cost 2.9 GiB, +18%
+prefill and -8% decode.
+
+**Sliced passes.** `Decoder::RunTrunkSliced` runs a pass longer than the
+workspaces layer by layer: each slice's attention and router in order (the
+recurrent state and the latent cache carry over as between passes), one
+`Prepare` over the whole pass, then each slice's experts, shared expert and
+residual update. Only the residual streams, the FFN input, routes and
+router logits span the pass; the MTP block's prompt pass runs per slice.
+Logits are bit-identical to one unsliced pass (512 tokens in 128-token
+slices, `UD-Q2_K_XL` resident and `UD-Q3_K_XL` streamed). Serving streams
+with 8,192-token passes in 2,048-token slices; resident serving keeps
+2,048-token passes.
+
+**KDA/MLA overlay.** A block is either KDA or MLA, so their workspaces now
+share one arena: about 0.36 MB less per slice row (0.74 GB at 2,048 rows),
+logits unchanged; decode about 1% faster in both pass sizes.
+
+| Fitted cache, probe, 8,458 tokens then 256 | Prefill | Decode |
+| --- | ---: | ---: |
+| 2,048-token passes | 268.5 tok/s | 11.93 tok/s |
+| 8,192-token passes, 2,048-token slices | 362.5 tok/s | 11.63 tok/s |
+
+Server, 14,700-token prompt then 256 tokens, ABBA against the E16 build:
+prefill 259.6 -> 355.8 tok/s (+37%), replies identical. The decode that
+follows starts at 89.0% route hits instead of 91.9% and runs 16.15 against
+17.3 tok/s. With a 36-token prompt the two builds decode alike (17.09
+against 17.10 tok/s), so the loss is the cache state a long prompt leaves,
+not the larger buffers.
+
+- `Policy::recent_rows` 16, 512 or 2,048 changes nothing (hit rates
+  identical to 0.1 point).
+- `Policy::use_cap` 16 (from 4) brings an 8,192-token pass's use counts
+  near four 2,048-token passes': decode 16.15 -> 16.37 tok/s (hits at
+  decode start 89.0 -> 89.7%). Kept; decode and verify batches never reach
+  the cap.
+- Net for a long prompt: 16 s saved on 14,700 tokens against about 3.3 ms
+  per decoded token afterwards (break-even near 4,800 tokens).

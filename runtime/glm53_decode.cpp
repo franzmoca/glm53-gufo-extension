@@ -48,11 +48,15 @@ float* DecoderScratch::Alloc(std::size_t floats) {
 
 std::shared_ptr<DecoderScratch> DecoderScratch::Create(
     const Model& model, std::uint32_t max_context, std::uint32_t chunk,
-    std::string* error, bool enable_verify) {
+    std::string* error, bool enable_verify, std::uint32_t slice) {
   auto s = std::make_shared<DecoderScratch>();
   const Config& c = model.config();
   s->max_chunk = std::max<std::uint32_t>(chunk, 1);
+  s->slice = slice == 0 ? s->max_chunk : std::min(slice, s->max_chunk);
+  // T: rows a whole pass keeps (residual streams, FFN input, routes);
+  // S: rows of the per-slice attention and FFN workspaces.
   const std::size_t T = s->max_chunk;
+  const std::size_t S = s->slice;
   const std::size_t dm = c.d_model;
   const std::size_t di = c.kda_d_inner();
   const std::size_t heads = c.n_head;
@@ -69,30 +73,10 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
   s->pre = s->Alloc(T * kHc);
   s->post = s->Alloc(T * kHc);
   s->comb = s->Alloc(T * kHc * kHc);
-  s->cur = s->Alloc(T * dm);
+  s->cur = s->Alloc(S * dm);
   s->xn = s->Alloc(T * dm);
-  s->out = s->Alloc(T * dm);
-  s->q = s->Alloc(T * di);
-  s->k = s->Alloc(T * di);
-  s->v = s->Alloc(T * di);
-  s->qc = s->Alloc(T * di);
-  s->kc = s->Alloc(T * di);
-  s->vc = s->Alloc(T * di);
-  s->lr = s->Alloc(T * std::max<std::size_t>(c.q_lora_rank, 128));
-  s->f = s->Alloc(T * di);
-  s->g = s->Alloc(T * di);
-  s->g2 = s->Alloc(T * di);
-  s->beta = s->Alloc(T * heads);
-  s->o = s->Alloc(T * di);
-  s->gated = s->Alloc(T * di);
-  if (T > 1) {
-    const std::size_t bytes = glm53_kda_wmma_scratch_bytes(
-        static_cast<std::uint32_t>(heads), static_cast<std::uint32_t>(T));
-    s->kda_scratch = s->Alloc((bytes + sizeof(float) - 1) / sizeof(float));
-  }
-  s->qa = s->Alloc(T * heads * c.mla_head_dim);
-  s->qabs = s->Alloc(T * heads * lat);
-  s->kv = s->Alloc(T * lat);
+  s->out = s->Alloc(S * dm);
+  s->lr = s->Alloc(S * std::max<std::size_t>(c.q_lora_rank, 128));
   // Attended cells per query: top pools + at most kpool - 1 tail cells.
   // scores holds either exact FP32 scores or split-K WMMA partial buffers.
   s->max_cells = c.indexer_top_k + c.indexer_kpool;
@@ -101,29 +85,79 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
       static_cast<std::size_t>(
           glm53_mla_attn_wmma_splitk_scratch_floats(kVerifyMax, 16)));
   s->scores = s->Alloc(scores_floats);
-  s->ik = s->Alloc(T * ih);
-  s->iq = s->Alloc(T * c.indexer_n_head * ih);
-  s->iw = s->Alloc(T * c.indexer_n_head);
   s->pool_stride = static_cast<std::uint32_t>(max_pools);
-  s->pool_scores = s->Alloc(T * max_pools);
-  s->cells = reinterpret_cast<std::int32_t*>(s->Alloc(T * s->max_cells));
-  s->n_cells = reinterpret_cast<std::uint32_t*>(s->Alloc(T));
-  s->lat = s->Alloc(T * heads * lat);
-  s->vout = s->Alloc(T * heads * c.mla_head_dim);
   s->router = s->Alloc(T * c.n_expert);
   s->weights = s->Alloc(T * c.n_expert_used);
   s->ids = reinterpret_cast<std::int32_t*>(s->Alloc(T * c.n_expert_used));
-  s->gate = s->Alloc(T * ff);
-  s->up = s->Alloc(T * ff);
-  s->act = s->Alloc(T * ff);
+  s->gate = s->Alloc(S * ff);
+  s->up = s->Alloc(S * ff);
+  s->act = s->Alloc(S * ff);
+  // A block is either KDA or MLA, so their workspaces share one arena.
+  {
+    struct Part {
+      void** dst;
+      std::size_t floats;
+    };
+    const std::size_t kda_wmma =
+        S > 1 ? (glm53_kda_wmma_scratch_bytes(static_cast<std::uint32_t>(heads),
+                                              static_cast<std::uint32_t>(S)) +
+                 sizeof(float) - 1) /
+                    sizeof(float)
+              : 0;
+    void* kda_wmma_ptr = nullptr;
+    const std::vector<Part> kda = {
+        {reinterpret_cast<void**>(&s->q), S * di},
+        {reinterpret_cast<void**>(&s->k), S * di},
+        {reinterpret_cast<void**>(&s->v), S * di},
+        {reinterpret_cast<void**>(&s->qc), S * di},
+        {reinterpret_cast<void**>(&s->kc), S * di},
+        {reinterpret_cast<void**>(&s->vc), S * di},
+        {reinterpret_cast<void**>(&s->f), S * di},
+        {reinterpret_cast<void**>(&s->g), S * di},
+        {reinterpret_cast<void**>(&s->g2), S * di},
+        {reinterpret_cast<void**>(&s->beta), S * heads},
+        {reinterpret_cast<void**>(&s->o), S * di},
+        {reinterpret_cast<void**>(&s->gated), S * di},
+        {&kda_wmma_ptr, kda_wmma},
+    };
+    const std::vector<Part> mla = {
+        {reinterpret_cast<void**>(&s->qa), S * heads * c.mla_head_dim},
+        {reinterpret_cast<void**>(&s->qabs), S * heads * lat},
+        {reinterpret_cast<void**>(&s->kv), S * lat},
+        {reinterpret_cast<void**>(&s->ik), S * ih},
+        {reinterpret_cast<void**>(&s->iq), S * c.indexer_n_head * ih},
+        {reinterpret_cast<void**>(&s->iw), S * c.indexer_n_head},
+        {reinterpret_cast<void**>(&s->pool_scores), S * max_pools},
+        {reinterpret_cast<void**>(&s->cells), S * s->max_cells},
+        {reinterpret_cast<void**>(&s->n_cells), S},
+        {reinterpret_cast<void**>(&s->lat), S * heads * lat},
+        {reinterpret_cast<void**>(&s->vout), S * heads * c.mla_head_dim},
+    };
+    constexpr std::size_t kAlign = 64;  // floats: 256-byte parts
+    const auto span = [&](const std::vector<Part>& parts) {
+      std::size_t total = 0;
+      for (const Part& part : parts)
+        total += (part.floats + kAlign - 1) / kAlign * kAlign;
+      return total;
+    };
+    float* arena = s->Alloc(std::max(span(kda), span(mla)));
+    for (const auto* parts : {&kda, &mla}) {
+      std::size_t at = 0;
+      for (const Part& part : *parts) {
+        *part.dst = part.floats != 0 && arena != nullptr ? arena + at : nullptr;
+        at += (part.floats + kAlign - 1) / kAlign * kAlign;
+      }
+    }
+    s->kda_scratch = kda_wmma_ptr;
+  }
   s->sh_act = s->Alloc(static_cast<std::size_t>(kVerifyMax) * c.d_ff_shexp);
-  s->y = s->Alloc(T * c.n_expert_used * dm);
-  s->shared = s->Alloc(T * dm);
+  s->y = s->Alloc(S * c.n_expert_used * dm);
+  s->shared = s->Alloc(S * dm);
   s->mean = s->Alloc(T * dm);
   s->logits = s->Alloc(c.n_vocab);
   s->logits_rows_cap = 1;
   // FP16 routed prefill: halves are allocated as floats (twice the room).
-  const std::size_t slots = T * c.n_expert_used;
+  const std::size_t slots = S * c.n_expert_used;
   s->x_half = reinterpret_cast<std::uint16_t*>(s->Alloc(T * dm));
   s->mid_half = reinterpret_cast<std::uint16_t*>(s->Alloc(slots * c.d_ff_exp));
   s->plan_rows = reinterpret_cast<std::int32_t*>(s->Alloc(slots));
@@ -201,7 +235,7 @@ float* Decoder::Alloc(std::size_t floats) {
 std::unique_ptr<Decoder> Decoder::Create(
     const Model& model, std::uint32_t max_context, std::string* error,
     std::uint32_t max_chunk, std::shared_ptr<DecoderScratch> shared_scratch,
-    bool enable_mtp) {
+    bool enable_mtp, std::uint32_t slice) {
   std::unique_ptr<Decoder> d(new Decoder(model));
   const Config& c = model.config();
   if (glm53_mmq_init(0) != 0 ||
@@ -269,7 +303,7 @@ std::unique_ptr<Decoder> Decoder::Create(
     d->scratch_ = std::move(shared_scratch);
   } else {
     d->scratch_ = DecoderScratch::Create(model, max_context, d->max_chunk_,
-                                         error, d->mtp_enabled_);
+                                         error, d->mtp_enabled_, slice);
     if (!d->scratch_)
       return nullptr;
   }
@@ -337,6 +371,14 @@ std::unique_ptr<Decoder> Decoder::Create(
     }
   }
   DecoderScratch& s = *d->scratch_;
+  // A pass longer than the workspaces must be sliced, and a slice must hold
+  // a verify batch.
+  d->slice_ = std::min(s.slice, d->max_chunk_);
+  if (d->slice_ < std::min(d->max_chunk_, kVerifyMax)) {
+    if (error)
+      *error = "glm53: decoder slice smaller than a verify batch";
+    return nullptr;
+  }
   d->x_ = s.x;
   d->h_ = s.h;
   d->flat_ = s.flat;
@@ -986,12 +1028,15 @@ void Decoder::PredictNext(int il, bool misses_now) {
   PredictLayer(il + 1);
 }
 
-bool Decoder::Ffn(const LayerWeights& L, int il) {
+bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
   const bool prefill_half = n_ > kVerifyMax;
-  const bool need_x_half = prefill_half && !x_half_ready_;
-  x_half_ready_ = false;
+  // The router reads xn_ only; the FP16 copy waits for the experts.
+  const bool need_x_half =
+      prefill_half && !x_half_ready_ && part != FfnPart::kRoute;
+  if (part != FfnPart::kRoute)
+    x_half_ready_ = false;
   if (need_x_half &&
       glm53_to_half(xn_, x_half_, static_cast<std::uint64_t>(n_) * dm,
                     stream_) != 0) {
@@ -1002,7 +1047,7 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
     // A prompt batch's first MoE block has no streamed block before it:
     // route it on the last dense block's FFN input, so its reads overlap
     // that block and the next attention.
-    if (predict_ && n_ >= kPrefillPredictTokens &&
+    if (predict_ && !sliced_ && n_ >= kPrefillPredictTokens &&
         il + 1 == static_cast<int>(c.leading_dense)) {
       PredictLayer(il + 1);
     }
@@ -1043,7 +1088,7 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
   const bool fused_sh = n_ <= kVerifyMax &&
                         L.ffn_gate_shexp.type == L.ffn_up_shexp.type &&
                         GemvDenseType(L.ffn_gate_shexp.type) && dm % 256 == 0;
-  const bool side_sh = n_ == 1 && fused_sh && !tap_ &&
+  const bool side_sh = part == FfnPart::kAll && n_ == 1 && fused_sh && !tap_ &&
                        side_stream_ != nullptr && sh_act_ != nullptr &&
                        GemvDenseType(L.ffn_down_shexp.type) &&
                        c.d_ff_shexp % 256 == 0;
@@ -1059,10 +1104,17 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
                     side_stream_) == 0 &&
          hipEventRecord(ev_shexp_, side_stream_) == hipSuccess;
   }
-  ok = ok && Matvec(L.ffn_gate_inp, xn_, router_) &&
-       glm53_moe_route(router_, F32(L.exp_probs_b), ids_, weights_, c.n_expert,
-                       k, c.expert_weights_norm ? 1 : 0, c.expert_weights_scale,
-                       n_, stream_) == 0;
+  if (part != FfnPart::kExperts) {
+    ok = ok && Matvec(L.ffn_gate_inp, xn_, router_) &&
+         glm53_moe_route(router_, F32(L.exp_probs_b), ids_, weights_,
+                         c.n_expert, k, c.expert_weights_norm ? 1 : 0,
+                         c.expert_weights_scale, n_, stream_) == 0;
+    if (part == FfnPart::kRoute) {
+      if (!ok)
+        failed_ = true;
+      return ok;
+    }
+  }
   const bool down_gemv =
       GemvExpertType(L.ffn_down_exps.type) && c.d_ff_exp % 256 == 0;
   const bool gemv = n_ <= kVerifyMax &&
@@ -1084,7 +1136,11 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
     bool split;
     const std::int32_t* miss_ids = nullptr;
   } work{this, &L, il, gemv && down_gemv};
-  if (const int el = model_.expert_layer(il); ok && el >= 0) {
+  if (part == FfnPart::kExperts) {
+    // A sliced pass prepared the layer over the whole pass.
+    if (model_.expert_layer(il) >= 0)
+      tables = layer_tables_;
+  } else if (const int el = model_.expert_layer(il); ok && el >= 0) {
     const auto overlap = [](void* context, const expert_stream::Overlap* info) {
       auto& w = *static_cast<Work*>(context);
       // First the next layer's prediction, so its ids land early.
@@ -1165,6 +1221,14 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
 bool Decoder::RunTrunkDeviceX(std::uint32_t n, bool save_snaps) {
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
+  if (n > slice_) {
+    // Taps record whole-pass tensors: a tapped pass must fit one slice.
+    if (tap_ || save_snaps) {
+      failed_ = true;
+      return false;
+    }
+    return RunTrunkSliced(n);
+  }
   n_ = n;
   save_snaps_ = save_snaps;
   // A forward that failed part way left the store expecting a later layer.
@@ -1204,6 +1268,118 @@ bool Decoder::RunTrunkDeviceX(std::uint32_t n, bool save_snaps) {
   ok = ok && glm53_rmsnorm(mean_, F32(model_.output_norm()), xn_, dm, n_,
                            c.rms_eps, stream_) == 0;
   Emit("result_norm", -1, xn_, dm);
+  return ok;
+}
+
+// A sliced pass's streamed layer: one Prepare over every row of the pass,
+// so each missing expert is read once however many slices route it. The
+// next layer's prediction overlaps the reads as in Ffn.
+bool Decoder::PrepareExperts(int il) {
+  const int el = model_.expert_layer(il);
+  if (el < 0)
+    return true;
+  struct Work {
+    Decoder* d;
+    int il;
+  } work{this, il};
+  const auto overlap = [](void* context, const expert_stream::Overlap* info) {
+    const auto& w = *static_cast<const Work*>(context);
+    w.d->PredictNext(w.il, info != nullptr && info->miss_rows > 0);
+    return true;
+  };
+  if (!model_.expert_store()->Prepare(static_cast<std::uint32_t>(el), ids_, n_,
+                                      layer_tables_, overlap, &work, nullptr,
+                                      stream_)) {
+    failed_ = true;
+    return false;
+  }
+  return true;
+}
+
+// A pass longer than the workspaces (n > slice_), layer by layer: phase A
+// runs each slice's attention and router in order (positions advance, so
+// the recurrent state and the latent cache carry over as between passes),
+// phase B prepares the streamed experts once over the whole pass, phase C
+// runs each slice's experts, shared expert and residual update. The
+// residual streams, FFN inputs and routes cover the pass; every other
+// workspace holds one slice, so a sliced pass computes exactly what one
+// unsliced pass would. A streamed pass reads its misses once per
+// layer instead of once per slice-sized pass.
+bool Decoder::RunTrunkSliced(std::uint32_t n) {
+  const Config& c = model_.config();
+  const std::uint32_t dm = c.d_model;
+  const std::uint32_t k = c.n_expert_used;
+  const std::uint32_t pos0 = pos_;
+  struct Rows {
+    float *h, *flat, *mixes, *pre, *post, *comb, *xn;
+    std::uint16_t* x_half;
+    std::int32_t* ids;
+    float* weights;
+  } const full{h_,    flat_, mixes_,  pre_, post_,
+               comb_, xn_,   x_half_, ids_, weights_};
+  const auto at = [&](std::uint32_t off, std::uint32_t len) {
+    h_ = full.h + static_cast<std::size_t>(off) * kHc * dm;
+    flat_ = full.flat + static_cast<std::size_t>(off) * kHc * dm;
+    mixes_ = full.mixes + static_cast<std::size_t>(off) * kMixes;
+    pre_ = full.pre + static_cast<std::size_t>(off) * kHc;
+    post_ = full.post + static_cast<std::size_t>(off) * kHc;
+    comb_ = full.comb + static_cast<std::size_t>(off) * kHc * kHc;
+    xn_ = full.xn + static_cast<std::size_t>(off) * dm;
+    x_half_ = full.x_half + static_cast<std::size_t>(off) * dm;
+    ids_ = full.ids + static_cast<std::size_t>(off) * k;
+    weights_ = full.weights + static_cast<std::size_t>(off) * k;
+    n_ = len;
+    pos_ = pos0 + off;
+  };
+  const auto whole = [&] { at(0, n); };
+  n_ = n;
+  save_snaps_ = false;
+  sliced_ = true;
+  if (auto* store = model_.expert_store())
+    store->Expect(0);
+  pass_missed_ = false;
+  bool ok = glm53_hc_init(x_, h_, dm, n_, stream_) == 0;
+  bool flat_ready = false;
+  for (std::uint32_t il = 0; ok && il < c.n_layer; ++il) {
+    const LayerWeights& L = model_.layers()[il];
+    const int li = static_cast<int>(il);
+    const bool fuse_next = il + 1 < c.n_layer;
+    for (std::uint32_t off = 0; ok && off < n; off += slice_) {
+      at(off, std::min(slice_, n - off));
+      ok = HcPre(L.hc_attn_fn, L.hc_attn_scale, L.hc_attn_base, L.attn_norm, li,
+                 "hc_attn_pre", "attn_norm", flat_ready) &&
+           (L.is_mla ? Mla(L, slot_[il], li) : Kda(L, slot_[il], li)) &&
+           glm53_hc_post_norm(out_, h_, post_, comb_, h_, flat_, dm, n_,
+                              c.rms_eps, stream_) == 0 &&
+           HcPre(L.hc_ffn_fn, L.hc_ffn_scale, L.hc_ffn_base, L.ffn_norm, li,
+                 "hc_ffn_pre", "ffn_norm", true) &&
+           (L.is_dense_ffn || Ffn(L, li, FfnPart::kRoute));
+    }
+    whole();
+    if (ok && L.is_dense_ffn && predict_ && n >= kPrefillPredictTokens &&
+        il + 1 == c.leading_dense) {
+      PredictLayer(li + 1);
+    }
+    ok = ok && (L.is_dense_ffn || PrepareExperts(li));
+    for (std::uint32_t off = 0; ok && off < n; off += slice_) {
+      at(off, std::min(slice_, n - off));
+      // HcPre wrote this slice's FP16 FFN input in phase A.
+      x_half_ready_ = n_ > kVerifyMax;
+      ok = Ffn(L, li, L.is_dense_ffn ? FfnPart::kAll : FfnPart::kExperts) &&
+           (fuse_next ? glm53_hc_post_norm(out_, h_, post_, comb_, h_, flat_,
+                                           dm, n_, c.rms_eps, stream_) == 0
+                      : glm53_hc_post(out_, h_, post_, comb_, h_, dm, n_,
+                                      stream_) == 0);
+    }
+    flat_ready = fuse_next;
+  }
+  whole();
+  sliced_ = false;
+  ok = ok && glm53_hc_mean(h_, mean_, dm, n_, stream_) == 0 &&
+       glm53_rmsnorm(mean_, F32(model_.output_norm()), xn_, dm, n_, c.rms_eps,
+                     stream_) == 0;
+  if (!ok)
+    failed_ = true;
   return ok;
 }
 
@@ -1341,13 +1517,26 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
   }
   if (ok && mtp_enabled_) {
     const std::size_t row_bytes = static_cast<std::size_t>(dm) * sizeof(float);
+    // The MTP block over the pass's rows, a slice at a time (its workspaces
+    // hold one slice); its latent cache carries over between slices.
+    const auto mtp = [&](const std::int32_t* t, std::uint32_t start,
+                         std::uint32_t rows) {
+      bool done = true;
+      for (std::uint32_t off = 0; done && off < rows; off += slice_) {
+        done = RunMtp(t + off,
+                      scratch_->mtp_h + static_cast<std::size_t>(off) * dm,
+                      start + off, std::min(slice_, rows - off),
+                      /*compute_logits=*/false,
+                      mean_ + static_cast<std::size_t>(off) * dm);
+      }
+      return done;
+    };
     if (pos_ == 0) {
       if (n > 1) {
         ok = hipMemcpyAsync(scratch_->mtp_h, xn_,
                             static_cast<std::size_t>(n - 1) * row_bytes,
                             hipMemcpyDeviceToDevice, stream_) == hipSuccess &&
-             RunMtp(tokens + 1, scratch_->mtp_h, 0, n - 1,
-                    /*compute_logits=*/false, mean_);
+             mtp(tokens + 1, 0, n - 1);
       }
     } else {
       ok = hipMemcpyAsync(scratch_->mtp_h, pending_h_, row_bytes,
@@ -1357,8 +1546,7 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
                             static_cast<std::size_t>(n - 1) * row_bytes,
                             hipMemcpyDeviceToDevice, stream_) == hipSuccess;
       }
-      ok = ok && RunMtp(tokens, scratch_->mtp_h, pos_ - 1, n,
-                        /*compute_logits=*/false, mean_);
+      ok = ok && mtp(tokens, pos_ - 1, n);
     }
     ok = ok && hipMemcpyAsync(
                    pending_h_, xn_ + static_cast<std::size_t>(n - 1) * dm,

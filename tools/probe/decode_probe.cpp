@@ -56,6 +56,7 @@ int main(int argc, char** argv) {
   }
   int generate = 16;
   int chunk = 1;
+  int slice = 0;  // decoder workspace rows; 0: the chunk
   int context = 4096;
   bool tap = false;
   bool logits_only = false;
@@ -68,6 +69,8 @@ int main(int argc, char** argv) {
       generate = std::atoi(argv[++i]);
     } else if (std::strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) {
       chunk = std::max(1, std::atoi(argv[++i]));
+    } else if (std::strcmp(argv[i], "--slice") == 0 && i + 1 < argc) {
+      slice = std::max(0, std::atoi(argv[++i]));
     } else if (std::strcmp(argv[i], "--context") == 0 && i + 1 < argc) {
       context = std::atoi(argv[++i]);
     } else if (std::strcmp(argv[i], "--tap") == 0) {
@@ -97,7 +100,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   auto dec = Decoder::Create(*model, static_cast<std::uint32_t>(context),
-                             &error, static_cast<std::uint32_t>(chunk));
+                             &error, static_cast<std::uint32_t>(chunk), nullptr,
+                             false, static_cast<std::uint32_t>(slice));
   if (!dec) {
     std::fprintf(stderr, "decoder failed: %s\n", error.c_str());
     return 1;

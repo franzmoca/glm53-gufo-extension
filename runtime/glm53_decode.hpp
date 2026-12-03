@@ -23,15 +23,17 @@ struct DecoderScratch {
   static constexpr std::uint32_t kVerifyMax = 8;
 
   ~DecoderScratch();
-  static std::shared_ptr<DecoderScratch> Create(const Model& model,
-                                                std::uint32_t max_context,
-                                                std::uint32_t max_chunk,
-                                                std::string* error,
-                                                bool enable_verify = false);
+  static std::shared_ptr<DecoderScratch> Create(
+      const Model& model, std::uint32_t max_context, std::uint32_t max_chunk,
+      std::string* error, bool enable_verify = false, std::uint32_t slice = 0);
 
   float* Alloc(std::size_t floats);
 
   std::uint32_t max_chunk = 1;
+  // Tokens the attention and FFN workspaces hold: a longer pass runs each
+  // layer in slices of this size (Decoder::RunTrunkSliced). max_chunk when
+  // Create's slice is 0 or larger.
+  std::uint32_t slice = 1;
   std::uint32_t pool_stride = 0;
   std::uint32_t max_cells = 0;
   bool failed = false;
@@ -90,7 +92,7 @@ public:
       const Model& model, std::uint32_t max_context, std::string* error,
       std::uint32_t max_chunk = 256,
       std::shared_ptr<DecoderScratch> shared_scratch = nullptr,
-      bool enable_mtp = false);
+      bool enable_mtp = false, std::uint32_t slice = 0);
 
   /// Runs `token` at the next position; the logits stay on the device.
   bool Step(std::int32_t token, std::string* error);
@@ -175,6 +177,7 @@ private:
   bool Forward(const std::int32_t* tokens, std::uint32_t n);
   bool RunTrunk(const std::int32_t* tokens, std::uint32_t n, bool save_snaps);
   bool RunTrunkDeviceX(std::uint32_t n, bool save_snaps);
+  bool RunTrunkSliced(std::uint32_t n);
   bool RunMtp(const std::int32_t* tokens, const float* h_in,
               std::uint32_t pos_start, std::uint32_t n, bool compute_logits,
               float* h_out);
@@ -203,7 +206,11 @@ private:
   bool Kda(const LayerWeights& L, std::uint32_t slot, int il);
   bool Mla(const LayerWeights& L, std::uint32_t slot, int il);
   bool Indexer(const LayerWeights& L, std::uint32_t slot, int il);
-  bool Ffn(const LayerWeights& L, int il);
+  // Ffn runs the whole block; a sliced pass runs kRoute per slice, then
+  // PrepareExperts once over the pass, then kExperts per slice.
+  enum class FfnPart { kAll, kRoute, kExperts };
+  bool Ffn(const LayerWeights& L, int il, FfnPart part = FfnPart::kAll);
+  bool PrepareExperts(int il);
   bool ExpertGemv(const LayerWeights& L, const void* const* tables,
                   const std::int32_t* ids, int zero_dropped);
   void PredictNext(int il, bool misses_now);
@@ -218,6 +225,7 @@ private:
   std::uint32_t max_context_ = 0;
   std::uint32_t pos_ = 0;
   std::uint32_t max_chunk_ = 1;
+  std::uint32_t slice_ = 1;        // workspace rows (DecoderScratch::slice)
   std::uint32_t n_ = 1;            // tokens in the current chunk
   std::uint32_t logit_rows_ = 1;   // rows held in logits_
   std::uint32_t pool_stride_ = 0;  // pool_scores_ row stride
@@ -271,6 +279,9 @@ private:
   bool mtp_enabled_ = false;
   bool save_snaps_ = false;
   bool x_half_ready_ = false;
+  bool sliced_ = false;  // inside RunTrunkSliced
+  // A sliced pass's streamed tables for the layer, from PrepareExperts.
+  const void* layer_tables_[3] = {};
   bool use_d_pos_ = false;
   bool use_graph_ = true;
   bool graph_warmed_ = false;

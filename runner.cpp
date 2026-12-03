@@ -37,6 +37,16 @@ using namespace gufo::ext;
 constexpr std::string_view kStateAbi = "glm53-flash-gfx1151-state-v1";
 constexpr std::uint32_t kDefaultContext = 32768;
 constexpr std::uint32_t kPrefillChunk = 2048;
+// A streamed prompt pass reads nearly every uncached routed expert once per
+// layer, so longer passes read less. Streamed passes are 8,192 tokens, run
+// in 2,048-token workspace slices (Decoder::RunTrunkSliced), so the scratch
+// grows by the pass-wide rows only and the expert cache keeps its room.
+constexpr std::uint32_t kStreamedPrefillChunk = 8192;
+
+std::uint32_t PrefillChunk(bool streamed, std::uint32_t max_context) {
+  return streamed ? std::min(kStreamedPrefillChunk, max_context)
+                  : kPrefillChunk;
+}
 constexpr std::size_t kBatchTransferStreams = 8;
 constexpr std::uint32_t kDefaultMtpDrafts = 2;
 // Host memory a streamed expert cache leaves free: the first prompt's
@@ -190,6 +200,7 @@ public:
         use_mtp_(use_mtp),
         mtp_drafts_(mtp_drafts),
         ram_share_bytes_(ram_share_bytes),
+        chunk_(PrefillChunk(model_->expert_store() != nullptr, max_context)),
         eos_id_(model_->tokenizer().eos()),
         eot_id_(model_->tokenizer().Find(GlmTokens::kEndOfText)),
         user_id_(model_->tokenizer().Find(GlmTokens::kUser)),
@@ -215,7 +226,8 @@ public:
                                 std::size_t ram) const override {
     (void)ram;
     auto adapter = std::make_unique<ContinuationAdapter>(
-        model_, max_context_, component_identity_, kPrefillChunk, use_mtp_);
+        model_, max_context_, component_identity_, chunk_, use_mtp_,
+        kPrefillChunk);
     return hip::CreateHipComponentCacheResources(
         std::move(adapter), ledger,
         {[] { return CacheCeilingBytes(); },
@@ -259,7 +271,7 @@ public:
                 .max_in_pass_checkpoints = 0,
             },
         .sampling_defaults = SamplingDefaults(),
-        .scheduling = {.pass_tokens = kPrefillChunk,
+        .scheduling = {.pass_tokens = chunk_,
                        .max_layer_groups = 1,
                        .max_yield_decode_width = 1},
     };
@@ -610,6 +622,7 @@ private:
   bool use_mtp_;
   std::uint32_t mtp_drafts_;
   std::size_t ram_share_bytes_;
+  std::uint32_t chunk_;  // tokens per prompt pass
   std::int32_t eos_id_;
   std::int32_t eot_id_;
   std::int32_t user_id_;
@@ -663,11 +676,13 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
   }
 
   LoadOptions load_options;
-  load_options.max_batch_tokens = kPrefillChunk;
   if (const auto* stream =
           ext::FindOption<bool>(options.provider_options, "--stream-experts")) {
     load_options.stream_experts = *stream;
   }
+  // The store sizes its route buffers for the longest pass.
+  load_options.max_batch_tokens =
+      PrefillChunk(load_options.stream_experts, kStreamedPrefillChunk);
   if (const auto* bytes = ext::FindOption<std::int64_t>(
           options.provider_options, "--expert-cache-bytes")) {
     if (*bytes <= 0 || !load_options.stream_experts) {

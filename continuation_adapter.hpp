@@ -43,7 +43,7 @@ class ContinuationAdapter final : public cache::Adapter {
 public:
   ContinuationAdapter(std::shared_ptr<Model> model, std::uint32_t context,
                       cache::Identity identity, std::uint32_t max_chunk = 2048,
-                      bool enable_mtp = false);
+                      bool enable_mtp = false, std::uint32_t slice = 0);
   ~ContinuationAdapter() override;
 
   [[nodiscard]] Decoder& GetSession(cache::Slot& slot);
@@ -123,6 +123,7 @@ private:
   std::shared_ptr<DecoderScratch> shared_scratch_;
   std::uint32_t context_;
   std::uint32_t max_chunk_;
+  std::uint32_t slice_;  // decoder workspace rows (0: max_chunk_)
   bool enable_mtp_{false};
   std::uint32_t n_mla_{0};
   std::uint32_t n_kda_{0};

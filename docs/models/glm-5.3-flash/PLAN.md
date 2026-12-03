@@ -2,7 +2,9 @@
 
 Status: P0–P4 done on resident `UD-Q2_K_XL`; P5 (streamed `UD-Q3_K_XL`)
 works end to end (E10), with router-predicted prefetch for prompt batches
-(E14), expert tails on a second drive (E15) and no cache ranking (E11).
+(E14), expert tails on a second drive (E15), cached experts computed during
+reads (E16) and 8,192-token prompt passes in 2,048-token slices (E17); no
+cache ranking (E11).
 
 ## Goal
 
@@ -224,7 +226,8 @@ decode path; `gufo prompt` produces coherent chat.
   feeds the store's background reads. Done for prompt batches; decode and
   verify do not predict (E14).
 - Decide where the MTP layer's experts live (3.2 GiB resident against
-  streamed) from the measured acceptance.
+  streamed) from the measured acceptance. Streamed decode with MTP: 2
+  drafts stay the best (E17).
 - `.expert-tails` on the second NVMe (`tools/glm53/pack_expert_tails.py`):
   done, E15.
 - Exit: identical replies resident (where they fit) and streamed; the card

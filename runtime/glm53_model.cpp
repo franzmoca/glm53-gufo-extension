@@ -393,6 +393,11 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
       policy.trace_path = path;
     }
     policy.log_tag = "glm53";
+    // A prompt pass counts up to use_cap uses per expert: 16 keeps an
+    // 8,192-token pass's counts near four 2,048-token passes' (decode after
+    // a 14,700-token prompt 16.15 -> 16.37 tok/s, E17); decode and verify
+    // batches never reach it.
+    policy.use_cap = 16;
     m->expert_store_ = expert_stream::Store::Create(layout, policy);
     if (m->expert_store_ == nullptr) {
       if (error)
