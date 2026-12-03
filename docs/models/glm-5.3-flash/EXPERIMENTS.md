@@ -24,6 +24,7 @@ UD-Q2_K_XL resident.
 | E16 | Streamed decode with tails: decode-batch prediction, cached experts computed during reads | prediction +3.9%, hit/miss split +4.5%, logits identical; eviction tuning <1 point against Belady's 11 | both kept; eviction parameters unchanged |
 | E17 | Streamed prompt passes: 8,192 tokens in 2,048-token slices, KDA/MLA workspace overlay, `use_cap` 16; MTP drafts | server prefill +37% on 14,700 tokens, decode unchanged after short prompts and -5% after long ones; 2 drafts best | kept |
 | E18 | Shared expert on the side stream after routing, for decode and verify batches | served streamed decode 17.09 -> 17.68 tok/s (+3.5%), probe decode +2.5%, results unchanged | kept |
+| E19 | IQ4_XS routed down GEMV pairs rows | kernel 180 -> 171 us, streamed decode 11.69 -> 11.83 tok/s, results unchanged | kept |
 
 ## E1: MMQ partial sums from quantized activations
 
@@ -573,3 +574,17 @@ experts) is worth about 3.6% of decode.
 Resident `UD-Q2_K_XL` single-token decode is unchanged (19.88 against
 19.89 tok/s): without streaming, no host preparation waits between the
 router and the experts.
+
+## E19: Paired rows in the IQ4_XS down GEMV
+
+`UD-Q3_K_XL`'s routed down projections (IQ4_XS, 2,048 -> 4,096) ran at
+195 GB/s against 213 GB/s for the IQ3_XXS gate/up pair. A microbenchmark
+of one decode token's 8 experts (35.7 MB): 2 blocks loaded ahead 180.4
+us, 4 ahead 176.0, 8 ahead 222.3; rows paired (a lane group takes rows r
+and r + 4, loading x once for both, as IQ1 does) 171.0 us, 4 ahead and
+paired 187.7. Every variant keeps each row's summation order: outputs are
+bit-identical. The gate/up pair stays at 2 ahead (1: 251.7 us, 2: 241.1,
+4: 251.9).
+
+Probe, streamed, fitted cache, 8,458-token prompt then 256 (ABBA): decode
+11.69 -> 11.83 tok/s, decode text identical.

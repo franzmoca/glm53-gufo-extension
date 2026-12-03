@@ -1648,9 +1648,10 @@ int launch(const void* w, const void* w_up, const void* const* w_table, const vo
            const float* route_w, float limit, uint64_t expert_bytes, const int32_t* ids, uint32_t slots,
            const float* x, uint32_t x_slot, uint32_t slots_per_x, float* y, uint32_t m, uint32_t k,
            int zero_dropped, hipStream_t stream) {
-  /* IQ1 down projections pair rows, loading x once for two (IQ1_S 86 -> 78
-   * us, IQ1_M 92 -> 87); the IQ2 formats lose with it. */
-  if constexpr (kType == 19 || kType == 29) {
+  /* IQ1 and IQ4_XS down projections pair rows, loading x once for two
+   * (IQ1_S 86 -> 78 us, IQ1_M 92 -> 87, IQ4_XS [2048 -> 4096] x 8 experts
+   * 180 -> 171); the IQ2 formats lose with it. */
+  if constexpr (kType == 19 || kType == 29 || kType == 23) {
     if (!w_up && m % (8 * kWaves) == 0) {
       if (w_table)
         return launch<kType, U, true, true>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x,
