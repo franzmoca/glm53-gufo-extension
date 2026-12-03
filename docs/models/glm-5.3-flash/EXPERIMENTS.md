@@ -27,6 +27,7 @@ UD-Q2_K_XL resident.
 | E19 | IQ4_XS routed down GEMV pairs rows | kernel 180 -> 171 us, streamed decode 11.69 -> 11.83 tok/s, results unchanged | kept |
 | E20 | Sliced passes predict each block from its first slice's routes | server prefill on 14,700 tokens 361.4 -> 369.5 tok/s, decode after it 16.89 -> 16.80 | kept |
 | E21 | KDA low-rank projections of prompt batches on the side stream | prefill streamed 366.9 -> 373.6 tok/s, resident 495.5 -> 501.0, results unchanged | kept |
+| E22 | `Policy::use_cap` 256 | server decode after a 14,700-token prompt 16.76 -> 18.17 tok/s (+8.4%), prefill 369.4 -> 363.1, short prompts unchanged | kept |
 
 ## E1: MMQ partial sums from quantized activations
 
@@ -649,3 +650,28 @@ The attention's mHC pre-mix ([16384 -> 24] Q8 over FP32 streams, 16
 workgroups per 2,048-token slice) run once over the whole sliced pass
 instead of per slice: logits bit-identical, prefill 374.4 against 375.0
 tok/s over 5 ABBA arms each, no measurable change; not kept.
+
+## E22: Use counts of long prompt passes
+
+Each Prepare adds at most `use_cap` of a batch's routes to an expert's
+decayed use count, which ranks the experts for eviction. Four 2,048-token
+passes could add 4 x 16 for an expert one 8,192-token pass credited 16, so
+after a sliced prompt the prompt's experts ranked lower against the rest
+and decode started from a worse cache (E20). Probe, 8,458-token prompt, 98
+GiB cache, ABBA:
+
+| `use_cap` | Prefill | Decode, 256 tokens | Route hits, first 4 intervals |
+| ---: | ---: | ---: | --- |
+| 16 | 366.6 tok/s | 11.58 tok/s | 92.5 94.4 96.1 96.5 |
+| 64 | 371.6 tok/s | 12.05 tok/s | 94.5 95.2 96.3 96.7 |
+| 256 | 372.5 tok/s | 12.15 tok/s | 94.9 95.7 96.3 96.6 |
+| 1,024 | 369.4 tok/s | 12.03 tok/s | 94.9 95.7 96.3 96.6 |
+| 8,192 | 373.2 tok/s | 12.13 tok/s | 94.9 95.7 96.3 96.6 |
+
+(2,048-token passes with cap 16, E20: 94.7% at the start.) The cap is now
+256; decode and verify batches route each expert at most a few times, so
+only prompt passes see it.
+
+Server ABBA (fitted cache, replies identical): 14,700-token prompt then 256
+tokens, prefill 369.4 -> 363.1 tok/s, decode 16.76 -> 18.17 tok/s; 36-token
+prompt then 512 tokens, decode 17.28 -> 17.30 tok/s.
