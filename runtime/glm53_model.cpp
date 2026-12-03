@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <variant>
 #include <vector>
 
@@ -398,6 +399,12 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
         *error = "glm53: cannot create the streamed expert store";
       return nullptr;
     }
+    // MODEL.gguf.expert-tails (tools/glm53/pack_expert_tails.py), usually a
+    // symlink to a second drive, serves the back part of every read; the
+    // store checks it against the layout and otherwise reads only the GGUF.
+    const std::string tails = gguf_path.string() + ".expert-tails";
+    if (std::error_code ec; std::filesystem::exists(tails, ec))
+      (void)m->expert_store_->AttachTails(tails.c_str());
   }
 
   std::uint64_t total = 0;

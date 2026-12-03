@@ -20,6 +20,7 @@ UD-Q2_K_XL resident.
 | E12 | Verify rows bit-identical to decode: IQ4_XS gate/up fixed-order sums; tap-free probe logits | Q3 chunk 3 == chunk 1 bitwise, AR == MTP; Q2 AR KL vs FP64 0.00614 → 0.00604 | retained |
 | E13 | Fused KDA decode against the unfused chain, against FP64 | rounding noise, not a defect: 512 tokens mean KL 0.00668 fused, 0.00762 unfused | fused kept |
 | E14 | Router-predicted expert prefetch (streamed `UD-Q3_K_XL`, 48 GiB cache) | 512-token prefill +11%, 2,048-token batches neutral, decode -5%; found nondeterministic k-pool cell order past 2,048 tokens | prompt batches predict, decode and verify do not; cell order fixed |
+| E15 | Expert tails on a second NVMe (`UD-Q3_K_XL`, 48 GiB cache) | prefill +60-87%, decode +28-35%, logits identical | kept; pack a tails file wherever a second drive exists |
 
 ## E1: MMQ partial sums from quantized activations
 
@@ -420,3 +421,31 @@ ABBA (off, on, on, off); the arms agree to within 0.5%:
   Both now write the kept pools in ascending order through a block scan
   (`SelectTopPools`), ties lowest index first; repeated runs are
   bit-identical.
+
+## E15: Expert tails on a second drive
+
+`tools/glm53/pack_expert_tails.py` copies the back half of every streamed
+expert projection (blk.3 to blk.44, 4 KiB-aligned cuts) into one file in
+Gufo's expert-store tails format, 62.6 GiB for `UD-Q3_K_XL`. Linked as
+`MODEL-00001-of-00004.gguf.expert-tails`, the loader attaches it
+(`Store::AttachTails`, which checks the header against the layout and
+samples tails against the GGUF), and each miss reads its head from the GGUF
+drive and its tail from the second drive at once. The model is on a Samsung
+990 PRO and the tails on a KIOXIA EXCERIA BASIC (both PCIe 4.0 x4).
+
+Streamed `UD-Q3_K_XL`, 48 GiB cache, `glm53_decode_probe`, ABBA (off, on,
+on, off), prediction as in E14; logits bit-identical in all eight runs:
+
+| Workload | Without | With | Change |
+| --- | ---: | ---: | ---: |
+| 512-token prompt | 37.0 tok/s | 69.1 tok/s | +87% |
+| 256 decoded tokens after it | 5.40 tok/s | 6.91 tok/s | +28% |
+| 2,820-token prompt | 78.3 tok/s | 125.4 tok/s | +60% |
+| 32 decoded tokens after it | 4.06 tok/s | 5.47 tok/s | +35% |
+
+- Bytes read per token do not change (309 MiB in decode); the read wait
+  falls from 51.6 to 30.1 ms per token in decode and from 12.0 to 6.5 ms in
+  the long prompt, close to half: the two drives read in parallel.
+- Decode read wait (30 ms) is now close to the GPU work a prediction can
+  hide behind (25 ms), so E14's decision for decode batches deserves a
+  re-measurement with tails.

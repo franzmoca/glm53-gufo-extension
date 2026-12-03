@@ -2,7 +2,7 @@
 
 Status: P0–P4 done on resident `UD-Q2_K_XL`; P5 (streamed `UD-Q3_K_XL`)
 works end to end (E10), with router-predicted prefetch for prompt batches
-(E14) and no cache ranking (E11).
+(E14), expert tails on a second drive (E15) and no cache ranking (E11).
 
 ## Goal
 
@@ -225,8 +225,8 @@ decode path; `gufo prompt` produces coherent chat.
   verify do not predict (E14).
 - Decide where the MTP layer's experts live (3.2 GiB resident against
   streamed) from the measured acceptance.
-- Optional: `.expert-tails` on the second NVMe, as ds41's
-  `STREAMING.md` does.
+- `.expert-tails` on the second NVMe (`tools/glm53/pack_expert_tails.py`):
+  done, E15.
 - Exit: identical replies resident (where they fit) and streamed; the card
   for `UD-Q3_K_XL`; a decision between `UD-IQ3_XXS` (112 GiB, about 90%
   cached) and `UD-IQ4_XS` from KL against cached-fraction speed.
