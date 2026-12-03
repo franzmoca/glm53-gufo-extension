@@ -211,6 +211,7 @@ private:
   enum class FfnPart { kAll, kRoute, kExperts };
   bool Ffn(const LayerWeights& L, int il, FfnPart part = FfnPart::kAll);
   bool PrepareExperts(int il);
+  void PredictRoutes(int il);
   bool ExpertGemv(const LayerWeights& L, const void* const* tables,
                   const std::int32_t* ids, int zero_dropped);
   void PredictNext(int il, bool misses_now);

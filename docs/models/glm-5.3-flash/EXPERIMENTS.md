@@ -25,6 +25,7 @@ UD-Q2_K_XL resident.
 | E17 | Streamed prompt passes: 8,192 tokens in 2,048-token slices, KDA/MLA workspace overlay, `use_cap` 16; MTP drafts | server prefill +37% on 14,700 tokens, decode unchanged after short prompts and -5% after long ones; 2 drafts best | kept |
 | E18 | Shared expert on the side stream after routing, for decode and verify batches | served streamed decode 17.09 -> 17.68 tok/s (+3.5%), probe decode +2.5%, results unchanged | kept |
 | E19 | IQ4_XS routed down GEMV pairs rows | kernel 180 -> 171 us, streamed decode 11.69 -> 11.83 tok/s, results unchanged | kept |
+| E20 | Sliced passes predict each block from its first slice's routes | server prefill on 14,700 tokens 361.4 -> 369.5 tok/s, decode after it 16.89 -> 16.80 | kept |
 
 ## E1: MMQ partial sums from quantized activations
 
@@ -588,3 +589,24 @@ bit-identical. The gate/up pair stays at 2 ahead (1: 251.7 us, 2: 241.1,
 
 Probe, streamed, fitted cache, 8,458-token prompt then 256 (ABBA): decode
 11.69 -> 11.83 tok/s, decode text identical.
+
+## E20: Prompt-pass prediction from the first slice
+
+A streamed 8,458-token pass (one 8,192-token pass in 2,048-token slices)
+waits about 0.3 ms per token on reads (2.6 s of 23 s) with 80% of the read
+bytes prefetched. The prediction routed block il + 1 on block il's FFN
+input, an extra router pass over the whole pass per block, for a stale
+route set.
+
+- A larger prefetch stage (`prefetch_stage_rows` 192 from 96): with the
+  stale prediction nothing changes; with true routes 97% of the bytes are
+  prefetched but the read wait stays (0.34 ms/token) and the stage's extra
+  GiB leaves less cache (prefill 372.4 -> 367.2 tok/s). The reads are bound
+  by the time between the prediction and the Prepare, not by the stage.
+- A sliced pass knows its first slice's true routes while the later
+  slices' attention runs: phase A now records them as the block's
+  prediction, and the stale router pass is gone. Probe ABBA: prefill 363.5
+  -> 373.2 tok/s; server ABBA (14,700-token prompt, then 256 tokens):
+  prefill 361.4 -> 369.5 tok/s, decode after it 16.89 -> 16.80 tok/s
+  (replies identical). Net: 0.9 s saved per 14,700-token prompt against
+  0.3 ms per decoded token. Unsliced passes keep the stale prediction.

@@ -1278,24 +1278,38 @@ bool Decoder::RunTrunkDeviceX(std::uint32_t n, bool save_snaps) {
   return ok;
 }
 
+// Records the current slice's routes of block il as the prediction of the
+// pass's Prepare for it: a sliced pass knows its first slice's true routes
+// while the later slices' attention runs.
+void Decoder::PredictRoutes(int il) {
+  const int el = model_.expert_layer(il);
+  if (el < 0)
+    return;
+  const Config& c = model_.config();
+  const std::size_t rows = static_cast<std::size_t>(n_) * c.n_expert_used;
+  std::int32_t* host = pred_pinned_ + static_cast<std::size_t>(el) *
+                                          max_chunk_ * c.n_expert_used;
+  const auto event = pred_events_[static_cast<std::size_t>(el)];
+  if (hipMemcpyAsync(host, ids_, rows * sizeof(std::int32_t),
+                     hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+      hipEventRecord(event, stream_) != hipSuccess) {
+    predict_ = false;
+    return;
+  }
+  (void)model_.expert_store()->Predict(static_cast<std::uint32_t>(el), event,
+                                       host, static_cast<std::uint32_t>(rows),
+                                       true);
+}
+
 // A sliced pass's streamed layer: one Prepare over every row of the pass,
-// so each missing expert is read once however many slices route it. The
-// next layer's prediction overlaps the reads as in Ffn.
+// so each missing expert is read once however many slices route it.
 bool Decoder::PrepareExperts(int il) {
   const int el = model_.expert_layer(il);
   if (el < 0)
     return true;
-  struct Work {
-    Decoder* d;
-    int il;
-  } work{this, il};
-  const auto overlap = [](void* context, const expert_stream::Overlap* info) {
-    const auto& w = *static_cast<const Work*>(context);
-    w.d->PredictNext(w.il, info != nullptr && info->miss_rows > 0);
-    return true;
-  };
+  // Phase A predicted the block from its first slice's routes.
   if (!model_.expert_store()->Prepare(static_cast<std::uint32_t>(el), ids_, n_,
-                                      layer_tables_, overlap, &work, nullptr,
+                                      layer_tables_, nullptr, nullptr, nullptr,
                                       stream_)) {
     failed_ = true;
     return false;
@@ -1361,12 +1375,14 @@ bool Decoder::RunTrunkSliced(std::uint32_t n) {
            HcPre(L.hc_ffn_fn, L.hc_ffn_scale, L.hc_ffn_base, L.ffn_norm, li,
                  "hc_ffn_pre", "ffn_norm", true) &&
            (L.is_dense_ffn || Ffn(L, li, FfnPart::kRoute));
+      // The first slice's routes predict the pass's reads of the block
+      // (instead of routing it on the previous block's FFN input): prefill
+      // of 8,458 tokens 363.5 -> 373.2 tok/s, E20.
+      if (ok && off == 0 && !L.is_dense_ffn && predict_ &&
+          n >= kPrefillPredictTokens)
+        PredictRoutes(li);
     }
     whole();
-    if (ok && L.is_dense_ffn && predict_ && n >= kPrefillPredictTokens &&
-        il + 1 == c.leading_dense) {
-      PredictLayer(li + 1);
-    }
     ok = ok && (L.is_dense_ffn || PrepareExperts(li));
     for (std::uint32_t off = 0; ok && off < n; off += slice_) {
       at(off, std::min(slice_, n - off));
