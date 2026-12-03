@@ -45,9 +45,9 @@ Arms run in the order AR, MTP, MTP, AR, each in a fresh process. A
 | AR (`--speculative none`) | 333.2–350.3 | 14.42 |
 | MTP (`--speculative mtp`, 2 drafts) | 311.0–323.7 | 40.0–45.2 |
 
-### Served, one greedy request (`gufo serve`, MTP, 256 tokens, E17)
+### Served, one greedy request (`gufo serve`, MTP, E22)
 
 | Prompt | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| 36 tokens | 21.2 | 17.1 |
-| 14,700 tokens (8,192-token passes, 2,048-token slices) | 355.8 | 16.4 |
+| 36 tokens, 512 generated | 19.3 | 17.3 |
+| 14,700 tokens, 256 generated (8,192-token passes, 2,048-token slices) | 363.1 | 18.2 |
