@@ -663,6 +663,12 @@ ms, 48 14.58 ms, 64 17.71 ms (34.9 TFLOPS). An expert tile costs about 30
 us of weight reads plus about 10 us per 16 live slots, so 128-slot tiles
 would gain only on experts routed over 64 times per slice: at most about
 8% of the routed time.
+A prototype with 128-slot tiles (the same kernel with 8 accumulator tiles
+per projection, staging and epilogue generalized) measured 118 us per
+expert at 48 slots, 146 at 64, 208 at 96 and 292 at 128, against 51 and 61
+us for one 64-slot tile and about 123 for two: twice the accumulators cost
+the kernel its occupancy. Wider tiles would need another split of rows
+across waves; not pursued.
 
 ## E22: Use counts of long prompt passes
 
