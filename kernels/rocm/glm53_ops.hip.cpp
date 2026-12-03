@@ -1400,71 +1400,102 @@ __device__ uint32_t FloatKey(float f) {
   return (u & 0x80000000U) != 0 ? ~u : u | 0x80000000U;
 }
 
-// One block per query. Radix-selects the top-th largest key MSB first, then
-// emits the pools above it and enough ties to make `top` pools.
+// Exclusive rank of `flag` among the block's threads in thread order, and
+// the block's total in *total. Every thread of the block calls it.
+__device__ uint32_t BlockRank(bool flag, uint32_t* warp_counts,
+                              uint32_t* total) {
+  const uint32_t lane = threadIdx.x % warpSize;
+  const uint32_t warp = threadIdx.x / warpSize;
+  const uint64_t bits = __ballot(flag);
+  if (lane == 0)
+    warp_counts[warp] = static_cast<uint32_t>(__popcll(bits));
+  __syncthreads();
+  uint32_t before = 0;
+  uint32_t sum = 0;
+  for (uint32_t w = 0; w < blockDim.x / warpSize; ++w) {
+    before += w < warp ? warp_counts[w] : 0U;
+    sum += warp_counts[w];
+  }
+  __syncthreads();
+  *total = sum;
+  return before +
+         static_cast<uint32_t>(__popcll(bits & ((uint64_t{1} << lane) - 1U)));
+}
+
+// Writes the cells of the `top` best-scored of n_pool pools (all of them
+// when n_pool <= top) in ascending pool order and returns the pool count.
+// Radix-selects the top-th largest key MSB first, then keeps the pools above
+// it and the lowest-indexed ties. The order is fixed so attention sums its
+// cells the same way on every run and in the batched and single-position
+// kernels.
+__device__ uint32_t SelectTopPools(const float* scores, uint32_t n_pool,
+                                   uint32_t top, uint32_t kpool,
+                                   int32_t* cells) {
+  __shared__ uint32_t count;
+  __shared__ uint32_t warp_counts[32];
+  if (n_pool <= top) {
+    const uint32_t m = n_pool * kpool;
+    for (uint32_t i = threadIdx.x; i < m; i += blockDim.x)
+      cells[i] = static_cast<int32_t>(i);
+    return n_pool;
+  }
+  uint32_t prefix = 0;
+  uint32_t remaining = top;  // rank of the wanted key among prefix matches
+  for (int bit = 31; bit >= 0; --bit) {
+    const uint32_t mask_hi = bit == 31 ? 0U : ~((1U << (bit + 1)) - 1U);
+    if (threadIdx.x == 0)
+      count = 0;
+    __syncthreads();
+    uint32_t local = 0;
+    for (uint32_t p = threadIdx.x; p < n_pool; p += blockDim.x) {
+      const uint32_t key = FloatKey(scores[p]);
+      if ((key & mask_hi) == prefix && (key & (1U << bit)) != 0)
+        ++local;
+    }
+    atomicAdd(&count, local);
+    __syncthreads();
+    const uint32_t ones = count;
+    __syncthreads();
+    if (ones >= remaining)
+      prefix |= 1U << bit;
+    else
+      remaining -= ones;
+  }
+  // prefix is the top-th largest key; the first `remaining` ties are kept.
+  uint32_t ties = 0;
+  uint32_t emitted = 0;
+  for (uint32_t base = 0; base < n_pool; base += blockDim.x) {
+    const uint32_t p = base + threadIdx.x;
+    const uint32_t key = p < n_pool ? FloatKey(scores[p]) : 0U;
+    const bool tie = p < n_pool && key == prefix;
+    uint32_t tie_total = 0;
+    const uint32_t tie_rank = BlockRank(tie, warp_counts, &tie_total);
+    const bool keep =
+        p < n_pool && (key > prefix || (tie && ties + tie_rank < remaining));
+    uint32_t keep_total = 0;
+    const uint32_t slot = emitted + BlockRank(keep, warp_counts, &keep_total);
+    if (keep) {
+      for (uint32_t j = 0; j < kpool; ++j)
+        cells[slot * kpool + j] = static_cast<int32_t>(p * kpool + j);
+    }
+    ties += tie_total;
+    emitted += keep_total;
+  }
+  return top;
+}
+
+// One block per query: the selected pools, then the tail.
 __global__ void KpoolSelectKernel(const float* scores_all, uint32_t stride,
                                   uint32_t pos0, uint32_t top, uint32_t kpool,
                                   int tail, int32_t* cells_all,
                                   uint32_t max_cells, uint32_t* n_cells) {
-  __shared__ uint32_t count;
-  __shared__ uint32_t emitted;
-  __shared__ uint32_t ties;
   const uint32_t t = blockIdx.x;
   const uint32_t pos = pos0 + t;
   const uint32_t n_pool = (pos + 1) / kpool;
   const uint32_t tail_begin = tail != 0 ? n_pool * kpool : pos + 1;
   const float* scores = scores_all + static_cast<size_t>(t) * stride;
   int32_t* cells = cells_all + static_cast<size_t>(t) * max_cells;
-  uint32_t selected = n_pool;
-  if (n_pool <= top) {
-    const uint32_t m = n_pool * kpool;
-    for (uint32_t i = threadIdx.x; i < m; i += blockDim.x) {
-      cells[i] = static_cast<int32_t>(i);
-    }
-  } else {
-    selected = top;
-    uint32_t prefix = 0;
-    uint32_t remaining = top;  // rank of the wanted key among prefix matches
-    for (int bit = 31; bit >= 0; --bit) {
-      const uint32_t mask_hi = bit == 31 ? 0U : ~((1U << (bit + 1)) - 1U);
-      if (threadIdx.x == 0)
-        count = 0;
-      __syncthreads();
-      uint32_t local = 0;
-      for (uint32_t p = threadIdx.x; p < n_pool; p += blockDim.x) {
-        const uint32_t key = FloatKey(scores[p]);
-        if ((key & mask_hi) == prefix && (key & (1U << bit)) != 0)
-          ++local;
-      }
-      atomicAdd(&count, local);
-      __syncthreads();
-      const uint32_t ones = count;
-      __syncthreads();
-      if (ones >= remaining) {
-        prefix |= 1U << bit;
-      } else {
-        remaining -= ones;
-      }
-    }
-    // prefix is the top-th largest key; `remaining` ties of it are kept.
-    if (threadIdx.x == 0) {
-      emitted = 0;
-      ties = 0;
-    }
-    __syncthreads();
-    for (uint32_t p = threadIdx.x; p < n_pool; p += blockDim.x) {
-      const uint32_t key = FloatKey(scores[p]);
-      bool keep = key > prefix;
-      if (key == prefix)
-        keep = atomicAdd(&ties, 1U) < remaining;
-      if (keep) {
-        const uint32_t slot = atomicAdd(&emitted, 1U);
-        for (uint32_t j = 0; j < kpool; ++j) {
-          cells[slot * kpool + j] = static_cast<int32_t>(p * kpool + j);
-        }
-      }
-    }
-  }
+  const uint32_t selected = SelectTopPools(scores, n_pool, top, kpool, cells);
   __syncthreads();
   const uint32_t m = selected * kpool;
   for (uint32_t i = tail_begin + threadIdx.x; i <= pos; i += blockDim.x) {
@@ -1554,60 +1585,12 @@ __global__ void KpoolSelectPosKernel(const float* scores, uint32_t stride,
                                      const uint32_t* d_pos, uint32_t top,
                                      uint32_t kpool, int tail, int32_t* cells,
                                      uint32_t max_cells, uint32_t* n_cells) {
-  __shared__ uint32_t count;
-  __shared__ uint32_t emitted;
-  __shared__ uint32_t ties;
   (void)stride;
   (void)max_cells;
   const uint32_t pos = *d_pos;
   const uint32_t n_pool = (pos + 1) / kpool;
   const uint32_t tail_begin = tail != 0 ? n_pool * kpool : pos + 1;
-  uint32_t selected = n_pool;
-  if (n_pool <= top) {
-    const uint32_t m = n_pool * kpool;
-    for (uint32_t i = threadIdx.x; i < m; i += blockDim.x)
-      cells[i] = static_cast<int32_t>(i);
-  } else {
-    selected = top;
-    uint32_t prefix = 0;
-    uint32_t remaining = top;
-    for (int bit = 31; bit >= 0; --bit) {
-      const uint32_t mask_hi = bit == 31 ? 0U : ~((1U << (bit + 1)) - 1U);
-      if (threadIdx.x == 0)
-        count = 0;
-      __syncthreads();
-      uint32_t local = 0;
-      for (uint32_t p = threadIdx.x; p < n_pool; p += blockDim.x) {
-        const uint32_t key = FloatKey(scores[p]);
-        if ((key & mask_hi) == prefix && (key & (1U << bit)) != 0)
-          ++local;
-      }
-      atomicAdd(&count, local);
-      __syncthreads();
-      const uint32_t ones = count;
-      __syncthreads();
-      if (ones >= remaining)
-        prefix |= 1U << bit;
-      else
-        remaining -= ones;
-    }
-    if (threadIdx.x == 0) {
-      emitted = 0;
-      ties = 0;
-    }
-    __syncthreads();
-    for (uint32_t p = threadIdx.x; p < n_pool; p += blockDim.x) {
-      const uint32_t key = FloatKey(scores[p]);
-      bool keep = key > prefix;
-      if (key == prefix)
-        keep = atomicAdd(&ties, 1U) < remaining;
-      if (keep) {
-        const uint32_t slot = atomicAdd(&emitted, 1U);
-        for (uint32_t j = 0; j < kpool; ++j)
-          cells[slot * kpool + j] = static_cast<int32_t>(p * kpool + j);
-      }
-    }
-  }
+  const uint32_t selected = SelectTopPools(scores, n_pool, top, kpool, cells);
   __syncthreads();
   const uint32_t m = selected * kpool;
   for (uint32_t i = tail_begin + threadIdx.x; i <= pos; i += blockDim.x)
