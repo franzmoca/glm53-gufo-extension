@@ -10,9 +10,9 @@
 
 extern "C" {
 
-// Routed projections (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S; IQ3_XXS and Q2_K
-// without w_up) with FP16 activations x. rows lists the slots grouped by
-// expert, expert e owning rows[bounds[e] .. bounds[e + 1]), and
+// Routed projections (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ4_XS;
+// Q2_K and Q6_K without w_up) with FP16 activations x. rows lists the slots
+// grouped by expert, expert e owning rows[bounds[e] .. bounds[e + 1]), and
 // tiles[0:n_tiles] names 64 of them each as expert | index << 16 (negative
 // entries are skipped). A slot s reads x row s / x_div. With w_up,
 // y[s, r] = route_w[s] * silu(min(gate, limit)) * clamp(up, +-limit), FP16 if
@@ -46,10 +46,10 @@ int glm53_routed_plan_device(const int32_t* ids, uint32_t slots,
 // (down) projection.
 inline bool glm53_routed_f16_pair_type(int type) {
   return type == 16 || type == 17 || type == 18 || type == 19 || type == 22 ||
-         type == 29;
+         type == 23 || type == 29;
 }
 inline bool glm53_routed_f16_single_type(int type) {
-  return glm53_routed_f16_pair_type(type) || type == 10 || type == 23;
+  return glm53_routed_f16_pair_type(type) || type == 10 || type == 14;
 }
 
 }  // extern "C"

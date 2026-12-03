@@ -39,6 +39,32 @@ constexpr std::uint32_t kDefaultContext = 32768;
 constexpr std::uint32_t kPrefillChunk = 2048;
 constexpr std::size_t kBatchTransferStreams = 8;
 constexpr std::uint32_t kDefaultMtpDrafts = 2;
+// Host memory a streamed expert cache leaves free: the first prompt's
+// remaining buffers, prefill peaks and margin against swap.
+constexpr std::size_t kExpertHeadroomBytes = std::size_t{2} << 30;
+
+// One full-context checkpoint of a session (ContinuationAdapter's
+// components): the prompt cache's automatic share per session while experts
+// stream.
+std::size_t CheckpointBytes(const Config& c, std::uint32_t context, bool mtp) {
+  std::size_t mla = 0;
+  std::size_t kda = 0;
+  for (std::uint32_t il = 0; il < c.n_layer; ++il)
+    (c.is_mla[il] ? mla : kda) += 1;
+  mla += mtp ? 1 : 0;
+  const std::size_t row =
+      sizeof(std::int32_t) +
+      mla * (c.kv_lora_rank + 2 * c.indexer_head_dim) * sizeof(float);
+  const std::size_t state =
+      kda *
+          (static_cast<std::size_t>(c.n_head) * c.kda_head_dim *
+               c.kda_head_dim +
+           std::size_t{9} * c.kda_d_inner()) *
+          sizeof(float) +
+      (static_cast<std::size_t>(c.n_vocab) + (mtp ? c.d_model : 0)) *
+          sizeof(float);
+  return static_cast<std::size_t>(context) * row + state;
+}
 
 std::size_t CacheCeilingBytes() {
   return std::max(HostSnapshotCeilingBytes(), HostSnapshotBudgetBytes());
@@ -155,13 +181,15 @@ class Glm53TextRunner final : public HipTextModelRunner {
 public:
   Glm53TextRunner(std::shared_ptr<Model> model, std::string model_name,
                   std::uint32_t max_context, std::string artifact_fingerprint,
-                  std::size_t sessions, bool use_mtp, std::uint32_t mtp_drafts)
+                  std::size_t sessions, bool use_mtp, std::uint32_t mtp_drafts,
+                  std::size_t ram_share_bytes)
       : model_(std::move(model)),
         model_name_(std::move(model_name)),
         max_context_(max_context),
         sessions_(sessions),
         use_mtp_(use_mtp),
         mtp_drafts_(mtp_drafts),
+        ram_share_bytes_(ram_share_bytes),
         eos_id_(model_->tokenizer().eos()),
         eot_id_(model_->tokenizer().Find(GlmTokens::kEndOfText)),
         user_id_(model_->tokenizer().Find(GlmTokens::kUser)),
@@ -244,6 +272,14 @@ public:
     if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
       capacity = free_bytes;
     }
+    // Serving sizes a streamed expert cache after the sessions and the
+    // prompt cache, whose automatic budget is the share per session.
+    TextRunnerExpertCacheClaim experts{};
+    if (auto* store = model_->expert_store()) {
+      experts.store = store;
+      experts.headroom_bytes = kExpertHeadroomBytes;
+      experts.prompt_cache_share_per_session_bytes = ram_share_bytes_;
+    }
     return {
         .resident_weights_bytes =
             static_cast<std::size_t>(model_->weight_bytes()),
@@ -257,6 +293,7 @@ public:
         .prompt_admission_budget_bytes = std::nullopt,
         .prompt_admission_available_bytes = {},
         .demand_mapped_state_bytes = std::nullopt,
+        .expert_cache = experts,
     };
   }
 
@@ -572,6 +609,7 @@ private:
   std::size_t sessions_;
   bool use_mtp_;
   std::uint32_t mtp_drafts_;
+  std::size_t ram_share_bytes_;
   std::int32_t eos_id_;
   std::int32_t eot_id_;
   std::int32_t user_id_;
@@ -624,8 +662,26 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     reader = std::shared_ptr<const core::GgufReader>(std::move(owner));
   }
 
+  LoadOptions load_options;
+  load_options.max_batch_tokens = kPrefillChunk;
+  if (const auto* stream =
+          ext::FindOption<bool>(options.provider_options, "--stream-experts")) {
+    load_options.stream_experts = *stream;
+  }
+  if (const auto* bytes = ext::FindOption<std::int64_t>(
+          options.provider_options, "--expert-cache-bytes")) {
+    if (*bytes <= 0 || !load_options.stream_experts) {
+      set_error(
+          "--expert-cache-bytes takes a positive size with "
+          "--stream-experts");
+      return nullptr;
+    }
+    load_options.expert_cache_bytes = static_cast<std::uint64_t>(*bytes);
+  }
+
   std::string load_error;
-  std::unique_ptr<Model> loaded = Model::Load(options.model_path, &load_error);
+  std::unique_ptr<Model> loaded =
+      Model::Load(options.model_path, &load_error, load_options);
   if (!loaded) {
     set_error("Failed to load GLM-5.3 Flash: " + load_error);
     return nullptr;
@@ -658,16 +714,23 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     }
     const std::string name(
         reader->GetMetadataString("general.name").value_or("GLM 5.3 Flash"));
+    const std::size_t ram_share =
+        model->expert_store() != nullptr
+            ? CheckpointBytes(model->config(), max_context, use_mtp)
+            : 0;
     server::Logger::Info(
-        "loader", "event=glm53_loaded resident_bytes=" +
-                      std::to_string(model->weight_bytes()) +
-                      " context=" + std::to_string(max_context) +
-                      " mtp=" + (use_mtp ? "on" : "off") + " mtp_drafts=" +
-                      std::to_string(use_mtp ? mtp_drafts_opt : 0));
+        "loader",
+        "event=glm53_loaded resident_bytes=" +
+            std::to_string(model->weight_bytes()) + " stream_experts=" +
+            (model->expert_store() != nullptr ? "1" : "0") +
+            " prompt_cache_share_bytes=" + std::to_string(ram_share) +
+            " context=" + std::to_string(max_context) +
+            " mtp=" + (use_mtp ? "on" : "off") +
+            " mtp_drafts=" + std::to_string(use_mtp ? mtp_drafts_opt : 0));
     return std::make_shared<Glm53TextRunner>(
         std::move(model), name, max_context, std::move(model_fingerprint),
         options.session_count, use_mtp,
-        static_cast<std::uint32_t>(mtp_drafts_opt));
+        static_cast<std::uint32_t>(mtp_drafts_opt), ram_share);
   } catch (const std::exception& e) {
     set_error(std::string("GLM-5.3 Flash runner init failed: ") + e.what());
     return nullptr;

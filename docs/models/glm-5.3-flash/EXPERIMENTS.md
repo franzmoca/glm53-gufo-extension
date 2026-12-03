@@ -15,6 +15,9 @@ UD-Q2_K_XL resident.
 | E3 | Chunked (WY) KDA on SIMD lanes | state within 2e-7 of the scan, 24.7 vs 19.1 ms | kept unused |
 | E4 | WMMA FP16 prefill: MLA, 64-token KDA, k-pool scorer, fused mHC post-norm | 2K 373 → 489, 8K 306 → 470, 16K 456 tok/s; KL 0.0194 → 0.0179 | retained |
 | E5 | Resident serving, MTP (blk.45) + KDA rollback + prompt lookup, HIP-graphed decode & decode kernel tuning | AR `pp2048` 506.5 / `tg128` 15.6 tok/s; MTP `tg128` 35.7 tok/s | retained |
+| E10 | Streamed experts (`--stream-experts`) through Gufo's expert store; routed FP16 Q6_K down and IQ4_XS gate/up | Q2 streamed logits byte-identical to resident; `UD-Q3_K_XL` smoke `tg128` 14.2 AR / 43.0 MTP tok/s | retained |
+| E11 | Cache seed from public imatrix expert counts (Unsloth, AesSedai) | no better than an unranked seed on our text (82.3% hits unranked, 78.4–82.0% seeded) | no built-in ranking; histogram file support kept |
+| E12 | Verify rows bit-identical to decode: IQ4_XS gate/up fixed-order sums; tap-free probe logits | Q3 chunk 3 == chunk 1 bitwise, AR == MTP; Q2 AR KL vs FP64 0.00614 → 0.00604 | retained |
 
 ## E1: MMQ partial sums from quantized activations
 
@@ -251,3 +254,105 @@ extensions (`ds41`, `hy4`, `gemma4`, `ling32`) identified four concrete bottlene
 - **Timings (quiet host, `UD-Q2_K_XL`)**:
   - `gufo bench` AR: `pp2048` **549.0 tok/s** (520.4 immediately post-build), `tg128` **19.60 tok/s**; MTP `tg128` **58.13 tok/s**.
   - `glm53_decode_probe` real markdown: `t2048` **540.2 tok/s** (was 489.4), `t8k` **511.1 tok/s** at `chunk=2048` / **521.4 tok/s** at `chunk=4096` (was 470.3).
+
+
+## E10: Streamed experts (`UD-Q3_K_XL`), routed FP16 Q6_K and IQ4_XS pairs
+
+1. **Expert store (`runtime/glm53_model.cpp`, `runtime/glm53_decode.cpp`)**:
+   - `LoadOptions::stream_experts` leaves the trunk's routed experts
+     (`blk.3`–`blk.44`, 42 layers × 288) out of the upload and declares them
+     to `<gufo/ext/experimental/expert_stream.hpp>`: three pieces per expert
+     (gate, up, down) at their offsets in the shard files, table width 288,
+     256-byte read margin (the FP16 routed kernel reads whole words past a
+     210-byte Q6_K block). The MTP layer's experts (3.2 GiB) stay resident.
+   - `Decoder::Ffn` calls `Store::Prepare` after `glm53_moe_route` and passes
+     the per-piece tables to the expert GEMVs (single and grouped) and the
+     routed FP16 kernel. MMQ fallbacks take no tables and fail on a streamed
+     layer instead of reading a null base. The n == 1 HIP graph is off while
+     streaming (Prepare runs on the host between layers).
+   - Runner: `--stream-experts`, `--expert-cache-bytes`, and a
+     `TextRunnerExpertCacheClaim` (2 GiB headroom, one full-context
+     checkpoint as the prompt cache's share per session), so Gufo sizes the
+     cache after the sessions. `GLM53_EXPERT_TRACE` writes a routing trace.
+     `glm53_decode_probe --stream-experts [--expert-cache-bytes N]`.
+2. **Routed FP16 kernel (`glm53_routed_f16.hip.cpp`)**: `Format<14>` (Q6_K)
+   for down projections (`blk.11`, `blk.12`, `blk.44` of `UD-Q3_K_XL`), and
+   IQ4_XS as a gate/up pair (`blk.11`), which fell back to MMQ before.
+   Every `UD-Q3_K_XL` trunk layer now prefills on the FP16 kernels.
+
+- **Streamed against resident (`UD-Q2_K_XL`, `t128.txt`)**: logits are
+  byte-identical at chunk 1 (single GEMV), 3 (grouped GEMV) and 128 (routed
+  FP16), with the whole model cached and with a 16 GiB cache (23.5% and
+  58.4% route hits, so most experts come from stage reads). Resident logits
+  are unchanged by the kernel change.
+- **`UD-Q3_K_XL` streamed, path agreement (`t128.txt`, KL against chunk 1)**:
+  chunk 128 mean KL **0.01357**, top-1 **92.2%** (Q2: 0.02433 / 89.1%).
+  Measured with `--dump`, whose taps switch kernels (E12); the chunk-3
+  figures first recorded here were that artifact. Not yet measured against
+  the FP64 oracle.
+- **Smoke run, not a benchmark card** (`result/bin/gufo bench -p 2048 -n 128
+  -d 0 --stream-experts`, one run per mode, cache seeded without a ranking:
+  9,597 experts, 99.4 GiB in 62.9 s, 79.7% hits in the first prefill, 99.7%
+  in decode): AR `pp2048` **303.1**, `tg128` **14.2 tok/s**; MTP `pp2048`
+  **293.1**, `tg128` **43.0 tok/s**. Resident weights 12.45 GB.
+- **Greedy AR against MTP**: one C++ prompt (160 tokens) diverged at a near
+  tie on `UD-Q3_K_XL` (` (classic` against ` - Classic`); fixed in E12.
+- **Open for P5**: a static expert ranking from routing traces, router
+  prediction and prefetch (`Store::Predict`), the MTP experts' placement,
+  `.expert-tails`, the FP64 oracle on `UD-Q3_K_XL`, and a measured card.
+
+
+## E11: Expert-cache seed from public imatrix counts
+
+GGUF imatrix files hold each routed expert's calibration token count
+(`blk.N.ffn_gate_exps.weight.counts`). Two were found for GLM-5.3 Flash:
+Unsloth's (`unsloth/GLM-5.3-Flash-GGUF`, about 820K tokens, MIT) and
+AesSedai's (`AesSedai/GLM-5.3-Flash-GGUF`, about 410K tokens, no license
+stated). No routed expert is unused; per-layer normalized routing entropy
+is 0.94–1.00, the busiest expert of a layer takes a median 4.3× (up to
+14.7×) the mean share.
+
+- In sample, seeding 79% of the experts by either file predicts 91% hits.
+  Across the two files the per-layer rankings agree weakly (median
+  Spearman 0.35): one file's ranking scores 83.6–83.9% on the other's
+  counts.
+- On our own text (`UD-Q3_K_XL` streamed, the 2,820-token markdown
+  document, chunk 2,048, 64 generated tokens, default cache of about
+  99.8 GiB, one run each), total route hits: unranked seed **82.3%**,
+  Unsloth ranking **78.4%**, both files merged **81.4%**, both merged
+  with equal slots per layer **82.0%**.
+- Decision: no built-in ranking. `tools/glm53/expert_rank.py` writes a
+  `GLM53_EXPERT_HISTOGRAM_V1` file from imatrix files; the loader seeds
+  the cache from `MODEL.gguf.expert-histogram` beside the first shard
+  when present. A ranking from our own routing traces remains open.
+
+## E12: MTP verify rows bit-identical to decode
+
+1. **Measurement**: `glm53_decode_probe --dump` installs a tap even with a
+   `--dump-regex` matching nothing, and taps switch kernels: 2-8 token
+   chunks run the chunked FP16 KDA (`glm53_kda_wmma`) instead of the fused
+   recurrence serving runs, and the mHC kernels run unfused. Every earlier
+   chunk-3 figure (E7's verify KL 0.039, E10's) measured that path, and
+   E7's AR figure (0.00034) the unfused one. `--logits-only` writes the
+   logits without a tap.
+2. **Cause**: on the tap-free path, resident `UD-Q2_K_XL` chunk 3 equals
+   chunk 1 bit for bit, but streamed `UD-Q3_K_XL` did not (mean KL 1.2e-4,
+   max 0.0046), from `blk.11`'s routed experts on. `tests/expert_gemv_test`
+   (new: grouped against single-token expert GEMVs, every expert type,
+   2-8 tokens) found only IQ4_XS as a gate/up pair differing, in about
+   1.7% of outputs: the single-token fused pass accumulates over x in
+   registers (`AccR`), the grouped pass over x in memory (`Acc`), and
+   `-ffast-math` reassociated the two differently.
+3. **Fix**: `#pragma clang fp reassociate(off)` in IQ4_XS's decode and
+   accumulation, as `Iq1Dot` already has.
+
+- `UD-Q3_K_XL` streamed: chunk 3 logits equal chunk 1 bit for bit; greedy
+  AR equals MTP on the C++ prompt of E10 and two more (192 tokens).
+- `UD-Q2_K_XL` resident AR logits change (IQ4_XS down projections), against
+  FP64 on `t128` (first 128 positions of `fp64_long`): mean KL
+  **0.00614 → 0.00604**, top-1 93.0% both.
+- The tap-free AR path is at mean KL 0.0060 against FP64, the tapped
+  (unfused) one at 0.00034: the fused serving kernels cost accuracy, still
+  to be located.
+- `gufo bench -p 512 -n 128 --speculative none`, resident Q2, two runs
+  (not ABBA): `tg128` 19.85, 19.85 tok/s (card: 19.60).

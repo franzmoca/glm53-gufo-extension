@@ -4,9 +4,14 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
+#include <gufo/ext/host_budget.hpp>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -223,6 +228,76 @@ bool QueueLayer(Queue& q, const Config& c, std::uint32_t il, LayerWeights* L) {
   return ok;
 }
 
+// Bytes the routed kernels may read past an expert's last block: the FP16
+// routed kernel loads whole 4-byte words, so a 210-byte Q6_K block reads 2
+// bytes beyond it.
+constexpr std::uint32_t kExpertReadMargin = 256;
+
+// The cache's seed: a GLM53_EXPERT_HISTOGRAM_V1 file ("block expert count"
+// lines, tools/glm53/expert_rank.py) when `histogram` parses, else none (the
+// store interleaves every expert across layers). There is no built-in
+// ranking: the public calibration imatrices' counts did not predict routing
+// on our own text (E11). Sets `source` for the store's log.
+std::vector<expert_stream::Ranked> SeedRanking(const Config& c,
+                                               const std::string& histogram,
+                                               std::string* source) {
+  std::vector<expert_stream::Ranked> ranked;
+  const std::uint32_t moe_layers = c.n_layer - c.leading_dense;
+  if (std::ifstream in(histogram); in) {
+    std::string line;
+    bool ok = std::getline(in, line) && line == "GLM53_EXPERT_HISTOGRAM_V1";
+    std::vector<bool> seen(static_cast<std::size_t>(moe_layers) * c.n_expert);
+    while (ok && std::getline(in, line)) {
+      std::istringstream row(line);
+      std::uint32_t block = 0, expert = 0;
+      std::uint64_t count = 0;
+      std::string extra;
+      ok = (row >> block >> expert >> count) && !(row >> extra) &&
+           block >= c.leading_dense && block < c.n_layer &&
+           expert < c.n_expert && count > 0;
+      if (!ok)
+        break;
+      const std::uint32_t layer = block - c.leading_dense;
+      const std::size_t index =
+          static_cast<std::size_t>(layer) * c.n_expert + expert;
+      ok = !seen[index];
+      seen[index] = true;
+      ranked.push_back({layer, expert, count});
+    }
+    if (ok) {
+      std::stable_sort(
+          ranked.begin(), ranked.end(),
+          [](const auto& a, const auto& b) { return a.count > b.count; });
+      *source = histogram;
+      return ranked;
+    }
+    std::fprintf(stderr, "glm53: ignoring malformed expert histogram %s\n",
+                 histogram.c_str());
+    ranked.clear();
+  }
+  *source = "no ranking";
+  return ranked;
+}
+
+// Where tensor `t` is in the shard files: its shard's handle and the offset
+// of its data in that file (each region maps a whole shard from byte 0).
+bool TensorFile(const core::GgufReader& r, const core::GgufTensorInfo& t,
+                expert_stream::Piece* piece) {
+  const auto* data = static_cast<const std::uint8_t*>(t.data);
+  for (const auto& region : r.GetMappedRegions()) {
+    const auto* base = static_cast<const std::uint8_t*>(region.data);
+    if (region.file_descriptor == platform::kInvalidFile || data < base ||
+        data >= base + region.size ||
+        t.size_bytes > region.size - static_cast<std::size_t>(data - base)) {
+      continue;
+    }
+    piece->file = region.file_descriptor;
+    piece->offset = static_cast<std::uint64_t>(data - base);
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 Model::~Model() {
@@ -231,7 +306,8 @@ Model::~Model() {
 }
 
 std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
-                                   std::string* error) {
+                                   std::string* error,
+                                   const LoadOptions& options) {
   std::unique_ptr<Model> m(new Model());
   m->reader_ = core::GgufReader::OpenFile(gguf_path, error);
   if (m->reader_ == nullptr)
@@ -264,6 +340,66 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     return nullptr;
   }
 
+  if (options.stream_experts) {
+    // The trunk's routed experts: three pieces (gate, up, down) per expert,
+    // read from the shards, and left out of the upload.
+    const std::uint32_t moe_layers = c.n_layer - c.leading_dense;
+    expert_stream::Layout layout;
+    layout.experts = c.n_expert;
+    layout.top_k = c.n_expert_used;
+    layout.pieces = 3;
+    layout.max_batch_tokens =
+        std::max<std::uint32_t>(options.max_batch_tokens, 1);
+    layout.table_experts = c.n_expert;
+    layout.read_margin_bytes = kExpertReadMargin;
+    layout.layers.resize(moe_layers);
+    std::vector<const DeviceTensor*> streamed;
+    for (std::uint32_t l = 0; l < moe_layers; ++l) {
+      LayerWeights& L = m->layers_[c.leading_dense + l];
+      for (const DeviceTensor* t :
+           {&L.ffn_gate_exps, &L.ffn_up_exps, &L.ffn_down_exps}) {
+        const auto it =
+            std::find_if(q.list().begin(), q.list().end(),
+                         [&](const Pending& u) { return u.dst == t; });
+        expert_stream::Piece piece;
+        if (it == q.list().end() || t->bytes % c.n_expert != 0 ||
+            !TensorFile(r, *it->info, &piece)) {
+          if (error) {
+            *error = "glm53: cannot stream the experts of blk." +
+                     std::to_string(c.leading_dense + l);
+          }
+          return nullptr;
+        }
+        piece.bytes = t->bytes / c.n_expert;
+        layout.layers[l].push_back(piece);
+        streamed.push_back(t);
+      }
+    }
+    auto& list = q.list();
+    list.erase(std::remove_if(list.begin(), list.end(),
+                              [&](const Pending& u) {
+                                return std::find(streamed.begin(),
+                                                 streamed.end(),
+                                                 u.dst) != streamed.end();
+                              }),
+               list.end());
+    expert_stream::Policy policy;
+    policy.cache_limit_bytes = options.expert_cache_bytes;
+    policy.ranking = SeedRanking(c, gguf_path.string() + ".expert-histogram",
+                                 &policy.ranking_source);
+    if (const char* path = std::getenv("GLM53_EXPERT_TRACE");
+        path != nullptr && *path != '\0') {
+      policy.trace_path = path;
+    }
+    policy.log_tag = "glm53";
+    m->expert_store_ = expert_stream::Store::Create(layout, policy);
+    if (m->expert_store_ == nullptr) {
+      if (error)
+        *error = "glm53: cannot create the streamed expert store";
+      return nullptr;
+    }
+  }
+
   std::uint64_t total = 0;
   for (const auto& u : q.list())
     total += u.info->size_bytes;
@@ -292,6 +428,15 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     return nullptr;
   m->weight_bytes_ = total;
   return m;
+}
+
+bool Model::FitExpertCache(std::uint64_t headroom_bytes) {
+  if (expert_store_ == nullptr)
+    return true;
+  const std::uint64_t available = ext::HostAvailableBytes();
+  const std::uint64_t cached = expert_store_->GetStats().cache_bytes;
+  return expert_store_->Fit(
+      cached + (available > headroom_bytes ? available - headroom_bytes : 0));
 }
 
 void Model::Embed(std::int32_t id, float* out) const {

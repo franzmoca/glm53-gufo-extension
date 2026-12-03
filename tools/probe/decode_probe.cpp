@@ -4,12 +4,20 @@
 //   glm53_decode_probe MODEL.gguf "prompt" [--generate N] [--tap]
 //                      [--chunk N] [--context N]
 //                      [--tokens FILE] [--dump DIR [--dump-regex RE]]
+//                      [--logits-only]
+//                      [--stream-experts [--expert-cache-bytes N]]
+//
+// --stream-experts streams the trunk's routed experts through Gufo's expert
+// store, its cache sized to the available memory less 4 GiB (or N bytes).
 //
 // --tokens reads the prompt ids (one per line) instead of encoding PROMPT.
 // --dump writes every tap as DIR/<name>-<layer>.bin and the logits of every
 // prompt position as DIR/logits.bin, in tools/oracle/llama_dump.cpp's form
 // (compare with tools/oracle/compare_dump.py). --dump-regex limits the taps
 // written to the keys matching RE (the logits are always written).
+// --logits-only writes only the logits and installs no tap: a tap switches
+// some kernels (2-8 token chunks run the chunked FP16 KDA instead of the
+// fused recurrence), so only this measures the path serving runs.
 //
 // --tap prints every named intermediate as "name-layer sum first3 last3"
 // over all prompt tokens, in llama-eval-callback's form, for comparison
@@ -50,9 +58,11 @@ int main(int argc, char** argv) {
   int chunk = 1;
   int context = 4096;
   bool tap = false;
+  bool logits_only = false;
   const char* tokens_file = nullptr;
   std::string dump_dir;
   std::regex dump_regex(".*");
+  gufo::models::glm53::LoadOptions load_options;
   for (int i = 3; i < argc; ++i) {
     if (std::strcmp(argv[i], "--generate") == 0 && i + 1 < argc) {
       generate = std::atoi(argv[++i]);
@@ -68,12 +78,20 @@ int main(int argc, char** argv) {
       dump_dir = argv[++i];
     } else if (std::strcmp(argv[i], "--dump-regex") == 0 && i + 1 < argc) {
       dump_regex = std::regex(argv[++i]);
+    } else if (std::strcmp(argv[i], "--logits-only") == 0) {
+      logits_only = true;
+    } else if (std::strcmp(argv[i], "--stream-experts") == 0) {
+      load_options.stream_experts = true;
+    } else if (std::strcmp(argv[i], "--expert-cache-bytes") == 0 &&
+               i + 1 < argc) {
+      load_options.expert_cache_bytes = std::strtoull(argv[++i], nullptr, 10);
     }
   }
   using gufo::models::glm53::Decoder;
   using gufo::models::glm53::Model;
   std::string error;
-  auto model = Model::Load(argv[1], &error);
+  load_options.max_batch_tokens = static_cast<std::uint32_t>(chunk);
+  auto model = Model::Load(argv[1], &error, load_options);
   if (!model) {
     std::fprintf(stderr, "load failed: %s\n", error.c_str());
     return 1;
@@ -82,6 +100,11 @@ int main(int argc, char** argv) {
                              &error, static_cast<std::uint32_t>(chunk));
   if (!dec) {
     std::fprintf(stderr, "decoder failed: %s\n", error.c_str());
+    return 1;
+  }
+  // The cache fills once the decoder's buffers exist, as serving does.
+  if (!model->FitExpertCache(std::uint64_t{4} << 30)) {
+    std::fprintf(stderr, "cannot fill the streamed expert cache\n");
     return 1;
   }
   std::vector<std::int32_t> prompt;
@@ -109,7 +132,7 @@ int main(int argc, char** argv) {
       it->second = std::fopen((dump_dir + "/" + key + ".bin").c_str(), "wb");
     return it->second;
   };
-  if (tap || !dump_dir.empty()) {
+  if (tap || (!dump_dir.empty() && !logits_only)) {
     dec->set_tap([&](const char* name, int layer, const float* p,
                      std::size_t n) {
       std::string key = name;
@@ -214,5 +237,7 @@ int main(int argc, char** argv) {
       "(%.2f tok/s)\n",
       prompt.size(), prefill, prompt.size() / prefill, generate, gen,
       generate / gen);
+  if (auto* store = model->expert_store())
+    store->Log();
   return 0;
 }

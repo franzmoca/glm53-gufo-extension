@@ -185,7 +185,15 @@ private:
                int groups);
   bool BoundRoutedGrid();
   bool RoutedF16Pair(const LayerWeights& L) const;
-  bool RoutedF16(const LayerWeights& L);
+  struct ExpertWeights {
+    const void *gate, *up, *down;
+    const void* const* gate_table;
+    const void* const* up_table;
+    const void* const* down_table;
+  };
+  static ExpertWeights Experts(const LayerWeights& L,
+                               const void* const* tables);
+  bool RoutedF16(const LayerWeights& L, const void* const* tables);
   bool Routed(const DeviceTensor& w, const float* x, const std::int32_t* ids,
               float* y, int M, int K, int tokens, int used);
   bool HcPre(const DeviceTensor& fn, const DeviceTensor& scale,

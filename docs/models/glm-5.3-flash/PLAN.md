@@ -1,6 +1,7 @@
 # GLM-5.3 Flash as a Gufo extension: plan
 
-Status: planning (2026-12-02). No code yet.
+Status: P0–P4 done on resident `UD-Q2_K_XL`; P5 (streamed `UD-Q3_K_XL`)
+works end to end, without a ranking or prefetch yet (E10).
 
 ## Goal
 

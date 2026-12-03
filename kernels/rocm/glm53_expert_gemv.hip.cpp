@@ -723,6 +723,10 @@ struct Format<23> {
   static __device__ __forceinline__ Decoded Decode(const Raw& a, int t,
                                                    const uint32_t*,
                                                    const Iq2Tab&) {
+    /* Fixed order under -ffast-math, as Iq1Dot: the fused gate/up pass
+     * (register x) and the grouped pass (x from memory) must agree bit for
+     * bit, or MTP verify and decode diverge. */
+#pragma clang fp reassociate(off)
     Decoded r;
     const float d = HalfBits(a.hdr0);
     const uint32_t sh = a.hdr0 >> 16;
@@ -748,6 +752,7 @@ struct Format<23> {
                                                const float (&xr)[32],
                                                const uint32_t* g,
                                                const Iq2Tab& tab) {
+#pragma clang fp reassociate(off)
     const Decoded r = Decode(a, t, g, tab);
     if constexpr (kReg)
       return acc + AccumulateR(0.0f, r.w, xr);

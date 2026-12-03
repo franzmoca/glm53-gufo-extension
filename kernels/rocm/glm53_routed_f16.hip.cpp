@@ -448,6 +448,61 @@ struct Format<23> {
   }
 };
 
+/* Q6_K (210 bytes, 2-byte aligned): ql[128], qh[64], scales[16], d. */
+template <>
+struct Format<14> {
+  static constexpr int kBytes = 210, kWords = 53;
+  static constexpr bool kAligned = false;
+  static constexpr bool kShareActivations = false;
+  struct Tables {
+    uint32_t unused;
+  };
+  static __device__ void fill(Tables&, int) {}
+  struct Sub {
+    uint32_t ql[8], qh[8], affine[2];
+    int q_shift, h_shift;
+  };
+  static __device__ __forceinline__ Sub sub(const Raw<kWords>& b, int ib) {
+    const float d = half_bits(b.w[52]);
+    const int n = ib / 4, q = ib % 4;
+    Sub s;
+    s.q_shift = 4 * (q >> 1);
+    s.h_shift = 2 * q;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      s.ql[i] = b.w[16 * n + 8 * (q & 1) + i];
+      s.qh[i] = b.w[32 + 8 * n + i];
+    }
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const int idx = 8 * n + 2 * q + p;
+      const int8_t sc = static_cast<int8_t>((b.w[48 + idx / 4] >> (8 * (idx % 4))) & 0xffu);
+      const float scf = d * static_cast<float>(sc);
+      s.affine[p] = pack_half2(scf, -32.0f * scf);
+    }
+    return s;
+  }
+  static __device__ __forceinline__ void decode(const Sub& s, int l, const Tables&, uint32_t* out) {
+    constexpr uint32_t kHalfMagic = 0x64646464u;
+    const uint32_t ql0 = l == 0 ? s.ql[0] : l == 1 ? s.ql[2] : l == 2 ? s.ql[4] : s.ql[6];
+    const uint32_t ql1 = l == 0 ? s.ql[1] : l == 1 ? s.ql[3] : l == 2 ? s.ql[5] : s.ql[7];
+    const uint32_t qh0 = l == 0 ? s.qh[0] : l == 1 ? s.qh[2] : l == 2 ? s.qh[4] : s.qh[6];
+    const uint32_t qh1 = l == 0 ? s.qh[1] : l == 1 ? s.qh[3] : l == 2 ? s.qh[5] : s.qh[7];
+    const uint32_t b0 = ((ql0 >> s.q_shift) & 0x0f0f0f0fu) | (((qh0 >> s.h_shift) & 0x03030303u) << 4);
+    const uint32_t b1 = ((ql1 >> s.q_shift) & 0x0f0f0f0fu) | (((qh1 >> s.h_shift) & 0x03030303u) << 4);
+    const half2_t af = __builtin_bit_cast(half2_t, l < 2 ? s.affine[0] : s.affine[1]);
+    const half2_t scale = {af.x, af.x}, bias = {af.y, af.y};
+    const half2_t magic = {static_cast<_Float16>(-1024.0f), static_cast<_Float16>(-1024.0f)};
+    const uint32_t p[4] = {__builtin_amdgcn_perm(b0, kHalfMagic, 0x01050004u),
+                           __builtin_amdgcn_perm(b0, kHalfMagic, 0x03070206u),
+                           __builtin_amdgcn_perm(b1, kHalfMagic, 0x01050004u),
+                           __builtin_amdgcn_perm(b1, kHalfMagic, 0x03070206u)};
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      out[i] = __builtin_bit_cast(uint32_t, (__builtin_bit_cast(half2_t, p[i]) + magic) * scale + bias);
+  }
+};
+
 /* Lane L's word from lane L ^ 16, without the destination's old value
  * (fetch-inactive and bound-control set; every lane is active here), so no
  * register is copied for it before each permute. */
@@ -683,8 +738,8 @@ void launch_routed(const uint8_t* w, const uint8_t* w_up, const uint8_t* const* 
                    const int32_t* rows, const int32_t* bounds, const int32_t* tiles, uint32_t n_tiles,
                    const float* route_w, float limit, void* y, int y_half, uint32_t m, uint32_t k,
                    hipStream_t stream) {
-  /* Q2_K and IQ4_XS serve down projections only: no pair kernels. */
-  if constexpr (kType == 10 || kType == 23)
+  /* Q2_K and Q6_K serve down projections only: no pair kernels. */
+  if constexpr (kType == 10 || kType == 14)
     routed_f16_kernel<kType, false, false><<<dim3((m + 255) / 256, n_tiles), 256, 0, stream>>>(
         w, nullptr, w_table, w_up_table, expert_bytes, x, x_div, rows, bounds, tiles, nullptr, 0.0f, y, m, k);
   else if (w_up && y_half)
@@ -741,8 +796,12 @@ extern "C" int glm53_routed_f16(int type, const void* w, const void* w_up, uint6
     launch_routed<10>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds, tiles, n_tiles, route_w, limit, y, y_half,
                       m, k, stream);
     break;
-  case 23:
+  case 14:
     if (b) return 1;
+    launch_routed<14>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds, tiles, n_tiles, route_w, limit, y, y_half,
+                      m, k, stream);
+    break;
+  case 23:
     launch_routed<23>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds, tiles, n_tiles, route_w, limit, y, y_half,
                       m, k, stream);
     break;

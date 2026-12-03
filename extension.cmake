@@ -202,6 +202,8 @@ _glm53flash_test(kda_chunk "hip;gpu;gfx1151"
   LINK_LIBRARIES gufo_glm53flash_hip gufo_ext_core gufo_ext_hip)
 _glm53flash_test(mla_wmma "hip;gpu;gfx1151"
   LINK_LIBRARIES gufo_glm53flash_hip gufo_ext_core gufo_ext_hip)
+_glm53flash_test(expert_gemv "hip;gpu;gfx1151"
+  LINK_LIBRARIES gufo_glm53flash_hip gufo_ext_core gufo_ext_hip)
 _glm53flash_test(mmvq_typed "hip;gpu;gfx1151"
   LINK_LIBRARIES gufo_glm53flash_hip gufo_glm53flash_mmq gufo_ext_core
     gufo_ext_hip)

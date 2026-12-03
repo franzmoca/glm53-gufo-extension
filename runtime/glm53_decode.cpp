@@ -234,6 +234,10 @@ std::unique_ptr<Decoder> Decoder::Create(
   if (const char* env = std::getenv("GLM53_NO_GRAPH")) {
     d->use_graph_ = (env[0] == '0' && env[1] == '\0');
   }
+  // Streamed experts are prepared on the host between layers, which a
+  // captured graph cannot do.
+  if (model.expert_store() != nullptr)
+    d->use_graph_ = false;
   d->d_pos_ = reinterpret_cast<std::uint32_t*>(d->Alloc(1));
   if (shared_scratch) {
     d->scratch_ = std::move(shared_scratch);
@@ -478,12 +482,33 @@ bool Decoder::RoutedF16Pair(const LayerWeights& L) const {
          model_.config().d_model % 256 == 0;
 }
 
+// A layer's routed expert bases: the resident tensors, or with `tables` the
+// streamed layer's per-piece device tables (gate, up, down). Kernels given a
+// table read every expert through it; the bases then only mark the gate/up
+// pair as present and are never dereferenced.
+Decoder::ExpertWeights Decoder::Experts(const LayerWeights& L,
+                                        const void* const* tables) {
+  if (tables == nullptr) {
+    return {L.ffn_gate_exps.ptr,
+            L.ffn_up_exps.ptr,
+            L.ffn_down_exps.ptr,
+            nullptr,
+            nullptr,
+            nullptr};
+  }
+  const auto table = [](const void* t) {
+    return static_cast<const void* const*>(t);
+  };
+  return {tables[0],        tables[1],        tables[2],
+          table(tables[0]), table(tables[1]), table(tables[2])};
+}
+
 // Routed experts of a chunk on the FP16 matrix cores: the device-side plan
 // groups the slots by expert, the gate/up pair writes
 // route_w * silu(min(gate, clamp)) * clamp(up), and the down projection runs
 // on those rows (FP16 kernel when it takes the type, else MMQ). y_ receives
 // the weighted rows.
-bool Decoder::RoutedF16(const LayerWeights& L) {
+bool Decoder::RoutedF16(const LayerWeights& L, const void* const* tables) {
   const Config& c = model_.config();
   const std::uint32_t k = c.n_expert_used;
   const std::uint32_t dm = c.d_model;
@@ -494,20 +519,24 @@ bool Decoder::RoutedF16(const LayerWeights& L) {
   const std::uint64_t down_bytes = L.ffn_down_exps.bytes / c.n_expert;
   const bool down_f16 =
       glm53_routed_f16_single_type(L.ffn_down_exps.type) && fe % 256 == 0;
+  if (tables != nullptr && !down_f16) {
+    failed_ = true;  // MMQ reads resident experts only
+    return false;
+  }
+  const ExpertWeights e = Experts(L, tables);
   bool ok =
       glm53_routed_plan_device(ids_, slots, c.n_expert, plan_rows_,
                                plan_bounds_, plan_tiles_, stream_) == 0 &&
       glm53_routed_f16(
-          L.ffn_gate_exps.type, L.ffn_gate_exps.ptr, L.ffn_up_exps.ptr,
-          gate_bytes, x_half_, k, plan_rows_, plan_bounds_, plan_tiles_, cap,
-          weights_, L.clamp_exp,
+          L.ffn_gate_exps.type, e.gate, e.up, gate_bytes, x_half_, k,
+          plan_rows_, plan_bounds_, plan_tiles_, cap, weights_, L.clamp_exp,
           down_f16 ? static_cast<void*>(mid_half_) : static_cast<void*>(act_),
-          down_f16 ? 1 : 0, fe, dm, nullptr, nullptr, stream_) == 0;
+          down_f16 ? 1 : 0, fe, dm, e.gate_table, e.up_table, stream_) == 0;
   if (down_f16) {
-    ok = ok && glm53_routed_f16(L.ffn_down_exps.type, L.ffn_down_exps.ptr,
-                                nullptr, down_bytes, mid_half_, 1, plan_rows_,
-                                plan_bounds_, plan_tiles_, cap, nullptr, 0.0F,
-                                y_, 0, dm, fe, nullptr, nullptr, stream_) == 0;
+    ok = ok && glm53_routed_f16(
+                   L.ffn_down_exps.type, e.down, nullptr, down_bytes, mid_half_,
+                   1, plan_rows_, plan_bounds_, plan_tiles_, cap, nullptr, 0.0F,
+                   y_, 0, dm, fe, e.down_table, nullptr, stream_) == 0;
   } else {
     ok = ok && BoundRoutedGrid() &&
          Routed(L.ffn_down_exps, act_, ids_, y_, static_cast<int>(dm),
@@ -896,10 +925,21 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
        glm53_moe_route(router_, F32(L.exp_probs_b), ids_, weights_, c.n_expert,
                        k, c.expert_weights_norm ? 1 : 0, c.expert_weights_scale,
                        n_, stream_) == 0;
+  // A streamed layer's experts: the store reads the routed misses into its
+  // cache and returns the layer's per-piece tables, ordered on stream_.
+  const void* tables_store[3] = {};
+  const void* const* tables = nullptr;
+  if (const int el = model_.expert_layer(il); ok && el >= 0) {
+    ok = model_.expert_store()->Prepare(static_cast<std::uint32_t>(el), ids_,
+                                        n_, tables_store, nullptr, nullptr,
+                                        nullptr, stream_);
+    tables = tables_store;
+  }
+  const ExpertWeights e = Experts(L, tables);
   // The y_ rows' weights for the combine: fused gate/up kernels apply them.
   const float* combine_w = weights_;
   if (ok && n_ > kVerifyMax && RoutedF16Pair(L)) {
-    ok = RoutedF16(L);
+    ok = RoutedF16(L, tables);
     combine_w = ones_;
   } else if (ok && n_ <= kVerifyMax &&
              L.ffn_gate_exps.type == L.ffn_up_exps.type &&
@@ -910,30 +950,31 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
     const std::uint64_t down_bytes = L.ffn_down_exps.bytes / c.n_expert;
     const bool down_gemv =
         GemvExpertType(L.ffn_down_exps.type) && c.d_ff_exp % 256 == 0;
+    ok = ok && (down_gemv || tables == nullptr);
     if (n_ == 1) {
-      ok = glm53_gemv_experts_swiglu(
-               L.ffn_gate_exps.type, L.ffn_gate_exps.ptr, L.ffn_up_exps.ptr,
-               gate_bytes, ids_, slots, xn_, dm, k, weights_, L.clamp_exp, act_,
-               c.d_ff_exp, dm, nullptr, nullptr, 1, stream_) == 0;
+      ok = ok && glm53_gemv_experts_swiglu(
+                     L.ffn_gate_exps.type, e.gate, e.up, gate_bytes, ids_,
+                     slots, xn_, dm, k, weights_, L.clamp_exp, act_, c.d_ff_exp,
+                     dm, e.gate_table, e.up_table, 1, stream_) == 0;
       if (ok && down_gemv) {
-        ok = glm53_gemv_experts(L.ffn_down_exps.type, L.ffn_down_exps.ptr,
-                                down_bytes, ids_, slots, act_, c.d_ff_exp, 1,
-                                y_, dm, c.d_ff_exp, nullptr, 1, stream_) == 0;
+        ok = glm53_gemv_experts(L.ffn_down_exps.type, e.down, down_bytes, ids_,
+                                slots, act_, c.d_ff_exp, 1, y_, dm, c.d_ff_exp,
+                                e.down_table, 1, stream_) == 0;
       } else if (ok) {
         ok = Routed(L.ffn_down_exps, act_, ids_, y_, idm, fe,
                     static_cast<int>(slots), 1);
       }
     } else {
-      ok = glm53_expert_plan(ids_, slots, expert_plan_, stream_) == 0 &&
+      ok = ok && glm53_expert_plan(ids_, slots, expert_plan_, stream_) == 0 &&
            glm53_gemv_experts_grouped(
-               L.ffn_gate_exps.type, L.ffn_gate_exps.ptr, L.ffn_up_exps.ptr,
-               weights_, L.clamp_exp, gate_bytes, expert_plan_, slots, n_, xn_,
-               dm, k, act_, c.d_ff_exp, dm, nullptr, nullptr, 1, stream_) == 0;
+               L.ffn_gate_exps.type, e.gate, e.up, weights_, L.clamp_exp,
+               gate_bytes, expert_plan_, slots, n_, xn_, dm, k, act_,
+               c.d_ff_exp, dm, e.gate_table, e.up_table, 1, stream_) == 0;
       if (ok && down_gemv) {
         ok = glm53_gemv_experts_grouped(
-                 L.ffn_down_exps.type, L.ffn_down_exps.ptr, nullptr, nullptr,
-                 0.0F, down_bytes, expert_plan_, slots, n_, act_, c.d_ff_exp, 1,
-                 y_, dm, c.d_ff_exp, nullptr, nullptr, 1, stream_) == 0;
+                 L.ffn_down_exps.type, e.down, nullptr, nullptr, 0.0F,
+                 down_bytes, expert_plan_, slots, n_, act_, c.d_ff_exp, 1, y_,
+                 dm, c.d_ff_exp, e.down_table, nullptr, 1, stream_) == 0;
       } else if (ok) {
         ok = Routed(L.ffn_down_exps, act_, ids_, y_, idm, fe,
                     static_cast<int>(slots), 1);
@@ -941,7 +982,8 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
     }
     combine_w = ones_;
   } else {
-    ok = ok && (n_ <= kVerifyMax || BoundRoutedGrid()) &&
+    // MMQ reads resident experts only.
+    ok = ok && tables == nullptr && (n_ <= kVerifyMax || BoundRoutedGrid()) &&
          Routed(L.ffn_gate_exps, xn_, ids_, gate_, fe, idm, n, ik) &&
          Routed(L.ffn_up_exps, xn_, ids_, up_, fe, idm, n, ik) &&
          glm53_swiglu(gate_, up_, act_, k * fe * n_, L.clamp_exp, stream_) ==
@@ -998,6 +1040,9 @@ bool Decoder::RunTrunkDeviceX(std::uint32_t n, bool save_snaps) {
   const std::uint32_t dm = c.d_model;
   n_ = n;
   save_snaps_ = save_snaps;
+  // A forward that failed part way left the store expecting a later layer.
+  if (auto* store = model_.expert_store())
+    store->Expect(0);
   bool ok = glm53_hc_init(x_, h_, dm, n_, stream_) == 0;
   Emit("inp_embd", -1, x_, dm);
   bool flat_ready = false;

@@ -1,13 +1,16 @@
 #ifndef GLM53FLASH_RUNTIME_GLM53_MODEL_HPP_
 #define GLM53FLASH_RUNTIME_GLM53_MODEL_HPP_
 
-// Multi-shard GGUF loader for GLM-5.3 Flash (`glm5-next`) with every weight
-// resident on the GPU. Weight types are ggml type codes, which the vendored
-// matvecs dispatch on.
+// Multi-shard GGUF loader for GLM-5.3 Flash (`glm5-next`). Every weight is
+// resident on the GPU, except, with LoadOptions::stream_experts, the trunk's
+// routed experts: Gufo's experimental expert store reads those from the shard
+// files into a bounded cache. Weight types are ggml type codes, which the
+// vendored matvecs dispatch on.
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <gufo/ext/experimental/expert_stream.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <memory>
 #include <string>
@@ -69,7 +72,7 @@ struct Config {
 };
 
 struct DeviceTensor {
-  void* ptr = nullptr;
+  void* ptr = nullptr;  // null for streamed expert tensors
   int type = -1;  // ggml type code
   std::size_t bytes = 0;
   std::vector<std::uint64_t> dims;
@@ -113,6 +116,16 @@ struct LayerWeights {
   DeviceTensor eh_proj, enorm, hnorm, shared_head_norm;
 };
 
+struct LoadOptions {
+  /// Streams the trunk's routed experts (blk.3 to blk.44) instead of
+  /// uploading them; the MTP layer's experts stay resident.
+  bool stream_experts = false;
+  /// Bounds the streamed expert cache when nonzero.
+  std::uint64_t expert_cache_bytes = 0;
+  /// Most tokens one forward routes at once (the decoder's max_chunk).
+  std::uint32_t max_batch_tokens = 4096;
+};
+
 class Model {
 public:
   ~Model();
@@ -121,7 +134,8 @@ public:
 
   /// `gguf_path` is the first shard; the others are found beside it.
   static std::unique_ptr<Model> Load(const std::filesystem::path& gguf_path,
-                                     std::string* error);
+                                     std::string* error,
+                                     const LoadOptions& options = {});
 
   [[nodiscard]] const Config& config() const noexcept { return config_; }
   [[nodiscard]] const Tokenizer& tokenizer() const noexcept {
@@ -142,6 +156,23 @@ public:
   }
   [[nodiscard]] const DeviceTensor& output() const noexcept { return output_; }
 
+  /// The streamed expert store; null when every expert is resident.
+  [[nodiscard]] expert_stream::Store* expert_store() const noexcept {
+    return expert_store_.get();
+  }
+  /// The store layer of trunk block `il`, or -1 when its experts are
+  /// resident (dense blocks, the MTP block, resident builds).
+  [[nodiscard]] int expert_layer(int il) const noexcept {
+    return expert_store_ && il >= static_cast<int>(config_.leading_dense) &&
+                   il < static_cast<int>(config_.n_layer)
+               ? il - static_cast<int>(config_.leading_dense)
+               : -1;
+  }
+  /// Sizes the streamed expert cache to the host's available memory less
+  /// `headroom_bytes`, for tools that run without the server's claim. True
+  /// without streaming.
+  bool FitExpertCache(std::uint64_t headroom_bytes);
+
   /// Dequantizes token `id`'s embedding row on the host (the table stays in
   /// the mapped GGUF).
   void Embed(std::int32_t id, float* out) const;
@@ -159,6 +190,8 @@ private:
   LayerWeights mtp_;
   std::uint64_t weight_bytes_ = 0;
   std::vector<void*> owned_;
+  // Reads through reader_'s shard handles, so it is destroyed first.
+  std::unique_ptr<expert_stream::Store> expert_store_;
 };
 
 }  // namespace gufo::models::glm53

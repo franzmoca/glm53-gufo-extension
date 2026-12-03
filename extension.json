@@ -43,6 +43,32 @@
         "glm53"
       ],
       "help": "Most tokens embedded MTP (blk.45) drafts per step, 1 to 7 (default 2)"
+    },
+    {
+      "name": "--stream-experts",
+      "type": "boolean",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "glm53"
+      ],
+      "help": "Keep dense weights resident and stream the trunk's routed experts from the SSD through a bounded cache"
+    },
+    {
+      "name": "--expert-cache-bytes",
+      "type": "integer",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "glm53"
+      ],
+      "help": "With --stream-experts: streamed expert cache bytes (default: what the sessions leave)"
     }
   ],
   "targets": {
@@ -58,6 +84,13 @@
     "glm53flash_chat_template_test": {
       "requires": [
         "testing"
+      ],
+      "role": "test"
+    },
+    "glm53flash_expert_gemv_test": {
+      "requires": [
+        "testing",
+        "hip"
       ],
       "role": "test"
     },
