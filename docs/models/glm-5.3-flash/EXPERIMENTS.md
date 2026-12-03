@@ -644,3 +644,8 @@ kernels are unchanged: logits bit-identical (`UD-Q2_K_XL`, 512 tokens in
 
 Larger slices instead (4,096): prefill 371.2 -> 374.7 tok/s, but 1.8 GiB
 less cache and decode 11.81 -> 11.45 tok/s; slices stay at 2,048.
+
+The attention's mHC pre-mix ([16384 -> 24] Q8 over FP32 streams, 16
+workgroups per 2,048-token slice) run once over the whole sliced pass
+instead of per slice: logits bit-identical, prefill 374.4 against 375.0
+tok/s over 5 ABBA arms each, no measurable change; not kept.
