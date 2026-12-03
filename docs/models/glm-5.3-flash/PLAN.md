@@ -1,7 +1,8 @@
 # GLM-5.3 Flash as a Gufo extension: plan
 
 Status: P0–P4 done on resident `UD-Q2_K_XL`; P5 (streamed `UD-Q3_K_XL`)
-works end to end, without a ranking or prefetch yet (E10).
+works end to end (E10), with router-predicted prefetch for prompt batches
+(E14) and no cache ranking (E11).
 
 ## Goal
 
@@ -219,6 +220,9 @@ decode path; `gufo prompt` produces coherent chat.
 - An expert trace (`GLM53_EXPERT_TRACE`) for Gufo's
   `tools/expert_stream/{prefetch,evict}_sim.py`, and a static ranking from
   routing traces of the agent and chat workloads, to seed the cache.
+- Router prediction: the next layer's router on this layer's FFN input
+  feeds the store's background reads. Done for prompt batches; decode and
+  verify do not predict (E14).
 - Decide where the MTP layer's experts live (3.2 GiB resident against
   streamed) from the measured acceptance.
 - Optional: `.expert-tails` on the second NVMe, as ds41's

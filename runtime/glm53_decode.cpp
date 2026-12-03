@@ -166,6 +166,13 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
 }
 
 Decoder::~Decoder() {
+  if (pred_pinned_ != nullptr) {
+    // The store's thread may still read the pinned ids and wait on events.
+    model_.expert_store()->PredictFlush();
+    (void)hipHostFree(pred_pinned_);
+  }
+  for (hipEvent_t event : pred_events_)
+    (void)hipEventDestroy(event);
   if (decode_graph_exec_ != nullptr)
     (void)hipGraphExecDestroy(decode_graph_exec_);
   for (void* p : owned_)
@@ -238,6 +245,25 @@ std::unique_ptr<Decoder> Decoder::Create(
   // captured graph cannot do.
   if (model.expert_store() != nullptr)
     d->use_graph_ = false;
+  if (auto* store = model.expert_store();
+      store != nullptr && !store->Tracing() &&
+      std::getenv("GLM53_NO_PREDICT") == nullptr) {
+    const std::size_t rows =
+        static_cast<std::size_t>(d->max_chunk_) * c.n_expert_used;
+    const std::uint32_t layers = c.n_layer - c.leading_dense;
+    d->pred_ids_ = reinterpret_cast<std::int32_t*>(d->Alloc(rows));
+    d->pred_w_ = d->Alloc(rows);
+    bool ok = d->pred_ids_ != nullptr && d->pred_w_ != nullptr &&
+              hipHostMalloc(reinterpret_cast<void**>(&d->pred_pinned_),
+                            layers * rows * sizeof(std::int32_t)) == hipSuccess;
+    for (std::uint32_t l = 0; ok && l < layers; ++l) {
+      hipEvent_t event = nullptr;
+      ok = hipEventCreateWithFlags(&event, hipEventDisableTiming) == hipSuccess;
+      if (ok)
+        d->pred_events_.push_back(event);
+    }
+    d->predict_ = ok;  // without its buffers the cache only reads on demand
+  }
   d->d_pos_ = reinterpret_cast<std::uint32_t*>(d->Alloc(1));
   if (shared_scratch) {
     d->scratch_ = std::move(shared_scratch);
@@ -855,6 +881,56 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
   return ok;
 }
 
+// Batches of at least this many tokens send wide (prompt-scale)
+// predictions, which only batches as large adopt (Policy::sweep_tokens).
+constexpr std::uint32_t kPrefillPredictTokens = 1024;
+// Batches up to this size (decode, MTP verify) never predict.
+constexpr std::uint32_t kSmallPredictTokens = 16;
+
+// Routes block il on xn_ (another block's FFN input: a stale prediction) and
+// records it with the store. A wrong prediction costs background reads,
+// never results.
+void Decoder::PredictLayer(int il) {
+  const int el = model_.expert_layer(il);
+  if (el < 0)
+    return;
+  const Config& c = model_.config();
+  const LayerWeights& L = model_.layers()[static_cast<std::size_t>(il)];
+  const std::size_t rows = static_cast<std::size_t>(n_) * c.n_expert_used;
+  std::int32_t* host = pred_pinned_ + static_cast<std::size_t>(el) *
+                                          max_chunk_ * c.n_expert_used;
+  const auto event = pred_events_[static_cast<std::size_t>(el)];
+  if (!Matvec(L.ffn_gate_inp, xn_, router_) ||
+      glm53_moe_route(router_, F32(L.exp_probs_b), pred_ids_, pred_w_,
+                      c.n_expert, c.n_expert_used,
+                      c.expert_weights_norm ? 1 : 0, c.expert_weights_scale, n_,
+                      stream_) != 0 ||
+      hipMemcpyAsync(host, pred_ids_, rows * sizeof(std::int32_t),
+                     hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+      hipEventRecord(event, stream_) != hipSuccess) {
+    predict_ = false;
+    return;
+  }
+  (void)model_.expert_store()->Predict(static_cast<std::uint32_t>(el), event,
+                                       host, static_cast<std::uint32_t>(rows),
+                                       n_ >= kPrefillPredictTokens);
+}
+
+// From block il's read overlap: predicts block il + 1 for prompt batches,
+// once a layer of the forward waited on reads (a cache that holds every
+// routed expert never pays for the extra router). Decode and verify batches
+// never predict: the GPU work a prediction can hide behind is about 24 ms
+// per token against 54 ms of reads, and the mispredicted experts added 32%
+// more reads (UD-Q3_K_XL, 48 GiB cache: decode 5.39 -> 5.12 tok/s, E14).
+void Decoder::PredictNext(int il, bool misses_now) {
+  pass_missed_ = pass_missed_ || misses_now;
+  if (!predict_ || n_ <= kSmallPredictTokens || !pass_missed_ ||
+      il + 1 >= static_cast<int>(model_.config().n_layer)) {
+    return;
+  }
+  PredictLayer(il + 1);
+}
+
 bool Decoder::Ffn(const LayerWeights& L, int il) {
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
@@ -868,6 +944,13 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
     return false;
   }
   if (L.is_dense_ffn) {
+    // A prompt batch's first MoE block has no streamed block before it:
+    // route it on the last dense block's FFN input, so its reads overlap
+    // that block and the next attention.
+    if (predict_ && n_ >= kPrefillPredictTokens &&
+        il + 1 == static_cast<int>(c.leading_dense)) {
+      PredictLayer(il + 1);
+    }
     const std::uint32_t ff = c.d_ff;
     const bool fused_dense = n_ <= kVerifyMax &&
                              L.ffn_gate.type == L.ffn_up.type &&
@@ -930,8 +1013,19 @@ bool Decoder::Ffn(const LayerWeights& L, int il) {
   const void* tables_store[3] = {};
   const void* const* tables = nullptr;
   if (const int el = model_.expert_layer(il); ok && el >= 0) {
+    // While the store reads this layer's misses, the next layer's router
+    // predicts its experts.
+    struct Work {
+      Decoder* d;
+      int il;
+    } work{this, il};
+    const auto overlap = [](void* context, const expert_stream::Overlap* info) {
+      const auto& w = *static_cast<const Work*>(context);
+      w.d->PredictNext(w.il, info != nullptr && info->miss_rows > 0);
+      return true;
+    };
     ok = model_.expert_store()->Prepare(static_cast<std::uint32_t>(el), ids_,
-                                        n_, tables_store, nullptr, nullptr,
+                                        n_, tables_store, overlap, &work,
                                         nullptr, stream_);
     tables = tables_store;
   }
@@ -1043,6 +1137,7 @@ bool Decoder::RunTrunkDeviceX(std::uint32_t n, bool save_snaps) {
   // A forward that failed part way left the store expecting a later layer.
   if (auto* store = model_.expert_store())
     store->Expect(0);
+  pass_missed_ = false;
   bool ok = glm53_hc_init(x_, h_, dm, n_, stream_) == 0;
   Emit("inp_embd", -1, x_, dm);
   bool flat_ready = false;

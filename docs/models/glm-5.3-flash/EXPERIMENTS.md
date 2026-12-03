@@ -19,6 +19,7 @@ UD-Q2_K_XL resident.
 | E11 | Cache seed from public imatrix expert counts (Unsloth, AesSedai) | no better than an unranked seed on our text (82.3% hits unranked, 78.4–82.0% seeded) | no built-in ranking; histogram file support kept |
 | E12 | Verify rows bit-identical to decode: IQ4_XS gate/up fixed-order sums; tap-free probe logits | Q3 chunk 3 == chunk 1 bitwise, AR == MTP; Q2 AR KL vs FP64 0.00614 → 0.00604 | retained |
 | E13 | Fused KDA decode against the unfused chain, against FP64 | rounding noise, not a defect: 512 tokens mean KL 0.00668 fused, 0.00762 unfused | fused kept |
+| E14 | Router-predicted expert prefetch (streamed `UD-Q3_K_XL`, 48 GiB cache) | 512-token prefill +11%, 2,048-token batches neutral, decode -5%; found nondeterministic k-pool cell order past 2,048 tokens | prompt batches predict, decode and verify do not; cell order fixed |
 
 ## E1: MMQ partial sums from quantized activations
 
@@ -380,3 +381,42 @@ the fused KDA.
 - Decision: keep the fused kernel. Single short prompts cannot rank
   kernels by end KL; per-layer relative error (as the header of this file
   says) or long texts can.
+
+## E14: Router-predicted expert prefetch
+
+As ds41 does (its `STREAMING.md`, "Prefetch from router predictions"): in
+the store's read overlap of block `il`, the decoder runs block `il + 1`'s
+router on block `il`'s FFN input, copies the ids to pinned memory and records
+an event; the store's thread then reads the predicted uncached experts in
+the background, and block `il + 1`'s prepare adopts the reads of the experts
+it routes. The last dense block predicts the first MoE block for batches of
+at least 1,024 tokens, whose predictions are wide. A prediction only steers
+reads: logits are bit-identical with and without it in every run below.
+`GLM53_NO_PREDICT=1` turns it off.
+
+Streamed `UD-Q3_K_XL`, `--expert-cache-bytes` 48 GiB, `glm53_decode_probe`,
+ABBA (off, on, on, off); the arms agree to within 0.5%:
+
+| Workload | Off | On | Change |
+| --- | ---: | ---: | ---: |
+| 512-token prompt (one batch) | 33.6 tok/s | 37.3 tok/s | +11% |
+| 256 decoded tokens after it | 5.39 tok/s | 5.12 tok/s | -5% |
+| 2,820-token prompt (2,048 + 772) | 79.1 tok/s | 79.1 tok/s | none |
+
+- Decode reads 309 MiB per token without prediction and 408 MiB with it:
+  the stale router mispredicts, and the GPU work a prediction can hide its
+  reads behind (about 24 ms per token, the store's route wait) is less than
+  half of the 54 ms read wait. Decode and verify batches (up to 16 tokens)
+  therefore never predict.
+- A 2,048-token batch routes nearly every expert of a layer, and its wide
+  prediction (41 GiB of the run's reads) saved no time. Not investigated
+  further; a larger prefetch stage is the first suspect.
+- While checking identity on the 2,820-token prompt, two identical resident
+  runs differed at every position from 2,048 on (up to 4.5 in a logit, 1.1%
+  of top-1 tokens). From there the indexer keeps 512 of the k-pools, and
+  `KpoolSelectKernel` and `KpoolSelectPosKernel` appended the kept pools and
+  ties through a shared atomic counter, so MLA attention summed its cells in
+  a different order on every run, and decode and verify could disagree.
+  Both now write the kept pools in ascending order through a block scan
+  (`SelectTopPools`), ties lowest index first; repeated runs are
+  bit-identical.

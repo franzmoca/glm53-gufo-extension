@@ -204,6 +204,8 @@ private:
   bool Mla(const LayerWeights& L, std::uint32_t slot, int il);
   bool Indexer(const LayerWeights& L, std::uint32_t slot, int il);
   bool Ffn(const LayerWeights& L, int il);
+  void PredictNext(int il, bool misses_now);
+  void PredictLayer(int il);
   void Emit(const char* name, int layer, const float* p, std::size_t n);
 
   const Model& model_;
@@ -290,6 +292,16 @@ private:
   std::vector<float> draft_logits_;
   std::vector<std::int32_t> history_;
   std::vector<float> last_logits_;
+  // Streamed-expert prefetch for prompt batches: block il + 1's router runs
+  // on block il's FFN input while the store reads il's misses; the store's
+  // thread reads the predicted uncached experts once the ids land in pinned
+  // memory (GLM53_NO_PREDICT turns it off).
+  bool predict_ = false;
+  bool pass_missed_ = false;          // a layer of this forward waited on reads
+  std::int32_t* pred_ids_ = nullptr;  // device [max_chunk][k]
+  float* pred_w_ = nullptr;           // device [max_chunk][k]
+  std::int32_t* pred_pinned_ = nullptr;  // pinned [moe layers][max_chunk][k]
+  std::vector<hipEvent_t> pred_events_;  // per store layer
   WriteHook write_hook_ = nullptr;
   void* write_hook_data_ = nullptr;
 };
