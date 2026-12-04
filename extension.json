@@ -145,6 +145,13 @@
         "hip"
       ],
       "role": "test"
+    },
+    "glm53flash_vision_probe": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
     }
   },
   "licenses": [

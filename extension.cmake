@@ -11,6 +11,8 @@ gufo_extension_target(
     runtime/tokenizer.cpp
     text_contract.cpp
     tool_calls.cpp
+    vision/preprocess.cpp
+    vision/weights.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
     gufo_ext_core
@@ -74,6 +76,7 @@ gufo_extension_target(
     kernels/rocm/glm53_kda_wmma.hip.cpp
     kernels/rocm/glm53_mla_wmma.hip.cpp
     kernels/rocm/glm53_routed_f16.hip.cpp
+    vision/encoder.hip
   LINK_LIBRARIES
     gufo_glm53flash
     gufo_glm53flash_mmq
@@ -90,6 +93,7 @@ if(TARGET gufo_glm53flash_hip)
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_kda_wmma.hip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_mla_wmma.hip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_routed_f16.hip.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/vision/encoder.hip
     TARGET_DIRECTORY gufo_glm53flash_hip PROPERTIES LANGUAGE HIP)
   set_source_files_properties(
     ${CMAKE_CURRENT_LIST_DIR}/kernels/rocm/glm53_expert_gemv.hip.cpp
@@ -159,6 +163,17 @@ if(TARGET glm53flash_decode_probe)
   set_target_properties(glm53flash_decode_probe PROPERTIES
     EXCLUDE_FROM_ALL TRUE OUTPUT_NAME glm53_decode_probe)
   add_dependencies(glm53flash_probes glm53flash_decode_probe)
+endif()
+
+gufo_extension_target(
+  NAME glm53flash_vision_probe
+  SOURCES tools/probe/vision_probe.cpp
+  LINK_LIBRARIES gufo_glm53flash_hip gufo_glm53flash gufo_ext_hip gufo_ext_core gufo_ext_runtime
+)
+if(TARGET glm53flash_vision_probe)
+  set_target_properties(glm53flash_vision_probe PROPERTIES
+    EXCLUDE_FROM_ALL TRUE OUTPUT_NAME glm53_vision_probe)
+  add_dependencies(glm53flash_probes glm53flash_vision_probe)
 endif()
 
 gufo_extension_target(
