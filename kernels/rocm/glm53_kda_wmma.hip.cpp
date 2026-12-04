@@ -1,3 +1,8 @@
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma clang attribute push(__attribute__((target("no-real-true16"))), \
+                             apply_to = function)
+#endif
+
 // 64-token chunked KDA recurrence for gfx1151 (WMMA f16, wave32).
 //
 // Stage 2 (KdaFusedHWmmaKernel) is ported and adapted from kyojin / exllamav3
@@ -86,7 +91,7 @@ __device__ __forceinline__ v8u CToB(const f8& c, int half) {
   for (int m = 0; m < 4; ++m) {
     own[m] = Pack2H(c[2 * m], c[2 * m + 1]);
     oth[m] = __builtin_amdgcn_permlanex16(own[m], own[m], 0x76543210U,
-                                          0xfedcba98U, false, false);
+                                          0xfedcba98U, true, true);
   }
   v8u b;
 #pragma unroll
@@ -142,9 +147,9 @@ __global__ void __launch_bounds__(256)
       float kb[kBC][65];
     } diag;
     struct {
-      __attribute__((aligned(16))) uint16_t qa[kBC][kKD];
-      __attribute__((aligned(16))) uint16_t ka[kBC][kKD];
-      __attribute__((aligned(16))) uint16_t kb[kBC][kKD];
+      __attribute__((aligned(16))) uint16_t qa[kBC][kLDR];
+      __attribute__((aligned(16))) uint16_t ka[kBC][kLDR];
+      __attribute__((aligned(16))) uint16_t kb[kBC][kLDR];
     } inter;
     struct {
       float tmp1[kBC][kBC];
@@ -309,8 +314,8 @@ __global__ void __launch_bounds__(256)
         f8 acc = f8{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
         for (int kt = 0; kt < 8; ++kt) {
-          const v8u af = Ld16(lhs, ll, kKD, 16 * kt);
-          const v8u bf = Ld16(&scratch.inter.kb[0][0], ll, kKD, 16 * kt);
+          const v8u af = Ld16(lhs, ll, kLDR, 16 * kt);
+          const v8u bf = Ld16(&scratch.inter.kb[0][0], ll, kLDR, 16 * kt);
           acc = WmmaF16(af, bf, acc);
         }
         if (wv == 0) {
@@ -552,12 +557,12 @@ __global__ void __launch_bounds__(256) KdaFusedHWmmaKernel(
       const int c_ = Pin(col);
       v8u A[4];
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
+      for (int j = 0; j <= a; ++j)
         A[j] = Ld16(sA, 16 * a + l_, kLDT, 16 * j);
       f8 w = f8{0, 0, 0, 0, 0, 0, 0, 0};
       f8 u = w;
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
+      for (int j = 0; j <= a; ++j) {
         w = WmmaF16(A[j], Ld16(sX, c_, kLDT, 16 * j), w);
         u = WmmaF16(A[j], Ld16(sY, c_, kLDT, 16 * j), u);
       }
@@ -633,13 +638,10 @@ __global__ void __launch_bounds__(256) KdaFusedHWmmaKernel(
     for (int a = 0; a < 4; ++a) {
       const int l_ = Pin(ll);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        v8u A = v8u{0, 0, 0, 0, 0, 0, 0, 0};
-        if (j <= a) {
-          A = Ld16(sA, 16 * a + l_, kLDT, 16 * j);
-          if (j == a)
-            TrilMask(A, ll);
-        }
+      for (int j = 0; j <= a; ++j) {
+        v8u A = Ld16(sA, 16 * a + l_, kLDT, 16 * j);
+        if (j == a)
+          TrilMask(A, ll);
         oa[a] = WmmaF16(A, vs[j], oa[a]);
       }
       PinV(oa[a]);
@@ -730,3 +732,7 @@ int glm53_kda_wmma(float* state, const float* q, const float* k, const float* v,
 }
 
 }  // extern "C"
+
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma clang attribute pop
+#endif

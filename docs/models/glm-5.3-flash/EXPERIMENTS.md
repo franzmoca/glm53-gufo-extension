@@ -904,3 +904,40 @@ mean KL over text positions:
 | After | 0.046 | 0.041 | 0.032 | 0.026 | 0.036 |
 
 `image-inputs` and `tool-images` pass on `result/bin/gufo`.
+
+## E28: MTP cache-only path, GEMV slice clamping and `kCols=3`, KDA coalesced reads
+
+Four targeted prefill, decode, and speculative-decode fixes:
+
+1. **MTP cache-only path (`runtime/glm53_decode.cpp`)**: `RunMtp` called with
+   `compute_logits == false` (all of prefill `Forward` and post-verify `Keep`)
+   discarded `h_out` (`mean_`), yet ran `blk.45`'s full Q/attention/V/O and
+   288-expert MoE FFN (which fell back to MMQ + host-synced `BoundRoutedGrid`
+   for `Q2_K`/`Q3_K`/`Q4_K`). When `!compute_logits && !tap_`, `RunMtp` now
+   populates only `blk.45`'s MLA latent cache and indexer key/pool caches.
+2. **GEMV slicing, `kCols = 3`, and load-ahead (`kernels/rocm/glm53_gemv.hip.cpp`)**:
+   clamped default `slices` to `blocks_per_row` (removing idle waves/WGs on
+   `K = 256/512/1536`), guarded `split_gemv_kernel` scratch/atomics with
+   `if constexpr (S > 1)`, added `kCols = 3` (keeping default MTP-2 verify
+   `n = 3` on `gemv_kernel` for `Q8_0`/`Q6_K` instead of `split_gemv_kernel`),
+   and enabled `SplitRaw` 1-block load-ahead for `kCols > 1`.
+3. **KDA WMMA cleanups (`kernels/rocm/glm53_kda_wmma.hip.cpp`)**: restricted
+   Phases 2 and 4 to `j <= a`, padded `scratch.inter` stride to `kLDR` (136),
+   added `target("no-real-true16")`, and set `permlanex16(..., true, true)`.
+   Microbenchmark (`glm53flash.kda_chunk`): `8.57 ms` (was `8.7 ms`).
+4. **Coalesced KDA decode state reads (`kernels/rocm/glm53_ops.hip.cpp`)**:
+   added `ReadKdaStateCoalesced` (4-lane warp-transpose inverse of
+   `WriteKdaStateCoalesced`) in `KdaFusedDecodeKernel`.
+
+All 5 `glm53flash.*` unit tests pass. Greedy 128-token output on resident
+`UD-Q2_K_XL` is identical across `baseline AR == new AR == new MTP`.
+
+ABBA benchmark (`result/bin/gufo bench -p 2048 -n 128 -d 0`, resident
+`UD-Q2_K_XL`, fresh process per arm):
+
+| Mode | Metric | Baseline (A1 / A2) | After (B1 / B2) | Change |
+| --- | --- | ---: | ---: | ---: |
+| MTP (2 drafts) | `pp2048` | 489.65 / 491.08 (490.4) | 554.26 / 552.70 (553.5) | +12.9% |
+| MTP (2 drafts) | `tg128` | 58.69 / 58.72 (58.70) | 61.61 / 61.58 (61.59) | +4.9% |
+| AR (`none`) | `pp2048` | 553.95 / 552.94 (553.4) | 553.66 / 555.67 (554.7) | +0.2% |
+| AR (`none`) | `tg128` | 19.59 / 19.60 (19.60) | 19.82 / 19.82 (19.82) | +1.2% |

@@ -1478,9 +1478,6 @@ bool Decoder::RunMtp(const std::int32_t* tokens, const float* h_in,
     model_.Embed(tokens[i],
                  embed_host_.data() + static_cast<std::size_t>(i) * dm);
   }
-  const DeviceTensor& head_norm = L.shared_head_norm.ptr != nullptr
-                                      ? L.shared_head_norm
-                                      : model_.output_norm();
   bool ok = hipMemcpyAsync(x_, embed_host_.data(),
                            static_cast<std::size_t>(n) * dm * sizeof(float),
                            hipMemcpyHostToDevice, stream_) == hipSuccess &&
@@ -1488,16 +1485,55 @@ bool Decoder::RunMtp(const std::int32_t* tokens, const float* h_in,
                               n, c.rms_eps, stream_) == 0 &&
             Matvec(L.eh_proj, flat_, cur_) &&
             glm53_rmsnorm(cur_, F32(L.attn_norm), xn_, dm, n, c.rms_eps,
-                          stream_) == 0 &&
-            Mla(L, mtp_slot_, -1) &&
-            glm53_add(out_, cur_, cur_, n * dm, stream_) == 0 &&
-            glm53_rmsnorm(cur_, F32(L.ffn_norm), xn_, dm, n, c.rms_eps,
-                          stream_) == 0 &&
-            Ffn(L, -1) && glm53_add(out_, cur_, cur_, n * dm, stream_) == 0 &&
-            glm53_rmsnorm(cur_, F32(head_norm), h_out, dm, n, c.rms_eps,
                           stream_) == 0;
-  if (ok && compute_logits) {
-    ok = Matvec(model_.output(), h_out, logits_);
+  if (!compute_logits && !tap_) {
+    // Only the KV latent cache and indexer key/pool caches are read by later
+    // DraftMtp calls; Q, attention, FFN and h_out are unused.
+    const std::uint32_t lat = c.kv_lora_rank;
+    const std::uint32_t ih = c.indexer_head_dim;
+    const std::uint32_t kp = c.indexer_kpool;
+    const bool prefill_half = n > kVerifyMax;
+    float* rows = mla_cache_[mtp_slot_] + static_cast<std::size_t>(pos_) * lat;
+    std::uint16_t* rows_f16 =
+        mla_cache_f16_[mtp_slot_] + static_cast<std::size_t>(pos_) * lat;
+    float* keys = idx_keys_[mtp_slot_];
+    float* gates = idx_gates_[mtp_slot_];
+    float* pooled = idx_pooled_[mtp_slot_];
+    const std::uint32_t pools_before = pos_ / kp;
+    const std::uint32_t pools_after = (pos_ + n) / kp;
+    x_half_ready_ = false;
+    ok =
+        ok &&
+        (!prefill_half ||
+         glm53_to_half(xn_, x_half_, static_cast<std::uint64_t>(n) * dm,
+                       stream_) == 0) &&
+        MatvecHalf(L.attn_kv_a_mqa, x_half_, xn_, kv_) &&
+        glm53_rmsnorm(kv_, F32(L.attn_kv_a_norm), rows, lat, n, c.rms_eps,
+                      stream_) == 0 &&
+        glm53_to_half(rows, rows_f16, static_cast<std::uint64_t>(n) * lat,
+                      stream_) == 0 &&
+        MatvecHalf(L.idx_k, x_half_, xn_, ik_) &&
+        glm53_layernorm(ik_, F32(L.idx_k_norm), F32(L.idx_k_norm_b),
+                        keys + static_cast<std::size_t>(pos_) * ih, ih, n,
+                        c.norm_eps, stream_) == 0 &&
+        MatvecHalf(L.idx_pool_gate, x_half_, xn_,
+                   gates + static_cast<std::size_t>(pos_) * ih) &&
+        glm53_kpool_pool(keys, gates, F32(L.idx_pool_ape), pooled, pools_before,
+                         pools_after - pools_before, kp, ih, stream_) == 0;
+  } else {
+    const DeviceTensor& head_norm = L.shared_head_norm.ptr != nullptr
+                                        ? L.shared_head_norm
+                                        : model_.output_norm();
+    ok = ok && Mla(L, mtp_slot_, -1) &&
+         glm53_add(out_, cur_, cur_, n * dm, stream_) == 0 &&
+         glm53_rmsnorm(cur_, F32(L.ffn_norm), xn_, dm, n, c.rms_eps, stream_) ==
+             0 &&
+         Ffn(L, -1) && glm53_add(out_, cur_, cur_, n * dm, stream_) == 0 &&
+         glm53_rmsnorm(cur_, F32(head_norm), h_out, dm, n, c.rms_eps,
+                       stream_) == 0;
+    if (ok && compute_logits) {
+      ok = Matvec(model_.output(), h_out, logits_);
+    }
   }
   pos_ = saved_pos;
   n_ = saved_n;

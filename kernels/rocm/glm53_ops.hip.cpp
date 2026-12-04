@@ -490,6 +490,58 @@ __global__ void ConvQkvKernel(
   state[2 * channels + c] = s2;
 }
 
+__device__ __forceinline__ void ReadKdaStateCoalesced(const float* s_matrix,
+                                                      uint32_t tid,
+                                                      float4 (&resident)[32]) {
+  const uint32_t peer = tid & 3U;
+  const uint64_t group_row = static_cast<uint64_t>(tid & ~3U) * kKdaDim;
+  const auto* src4 = reinterpret_cast<const float4*>(s_matrix + group_row);
+#pragma unroll
+  for (int vi = 0; vi < 32; vi += 4) {
+    const float4 r0 = src4[vi + peer];
+    const float4 r1 = src4[32 + vi + peer];
+    const float4 r2 = src4[64 + vi + peer];
+    const float4 r3 = src4[96 + vi + peer];
+    float ax = r0.x, ay = r0.y, az = r0.z, aw = r0.w;
+    float bx = r1.x, by = r1.y, bz = r1.z, bw = r1.w;
+    float cx = r2.x, cy = r2.y, cz = r2.z, cw = r2.w;
+    float dx = r3.x, dy = r3.y, dz = r3.z, dw = r3.w;
+    asm volatile(""
+                 : "+v"(ax), "+v"(ay), "+v"(az), "+v"(aw), "+v"(bx), "+v"(by),
+                   "+v"(bz), "+v"(bw), "+v"(cx), "+v"(cy), "+v"(cz), "+v"(cw),
+                   "+v"(dx), "+v"(dy), "+v"(dz), "+v"(dw)
+                 :
+                 : "memory");
+    const auto xchg = [&](float& l, float& r, unsigned bit) {
+      const bool other = (tid & bit) != 0;
+      const float got = __shfl_xor(other ? l : r, bit);
+      l = other ? got : l;
+      r = other ? r : got;
+    };
+    xchg(ax, bx, 1);
+    xchg(ay, by, 1);
+    xchg(az, bz, 1);
+    xchg(aw, bw, 1);
+    xchg(cx, dx, 1);
+    xchg(cy, dy, 1);
+    xchg(cz, dz, 1);
+    xchg(cw, dw, 1);
+    xchg(ax, cx, 2);
+    xchg(ay, cy, 2);
+    xchg(az, cz, 2);
+    xchg(aw, cw, 2);
+    xchg(bx, dx, 2);
+    xchg(by, dy, 2);
+    xchg(bz, dz, 2);
+    xchg(bw, dw, 2);
+    resident[vi] = float4{ax, ay, az, aw};
+    resident[vi + 1] = float4{bx, by, bz, bw};
+    resident[vi + 2] = float4{cx, cy, cz, cw};
+    resident[vi + 3] = float4{dx, dy, dz, dw};
+    asm volatile("" ::: "memory");
+  }
+}
+
 __device__ __forceinline__ void WriteKdaStateCoalesced(
     float* s_matrix, uint32_t tid, const float4 (&resident)[32]) {
   const uint32_t peer = tid & 3U;
@@ -565,11 +617,8 @@ __launch_bounds__(128, 1) __global__ void KdaFusedDecodeKernel(
 
   const uint64_t head_off = static_cast<uint64_t>(h) * kKdaDim * kKdaDim;
   float* s_matrix = state + head_off;
-  const auto* s_in4 = reinterpret_cast<const float4*>(s_matrix + tid * kKdaDim);
   float4 resident[32];
-#pragma unroll
-  for (int vi = 0; vi < 32; ++vi)
-    resident[vi] = s_in4[vi];
+  ReadKdaStateCoalesced(s_matrix, tid, resident);
 
   const float a_h = a[h];
   const float dt_bi = dt_b[h * kKdaDim + tid];

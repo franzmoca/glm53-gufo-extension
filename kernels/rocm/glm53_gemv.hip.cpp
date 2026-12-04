@@ -138,28 +138,31 @@ __global__ void __launch_bounds__(kWave* kWaves)
     const uint64_t offset = (uint64_t)(second ? row - m1 : row) * blocks_per_row * F::kBlockBytes;
     const uint8_t* base = (second ? w2 : w) + offset;
     const float* xr = x + (uint64_t)(row / rows_per_x) * k;
-    if constexpr (kCols > 1 && requires { typename F::Raw; }) {
+    if constexpr (kCols > 1 && requires { typename F::SplitRaw; }) {
       /* Several tokens make each block's FMAs long; the next block's
        * weights load before this block is decoded. */
       const uint8_t* base_up = kSwiGLU ? w_up + offset : nullptr;
-      typename F::Raw next{}, next_up{};
+      typename F::SplitRaw next{}, next_up{};
       if (slice < (int)blocks_per_row) {
-        next = F::Load(base + (uint64_t)slice * F::kBlockBytes, t);
-        if constexpr (kSwiGLU) next_up = F::Load(base_up + (uint64_t)slice * F::kBlockBytes, t);
+        next = F::LoadSplit(base + (uint64_t)slice * F::kBlockBytes, t);
+        if constexpr (kSwiGLU)
+          next_up = F::LoadSplit(base_up + (uint64_t)slice * F::kBlockBytes, t);
       }
       for (uint32_t blk = slice; blk < blocks_per_row; blk += S) {
-        const typename F::Raw raw = next, raw_up = next_up;
+        const typename F::SplitRaw raw = next, raw_up = next_up;
         if (blk + S < blocks_per_row) {
-          next = F::Load(base + (uint64_t)(blk + S) * F::kBlockBytes, t);
-          if constexpr (kSwiGLU) next_up = F::Load(base_up + (uint64_t)(blk + S) * F::kBlockBytes, t);
+          next = F::LoadSplit(base + (uint64_t)(blk + S) * F::kBlockBytes, t);
+          if constexpr (kSwiGLU)
+            next_up =
+                F::LoadSplit(base_up + (uint64_t)(blk + S) * F::kBlockBytes, t);
         }
         float wv[32];
-        F::Decode(raw, t, wv);
+        F::DecodeSplit(raw, t, wv);
 #pragma unroll
         for (int c = 0; c < kCols; ++c)
           if (c < (int)n) acc[c] = F::Dot(acc[c], wv, t, xr + c * x_stride + blk * 256);
         if constexpr (kSwiGLU) {
-          F::Decode(raw_up, t, wv);
+          F::DecodeSplit(raw_up, t, wv);
 #pragma unroll
           for (int c = 0; c < kCols; ++c)
             if (c < (int)n) acc_up[c] = F::Dot(acc_up[c], wv, t, xr + c * x_stride + blk * 256);
@@ -344,30 +347,44 @@ __global__ void __launch_bounds__(kWave* kWaves)
   }
   if (t != 0) return;
   const bool valid = row0 + lane < m;  // part rows are exactly m apart
+  if constexpr (S > 1) {
 #pragma unroll
-  for (int i = 0; i < kMats; ++i)
+    for (int i = 0; i < kMats; ++i)
 #pragma unroll
-    for (int c = 0; c < kCols; ++c)
-      if (c < (int)n && valid) part[(((uint64_t)i * S + slice) * kCols + c) * m + row0 + lane] = acc[i][c];
-  __threadfence();
-  uint32_t done = 0;
-  if (lane == 0) done = atomicAdd(&counter[tile], 1u);
-  if (__shfl(done, 0, kWave) != S - 1) return;
-  __threadfence();
-  if (lane == 0) counter[tile] = 0;  // ready for the next launch
+      for (int c = 0; c < kCols; ++c)
+        if (c < (int)n && valid)
+          part[(((uint64_t)i * S + slice) * kCols + c) * m + row0 + lane] =
+              acc[i][c];
+    __threadfence();
+    uint32_t done = 0;
+    if (lane == 0)
+      done = atomicAdd(&counter[tile], 1u);
+    if (__shfl(done, 0, kWave) != S - 1)
+      return;
+    __threadfence();
+    if (lane == 0)
+      counter[tile] = 0;  // ready for the next launch
+  }
   if (!valid) return;
 #pragma unroll
   for (int c = 0; c < kCols; ++c) {
     if (c >= (int)n) break;
     float total[kMats];
+    if constexpr (S > 1) {
 #pragma unroll
-    for (int i = 0; i < kMats; ++i) {
+      for (int i = 0; i < kMats; ++i) {
 #pragma unroll
-      for (int s = 0; s < S; ++s) {
-        const float v = __hip_atomic_load(&part[(((uint64_t)i * S + s) * kCols + c) * m + row0 + lane],
-                                          __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        total[i] = s ? total[i] + v : v;
+        for (int s = 0; s < S; ++s) {
+          const float v = __hip_atomic_load(
+              &part[(((uint64_t)i * S + s) * kCols + c) * m + row0 + lane],
+              __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+          total[i] = s ? total[i] + v : v;
+        }
       }
+    } else {
+#pragma unroll
+      for (int i = 0; i < kMats; ++i)
+        total[i] = acc[i][c];
     }
     if constexpr (kSwiGLU) {
       float g = total[0];
@@ -494,7 +511,10 @@ int dispatch(const void* w, const void* w_up, float limit, const float* x, float
     ok = dispatch_slices<kType, 1>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens, stream);
   else if (tokens.n == 2)
     ok = dispatch_slices<kType, 2>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens, stream);
-  else if (tokens.n <= 4)
+  else if (tokens.n == 3)
+    ok = dispatch_slices<kType, 3>(w, w_up, limit, x, y, m, k, rows_per_x,
+                                   slices, second, tokens, stream);
+  else if (tokens.n == 4)
     ok = dispatch_slices<kType, 4>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens, stream);
   else if (tokens.n <= 6)
     ok = dispatch_slices<kType, 6>(w, w_up, limit, x, y, m, k, rows_per_x, slices, second, tokens, stream);
@@ -517,7 +537,17 @@ int run(int type, const void* w, const void* w_up, float limit, const float* x, 
         uint32_t rows_per_x, int slices, Second second, Tokens tokens, hipStream_t stream) {
   if (k % 256 != 0 || m == 0 || tokens.n == 0 || tokens.n > GLM53_GEMV_MAX_TOKENS) return 1;
   if (rows_per_x == 0) rows_per_x = m;
-  if (slices <= 0) slices = 8;
+  if (slices <= 0) {
+    const uint32_t blocks_per_row = k / 256;
+    if (blocks_per_row < 2)
+      slices = 1;
+    else if (blocks_per_row < 4)
+      slices = 2;
+    else if (blocks_per_row < 8)
+      slices = 4;
+    else
+      slices = 8;
+  }
   if (!second.w) second.m1 = m;
   switch (type) {
   case 13:
