@@ -728,3 +728,12 @@ token, 53 ms at 225 GB/s, against about 80 ms measured. The rest is cache
 misses (cache size and prediction, E14-E16, E20, E22) and the small
 kernels. HIP graphs are already in use. The P7 items "MoE route round trip"
 and "launch gaps" are each worth under 2% here.
+
+The mHC chain between sublayers (post-norm, the 16,384 -> 24 mix GEMV,
+coefficients, pre-norm) takes about 28 us per sublayer in decode, about
+2.6 ms per token. Its four kernels are mostly single-workgroup kernels; the
+gaps between them total about 5 us. The coefficients computed by the
+pre-norm kernel's first thread (one launch fewer, logits bit-identical):
+probe ABBA, 4 runs each, 12.37 tok/s against 12.37 (HEAD's cold first run
+left out), greedy output identical; not kept. A faster chain needs the
+norms reduced across workgroups, which changes rounding.
