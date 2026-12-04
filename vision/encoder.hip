@@ -1,15 +1,21 @@
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
+#include <hipblaslt/hipblaslt.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <gufo/ext/sha256.hpp>
+#include <hipblaslt/hipblaslt-ext.hpp>
+#include <map>
 #include <mutex>
 #include <stdexcept>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -45,8 +51,21 @@ constexpr unsigned kGateUp = 2 * kFfn;
 constexpr unsigned kRopePairs = kHeadDim / 4;
 constexpr unsigned kDimSteps = kHeadDim / 16;
 constexpr unsigned kAttentionWaves = 4;
-/// Keys per softmax update; key sequences are padded to whole tiles.
+/// Blocks of 16 queries per attention wave and 16-key blocks per softmax
+/// update, measured best on 31,824 patches (2 x 4, 4 x 2, 4 x 1 and 1 x 4
+/// slower; 4 query blocks spill).
+constexpr unsigned kQueryBlocks = 2;
+constexpr unsigned kKeyBlocks = 2;
+/// The QKV and gate/up GEMMs write binary16, which their consumers round
+/// to anyway, with the bias added in FP32 before rounding (rounding first
+/// moved the 20-row thumbnail prompt's KL from 0.02 to 0.19); the output
+/// and down projections, added to the FP32 residual stream, write FP32.
+using Narrow = _Float16;
+/// Q, K and V sequences are padded to a multiple of this.
 constexpr unsigned kKeyTile = 64;
+// The padding covers whole query and key blocks.
+static_assert(kKeyTile % (16 * kQueryBlocks) == 0 &&
+              kKeyTile % (16 * kKeyBlocks) == 0);
 
 using Half16 = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
 using Float8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
@@ -89,6 +108,213 @@ struct Allocation {
   T* As() const {
     return static_cast<T*>(data);
   }
+};
+
+/// y[rows][out] = x[rows][in] * W[out][in]^T (+ bias[out]), binary16
+/// inputs, FP32 accumulation and FP32 or binary16 output, through
+/// hipBLASLt; the bias is added in FP32 before the output is rounded. Its
+/// first heuristic candidate for FP32 output runs at a quarter of the
+/// fastest one on gfx1151 (as does hipBLAS's GemmEx), and per output type
+/// and epilogue the fastest is the same solution for every encoder shape and
+/// row count, so Tune times the candidates of one shape once per kind and
+/// every plan takes that solution when hipBLASLt offers it.
+class LtGemm {
+public:
+  LtGemm() = default;
+  LtGemm(const LtGemm&) = delete;
+  LtGemm& operator=(const LtGemm&) = delete;
+  ~LtGemm() {
+    for (auto& [key, plan] : plans_)
+      Destroy(plan);
+    if (handle_ != nullptr)
+      (void)hipblasLtDestroy(handle_);
+  }
+
+  /// Picks the solutions on a representative shape; false when hipBLASLt
+  /// is unusable, and Run then always returns false.
+  bool Tune(hipStream_t stream) {
+    if (hipblasLtCreate(&handle_) != HIPBLAS_STATUS_SUCCESS) {
+      handle_ = nullptr;
+      return false;
+    }
+    workspace_ = Allocation(kWorkspaceBytes);
+    bool any = false;
+    for (const Kind kind : {Kind{HIP_R_32F, false}, Kind{HIP_R_16F, true}})
+      any = Tune(stream, kind) || any;
+    return any;
+  }
+
+  /// y of type `type` (FP32 or binary16); `bias` may be null. False when no
+  /// tuned plan serves this kind and shape.
+  bool Run(const void* w, const void* x, void* y, hipDataType type,
+           const float* bias, unsigned rows, unsigned out, unsigned in,
+           hipStream_t stream) {
+    const Kind kind{type, bias != nullptr};
+    const auto found = solutions_.find(kind);
+    if (found == solutions_.end())
+      return false;
+    auto [it, inserted] =
+        plans_.try_emplace(std::tuple{rows, out, in, type, kind.bias});
+    Plan& plan = it->second;
+    if (inserted) {
+      plan.usable = Create(plan, rows, out, in, kind);
+      plan.chosen = -1;
+      for (std::size_t i = 0; plan.usable && i < plan.candidates.size(); ++i) {
+        if (hipblaslt_ext::getIndexFromAlgo(plan.candidates[i].algo) ==
+            found->second) {
+          plan.chosen = static_cast<int>(i);
+        }
+      }
+      if (plan.chosen < 0)
+        plan.usable = false;
+    }
+    return plan.usable && Launch(plan, plan.candidates[plan.chosen].algo, w, x,
+                                 y, bias, stream);
+  }
+
+private:
+  static constexpr std::size_t kWorkspaceBytes = std::size_t{32} << 20;
+  static constexpr int kCandidates = 16;
+
+  struct Kind {
+    hipDataType type;
+    bool bias;
+    bool operator<(const Kind& other) const {
+      return std::tie(type, bias) < std::tie(other.type, other.bias);
+    }
+  };
+
+  struct Plan {
+    hipblasLtMatmulDesc_t desc{nullptr};
+    hipblasLtMatrixLayout_t a{nullptr}, b{nullptr}, c{nullptr};
+    std::vector<hipblasLtMatmulHeuristicResult_t> candidates;
+    int chosen{-1};
+    bool usable{false};
+  };
+
+  bool Tune(hipStream_t stream, Kind kind) {
+    constexpr unsigned kRows = 2048, kOut = 3 * kHidden, kIn = kHidden;
+    Allocation w(std::size_t{kOut} * kIn * sizeof(_Float16));
+    Allocation x(std::size_t{kRows} * kIn * sizeof(_Float16));
+    Allocation y(std::size_t{kRows} * kOut * sizeof(float));
+    Allocation bias(std::size_t{kOut} * sizeof(float));
+    Check(hipMemsetAsync(w.data, 0, std::size_t{kOut} * kIn * 2, stream));
+    Check(hipMemsetAsync(x.data, 0, std::size_t{kRows} * kIn * 2, stream));
+    Check(hipMemsetAsync(bias.data, 0, std::size_t{kOut} * 4, stream));
+    Plan plan;
+    if (!Create(plan, kRows, kOut, kIn, kind)) {
+      Destroy(plan);
+      return false;
+    }
+    double best = 0;
+    int solution = -1;
+    for (auto& candidate : plan.candidates) {
+      const auto run = [&] {
+        return Launch(plan, candidate.algo, w.data, x.data, y.data,
+                      kind.bias ? bias.As<float>() : nullptr, stream);
+      };
+      if (!run() || hipStreamSynchronize(stream) != hipSuccess)
+        continue;
+      const auto start = std::chrono::steady_clock::now();
+      constexpr int kRepeats = 3;
+      bool ok = true;
+      for (int r = 0; r < kRepeats; ++r)
+        ok = ok && run();
+      if (!ok || hipStreamSynchronize(stream) != hipSuccess)
+        continue;
+      const double seconds = std::chrono::duration<double>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count();
+      if (solution < 0 || seconds < best) {
+        best = seconds;
+        solution = hipblaslt_ext::getIndexFromAlgo(candidate.algo);
+      }
+    }
+    Destroy(plan);
+    if (solution >= 0)
+      solutions_[kind] = solution;
+    return solution >= 0;
+  }
+
+  bool Create(Plan& plan, unsigned rows, unsigned out, unsigned in,
+              Kind kind) const {
+    const hipblasOperation_t ta = HIPBLAS_OP_T, tb = HIPBLAS_OP_N;
+    const std::size_t workspace = kWorkspaceBytes;
+    const hipblasLtEpilogue_t epilogue =
+        kind.bias ? HIPBLASLT_EPILOGUE_BIAS : HIPBLASLT_EPILOGUE_DEFAULT;
+    const hipDataType bias_type = HIP_R_32F;
+    hipblasLtMatmulPreference_t preference = nullptr;
+    const auto ok_status = [](hipblasStatus_t status) {
+      return status == HIPBLAS_STATUS_SUCCESS;
+    };
+    bool ok =
+        ok_status(hipblasLtMatmulDescCreate(&plan.desc, HIPBLAS_COMPUTE_32F,
+                                            HIP_R_32F)) &&
+        ok_status(hipblasLtMatmulDescSetAttribute(
+            plan.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta)) &&
+        ok_status(hipblasLtMatmulDescSetAttribute(
+            plan.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb)) &&
+        ok_status(hipblasLtMatmulDescSetAttribute(
+            plan.desc, HIPBLASLT_MATMUL_DESC_EPILOGUE, &epilogue,
+            sizeof epilogue)) &&
+        (!kind.bias || ok_status(hipblasLtMatmulDescSetAttribute(
+                           plan.desc, HIPBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                           &bias_type, sizeof bias_type))) &&
+        ok_status(
+            hipblasLtMatrixLayoutCreate(&plan.a, HIP_R_16F, in, out, in)) &&
+        ok_status(
+            hipblasLtMatrixLayoutCreate(&plan.b, HIP_R_16F, in, rows, in)) &&
+        ok_status(
+            hipblasLtMatrixLayoutCreate(&plan.c, kind.type, out, rows, out)) &&
+        ok_status(hipblasLtMatmulPreferenceCreate(&preference)) &&
+        ok_status(hipblasLtMatmulPreferenceSetAttribute(
+            preference, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace,
+            sizeof workspace));
+    if (ok) {
+      plan.candidates.resize(kCandidates);
+      int found = 0;
+      ok = ok_status(hipblasLtMatmulAlgoGetHeuristic(
+               handle_, plan.desc, plan.a, plan.b, plan.c, plan.c, preference,
+               kCandidates, plan.candidates.data(), &found)) &&
+           found > 0;
+      plan.candidates.resize(ok ? static_cast<std::size_t>(found) : 0);
+    }
+    if (preference != nullptr)
+      (void)hipblasLtMatmulPreferenceDestroy(preference);
+    return ok;
+  }
+
+  static void Destroy(Plan& plan) {
+    if (plan.a != nullptr)
+      (void)hipblasLtMatrixLayoutDestroy(plan.a);
+    if (plan.b != nullptr)
+      (void)hipblasLtMatrixLayoutDestroy(plan.b);
+    if (plan.c != nullptr)
+      (void)hipblasLtMatrixLayoutDestroy(plan.c);
+    if (plan.desc != nullptr)
+      (void)hipblasLtMatmulDescDestroy(plan.desc);
+    plan = {};
+  }
+
+  bool Launch(const Plan& plan, const hipblasLtMatmulAlgo_t& algo,
+              const void* w, const void* x, void* y, const float* bias,
+              hipStream_t stream) const {
+    constexpr float alpha = 1, beta = 0;
+    if (bias != nullptr && hipblasLtMatmulDescSetAttribute(
+                               plan.desc, HIPBLASLT_MATMUL_DESC_BIAS_POINTER,
+                               &bias, sizeof bias) != HIPBLAS_STATUS_SUCCESS) {
+      return false;
+    }
+    return hipblasLtMatmul(handle_, plan.desc, &alpha, w, plan.a, x, plan.b,
+                           &beta, y, plan.c, y, plan.c, &algo, workspace_.data,
+                           kWorkspaceBytes, stream) == HIPBLAS_STATUS_SUCCESS;
+  }
+
+  hipblasLtHandle_t handle_{nullptr};
+  Allocation workspace_;
+  std::map<Kind, int> solutions_;
+  std::map<std::tuple<unsigned, unsigned, unsigned, hipDataType, bool>, Plan>
+      plans_;
 };
 
 unsigned Blocks(std::size_t count) {
@@ -149,12 +375,12 @@ __global__ void AddBias(float* y, const float* bias, unsigned width,
 }
 
 /// hidden[i] += y[i] + bias[i % width].
-__global__ void AddBiasResidual(float* hidden, const float* y,
-                                const float* bias, unsigned width,
-                                std::size_t count) {
+template<class In>
+__global__ void AddBiasResidual(float* hidden, const In* y, const float* bias,
+                                unsigned width, std::size_t count) {
   const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
   if (i < count)
-    hidden[i] += y[i] + bias[i % width];
+    hidden[i] += static_cast<float>(y[i]) + bias[i % width];
 }
 
 /// y[row] = rms(x[row]) * weight as binary16; with `full` non-null also as
@@ -181,8 +407,9 @@ __global__ void RmsNormHalf(const float* x, const float* weight, Act* y,
 /// [head][padded count][64], V transposed as [head][64][padded count], the
 /// layouts FusedAttention reads. `cos`/`sin` hold [position][kRopePairs];
 /// `rows`/`cols` give each patch's row and column.
+template<class In>
 __global__ void __launch_bounds__(96)
-    QkvPost(const float* qkv, const float* bias, const float* q_norm,
+    QkvPost(const In* qkv, const float* bias, const float* q_norm,
             const float* k_norm, const float* cos, const float* sin,
             const std::uint16_t* rows, const std::uint16_t* cols, _Float16* q,
             _Float16* k, _Float16* vt, unsigned padded) {
@@ -192,13 +419,14 @@ __global__ void __launch_bounds__(96)
   const unsigned part = threadIdx.x / 32;
   const unsigned lane = threadIdx.x % 32;
   const unsigned offset = part * kHidden + head * kHeadDim;
-  const float* in = qkv + std::size_t{token} * kQkv + offset;
+  const In* in = qkv + std::size_t{token} * kQkv + offset;
   float x[2];
   float sum = 0;
 #pragma unroll
   for (unsigned j = 0; j < 2; ++j) {
     const unsigned d = lane + 32 * j;
-    x[j] = in[d] + bias[offset + d];
+    x[j] =
+        static_cast<float>(in[d]) + (bias != nullptr ? bias[offset + d] : 0.0F);
     sum += x[j] * x[j];
   }
 #pragma unroll
@@ -253,22 +481,26 @@ __device__ __forceinline__ Half16 LoadHalf16(const _Float16* p) {
   return value.h;
 }
 
-/// Bidirectional attention with an online softmax (scale 1/8). Each wave
-/// owns 16 queries of one head and walks 64-key tiles (four 16-key WMMA
-/// blocks per softmax update): binary16 Q K^T on the matrix cores, FP32
-/// softmax state, binary16 probabilities times V accumulated in FP32.
-/// Fragment layout (wave32 v_wmma_f32_16x16x16_f16): A holds row L%16 and 16
-/// contiguous k, B column L%16 and 16 contiguous k, and accumulator element
-/// i is row 2i + L/16, column L%16. Writes token-major binary16 rows.
+/// Bidirectional attention with an online softmax (scale 1/8), computed
+/// transposed so that each lane owns one query. A wave holds kQueryBlocks
+/// blocks of 16 queries of one head and walks tiles of kKeyBlocks x 16 keys:
+/// S^T = K Q^T and O^T += V^T P^T on the matrix cores (binary16 operands,
+/// FP32 accumulation), each K and V fragment loaded once for all query
+/// blocks. Fragment layout (wave32 v_wmma_f32_16x16x16_f16): A holds row
+/// L%16 and 16 contiguous k, B column L%16 and 16 contiguous k (both halves
+/// of the wave alike), and accumulator element i is row 2i + L/16, column
+/// L%16. So lane L holds eight keys of query L%16, its softmax state is two
+/// floats, and the other eight keys come from lane L^16. Writes token-major
+/// binary16 rows.
 __global__ void __launch_bounds__(32 * kAttentionWaves)
     FusedAttention(const _Float16* q, const _Float16* k, const _Float16* vt,
                    Act* out, unsigned count, unsigned padded) {
-  // Per-wave probability tiles: waves never exchange data.
-  __shared__ __align__(16) _Float16 p_lds[kAttentionWaves][16][kKeyTile + 8];
+  constexpr unsigned kQb = kQueryBlocks;
+  constexpr unsigned kKb = kKeyBlocks;
   const unsigned lane = threadIdx.x % 32;
   const unsigned wave = threadIdx.x / 32;
   const unsigned head = blockIdx.y;
-  const unsigned q0 = (blockIdx.x * kAttentionWaves + wave) * 16;
+  const unsigned q0 = (blockIdx.x * kAttentionWaves + wave) * 16 * kQb;
   if (q0 >= count)
     return;
   const float kScale = 0.125F;  // 1 / sqrt(64)
@@ -277,98 +509,120 @@ __global__ void __launch_bounds__(32 * kAttentionWaves)
   const _Float16* qh = q + std::size_t{head} * padded * kHeadDim;
   const _Float16* kh = k + std::size_t{head} * padded * kHeadDim;
   const _Float16* vh = vt + std::size_t{head} * kHeadDim * padded;
-  Half16 query[kDimSteps];
+  Half16 query[kQb][kDimSteps];
 #pragma unroll
-  for (unsigned s = 0; s < kDimSteps; ++s)
-    query[s] = LoadHalf16(qh + std::size_t{q0 + row} * kHeadDim + s * 16);
-  Float8 acc[kDimSteps] = {};
-  float m[8], l[8];
+  for (unsigned j = 0; j < kQb; ++j)
 #pragma unroll
-  for (unsigned i = 0; i < 8; ++i) {
-    m[i] = -INFINITY;
-    l[i] = 0.0F;
+    for (unsigned s = 0; s < kDimSteps; ++s)
+      query[j][s] =
+          LoadHalf16(qh + std::size_t{q0 + j * 16 + row} * kHeadDim + s * 16);
+  Float8 acc[kQb][kDimSteps] = {};
+  float m[kQb], l[kQb];
+#pragma unroll
+  for (unsigned j = 0; j < kQb; ++j) {
+    m[j] = -INFINITY;
+    l[j] = 0.0F;
   }
-  constexpr unsigned kBlocks = kKeyTile / 16;
-  for (unsigned key0 = 0; key0 < count; key0 += kKeyTile) {
-    Float8 score[kBlocks] = {};
+  for (unsigned key0 = 0; key0 < count; key0 += 16 * kKb) {
+    Float8 score[kQb][kKb] = {};
 #pragma unroll
-    for (unsigned b = 0; b < kBlocks; ++b) {
+    for (unsigned b = 0; b < kKb; ++b) {
 #pragma unroll
       for (unsigned s = 0; s < kDimSteps; ++s) {
-        score[b] =
-            Wmma(query[s],
-                 LoadHalf16(kh + std::size_t{key0 + b * 16 + row} * kHeadDim +
-                            s * 16),
-                 score[b]);
+        const Half16 key = LoadHalf16(
+            kh + std::size_t{key0 + b * 16 + row} * kHeadDim + s * 16);
+#pragma unroll
+        for (unsigned j = 0; j < kQb; ++j)
+          score[j][b] = Wmma(key, query[j][s], score[j][b]);
       }
     }
+    // Keys past `count` (padding) take no weight.
+    const bool partial = key0 + 16 * kKb > count;
 #pragma unroll
-    for (unsigned i = 0; i < 8; ++i) {
-      float x[kBlocks];
+    for (unsigned j = 0; j < kQb; ++j) {
       float maximum = -INFINITY;
 #pragma unroll
-      for (unsigned b = 0; b < kBlocks; ++b) {
-        x[b] = key0 + b * 16 + row < count ? score[b][i] * kScale : -INFINITY;
-        maximum = fmaxf(maximum, x[b]);
-      }
+      for (unsigned b = 0; b < kKb; ++b)
 #pragma unroll
-      for (unsigned offset = 8; offset > 0; offset /= 2)
-        maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 32));
-      const float next = fmaxf(m[i], maximum);
-      const float alpha = __expf(m[i] - next);
+        for (unsigned i = 0; i < 8; ++i) {
+          float x = score[j][b][i] * kScale;
+          if (partial && key0 + b * 16 + 2 * i + half >= count)
+            x = -INFINITY;
+          score[j][b][i] = x;
+          maximum = fmaxf(maximum, x);
+        }
+      maximum = fmaxf(maximum, __shfl_xor(maximum, 16, 32));
+      const float next = fmaxf(m[j], maximum);
+      const float alpha = __expf(m[j] - next);
+      m[j] = next;
       float sum = 0.0F;
 #pragma unroll
-      for (unsigned b = 0; b < kBlocks; ++b) {
-        const float p = __expf(x[b] - next);
-        sum += p;
-        p_lds[wave][2 * i + half][b * 16 + row] = static_cast<_Float16>(p);
-      }
+      for (unsigned b = 0; b < kKb; ++b)
 #pragma unroll
-      for (unsigned offset = 8; offset > 0; offset /= 2)
-        sum += __shfl_xor(sum, offset, 32);
-      l[i] = l[i] * alpha + sum;
-      m[i] = next;
+        for (unsigned i = 0; i < 8; ++i) {
+          const float p = __expf(score[j][b][i] - next);
+          score[j][b][i] = p;
+          sum += p;
+        }
+      sum += __shfl_xor(sum, 16, 32);
+      l[j] = l[j] * alpha + sum;
 #pragma unroll
       for (unsigned c = 0; c < kDimSteps; ++c)
-        acc[c][i] *= alpha;
+        acc[j][c] *= alpha;
     }
-    // A wave's LDS accesses complete in order; the barriers only keep the
-    // compiler from moving them across the exchange.
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
-    __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
 #pragma unroll
-    for (unsigned b = 0; b < kBlocks; ++b) {
-      const Half16 probabilities = LoadHalf16(&p_lds[wave][row][b * 16]);
+    for (unsigned b = 0; b < kKb; ++b) {
+      // P^T for this key block: key 2i + h comes from the lane of half h.
+      Half16 probabilities[kQb];
+#pragma unroll
+      for (unsigned j = 0; j < kQb; ++j) {
+#pragma unroll
+        for (unsigned t = 0; t < 4; ++t) {
+          union {
+            _Float16 h[2];
+            int bits;
+          } mine, other;
+          mine.h[0] = static_cast<_Float16>(score[j][b][2 * t]);
+          mine.h[1] = static_cast<_Float16>(score[j][b][2 * t + 1]);
+          other.bits = __shfl_xor(mine.bits, 16, 32);
+          const auto& even = half == 0 ? mine : other;
+          const auto& odd = half == 0 ? other : mine;
+          probabilities[j][4 * t + 0] = even.h[0];
+          probabilities[j][4 * t + 1] = odd.h[0];
+          probabilities[j][4 * t + 2] = even.h[1];
+          probabilities[j][4 * t + 3] = odd.h[1];
+        }
+      }
 #pragma unroll
       for (unsigned c = 0; c < kDimSteps; ++c) {
-        acc[c] = Wmma(
-            probabilities,
-            LoadHalf16(vh + std::size_t{c * 16 + row} * padded + key0 + b * 16),
-            acc[c]);
+        const Half16 value =
+            LoadHalf16(vh + std::size_t{c * 16 + row} * padded + key0 + b * 16);
+#pragma unroll
+        for (unsigned j = 0; j < kQb; ++j)
+          acc[j][c] = Wmma(value, probabilities[j], acc[j][c]);
       }
     }
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
-    __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
   }
 #pragma unroll
-  for (unsigned c = 0; c < kDimSteps; ++c) {
-    const unsigned d = c * 16 + row;
+  for (unsigned j = 0; j < kQb; ++j) {
+    const unsigned token = q0 + j * 16 + row;
+    if (token >= count)
+      continue;
+    const float inverse = 1.0F / l[j];
+    Act* o = out + std::size_t{token} * kHidden + head * kHeadDim;
 #pragma unroll
-    for (unsigned i = 0; i < 8; ++i) {
-      const unsigned token = q0 + 2 * i + half;
-      if (token < count)
-        out[std::size_t{token} * kHidden + head * kHeadDim + d] =
-            ToAct(acc[c][i] / l[i]);
-    }
+    for (unsigned c = 0; c < kDimSteps; ++c)
+#pragma unroll
+      for (unsigned i = 0; i < 8; ++i)
+        o[c * 16 + 2 * i + half] = ToAct(acc[j][c][i] * inverse);
   }
 }
 
 /// silu(min(gate, limit)) * clamp(up, -limit, limit) from fused
 /// [count][gate | up] rows of width 2 * `ffn` plus optional biases, as
 /// binary16 [count][ffn] rows.
-__global__ void SwiGluClamp(const float* gate_up, const float* gate_bias,
+template<class In>
+__global__ void SwiGluClamp(const In* gate_up, const float* gate_bias,
                             const float* up_bias, Act* output, unsigned ffn,
                             float limit, std::size_t count) {
   const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
@@ -376,15 +630,17 @@ __global__ void SwiGluClamp(const float* gate_up, const float* gate_bias,
     return;
   const std::size_t row = i / ffn;
   const unsigned j = i % ffn;
-  float gate = gate_up[row * 2 * ffn + j];
-  float up = gate_up[row * 2 * ffn + ffn + j];
+  float gate = static_cast<float>(gate_up[row * 2 * ffn + j]);
+  float up = static_cast<float>(gate_up[row * 2 * ffn + ffn + j]);
   if (gate_bias != nullptr) {
     gate += gate_bias[j];
     up += up_bias[j];
   }
   gate = fminf(gate, limit);
   up = fminf(fmaxf(up, -limit), limit);
-  output[i] = ToAct(gate / (1.0F + __expf(-gate)) * up);
+  // A binary16 GEMM output may be infinite: silu(-inf) is 0, not NaN.
+  const float silu = gate > -80.0F ? gate / (1.0F + __expf(-gate)) : 0.0F;
+  output[i] = ToAct(silu * up);
 }
 
 /// out[i] = binary16(x[i] + bias[i % width]).
@@ -437,6 +693,7 @@ struct Encoder::Impl {
   std::atomic<std::size_t> resident_bytes{0};
   hipStream_t stream{nullptr};
   hipblasHandle_t blas{nullptr};
+  std::unique_ptr<LtGemm> lt;
   bool uploaded{false};
   std::size_t uploaded_bytes{0};
   Allocation patch, patch_bias, post_ln, merger, merger_bias, fc, post_norm,
@@ -459,6 +716,7 @@ struct Encoder::Impl {
     if (stream != nullptr)
       (void)hipStreamSynchronize(stream);
     layers.clear();
+    lt.reset();
     if (blas != nullptr)
       (void)hipblasDestroy(blas);
     if (stream != nullptr)
@@ -511,6 +769,11 @@ struct Encoder::Impl {
     if (blas == nullptr)
       CheckBlas(hipblasCreate(&blas));
     CheckBlas(hipblasSetStream(blas, stream));
+    if (lt == nullptr) {
+      lt = std::make_unique<LtGemm>();
+      if (!lt->Tune(stream))
+        lt.reset();
+    }
     uploaded_bytes = 0;
     const Weights& W = weights;
     // The two frames of a still image see the same pixels: one kernel.
@@ -569,14 +832,24 @@ struct Encoder::Impl {
     uploaded = true;
   }
 
-  /// y[rows][out] = x[rows][in] * W[out][in]^T with binary16 inputs.
-  void Gemm(const Allocation& w, const Act* x, float* y, unsigned rows,
-            unsigned out, unsigned in) {
+  /// y[rows][out] = x[rows][in] * W[out][in]^T with binary16 inputs and
+  /// FP32 accumulation; y is FP32 or binary16. With `bias`, true when the
+  /// GEMM added it (in FP32, before rounding y); false leaves it to the
+  /// caller.
+  template<class Out>
+  bool Gemm(const Allocation& w, const Act* x, Out* y, unsigned rows,
+            unsigned out, unsigned in, const float* bias = nullptr) {
+    const hipDataType type = std::is_same_v<Out, float> ? HIP_R_32F : HIP_R_16F;
+    if (lt != nullptr &&
+        lt->Run(w.data, x, y, type, bias, rows, out, in, stream)) {
+      return bias != nullptr;
+    }
     constexpr float alpha = 1, beta = 0;
     CheckBlas(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, out, rows, in,
                             &alpha, w.data, HIP_R_16F, in, x, HIP_R_16F, in,
-                            &beta, y, HIP_R_32F, out, HIPBLAS_COMPUTE_32F,
+                            &beta, y, type, out, HIPBLAS_COMPUTE_32F,
                             HIPBLAS_GEMM_DEFAULT));
+    return false;
   }
 };
 
@@ -744,7 +1017,8 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   auto* k = q + head_values;
   auto* vt = k + head_values;
   const dim3 attention_grid(
-      (padded / 16 + kAttentionWaves - 1) / kAttentionWaves, kHeads);
+      (padded / (16 * kQueryBlocks) + kAttentionWaves - 1) / kAttentionWaves,
+      kHeads);
   const float limit = I.weights.swiglu_clamp;
   for (unsigned l = 0; l < kLayers; ++l) {
     check_cancelled();
@@ -752,10 +1026,13 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     RmsNormHalf<<<count, kThreads, 0, stream>>>(
         hidden.As<float>(), L.ln1.As<float>(), normed.As<Act>(), nullptr,
         kHidden);
-    I.Gemm(L.qkv, normed.As<Act>(), work.As<float>(), count, kQkv, kHidden);
+    const bool qkv_biased =
+        I.Gemm(L.qkv, normed.As<Act>(), work.As<Narrow>(), count, kQkv, kHidden,
+               L.qkv_bias.As<float>());
     QkvPost<<<count * kHeads, 96, 0, stream>>>(
-        work.As<float>(), L.qkv_bias.As<float>(), L.q_norm.As<float>(),
-        L.k_norm.As<float>(), cos, sin, patch_row, patch_col, q, k, vt, padded);
+        work.As<Narrow>(), qkv_biased ? nullptr : L.qkv_bias.As<float>(),
+        L.q_norm.As<float>(), L.k_norm.As<float>(), cos, sin, patch_row,
+        patch_col, q, k, vt, padded);
     FusedAttention<<<attention_grid, 32 * kAttentionWaves, 0, stream>>>(
         q, k, vt, attention.As<Act>(), count, padded);
     I.Gemm(L.out, attention.As<Act>(), work.As<float>(), count, kHidden,
@@ -767,12 +1044,14 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     RmsNormHalf<<<count, kThreads, 0, stream>>>(
         hidden.As<float>(), L.ln2.As<float>(), normed.As<Act>(), nullptr,
         kHidden);
-    I.Gemm(L.gate_up, normed.As<Act>(), work.As<float>(), count, kGateUp,
-           kHidden);
-    const float* gate_bias = L.gate_up_bias.As<float>();
+    const bool gate_biased =
+        I.Gemm(L.gate_up, normed.As<Act>(), work.As<Narrow>(), count, kGateUp,
+               kHidden, L.gate_up_bias.As<float>());
+    const float* gate_bias = gate_biased ? nullptr : L.gate_up_bias.As<float>();
     SwiGluClamp<<<Blocks(std::size_t{count} * kFfn), kThreads, 0, stream>>>(
-        work.As<float>(), gate_bias, gate_bias + kFfn, normed.As<Act>(), kFfn,
-        limit, count);
+        work.As<Narrow>(), gate_bias,
+        gate_bias != nullptr ? gate_bias + kFfn : nullptr, normed.As<Act>(),
+        kFfn, limit, count);
     I.Gemm(L.down, normed.As<Act>(), work.As<float>(), count, kHidden, kFfn);
     AddBiasResidual<<<Blocks(std::size_t{count} * kHidden), kThreads, 0,
                       stream>>>(hidden.As<float>(), work.As<float>(),

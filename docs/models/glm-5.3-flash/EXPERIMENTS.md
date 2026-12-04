@@ -861,3 +861,46 @@ llama.cpp, has no low-detail layout and ignores the field. Run after the
 other suites, `image-count`'s first control request captured only its
 stable-prefix checkpoint, so the repeat reused 55 of 58 tokens; alone it
 captures both and the repeat reuses all 58. Not yet explained.
+
+## E27: Vision encoder speed
+
+One encode, `glm53_vision_probe --repeat`, before and after:
+
+| Image | Before | After |
+| --- | ---: | ---: |
+| 640 x 488 (1,656 patches, 414 rows) | 277 ms | 76 ms |
+| 3301 x 2513 (31,824 patches, 7,956 rows) | 12.7 s | 4.13 s |
+
+The large image's 12.7 s was 7.0 s of attention (about 14 TFLOPS) and
+5.3 s of hipBLAS GEMMs. hipBLAS's GemmEx (binary16 in, FP32 out) chose a
+generic kernel at 5-6 TFLOPS for every encoder shape.
+
+- GEMMs go through hipBLASLt. Its first heuristic candidate for FP32 output
+  is as slow as hipBLAS, but one solution runs at 26 TFLOPS for every
+  encoder shape and row count (1,656 to 31,824 rows). The encoder times the
+  candidates once on one shape when it uploads, then uses that solution in
+  every plan; hipBLAS remains the fallback.
+- QKV and gate/up write binary16 (about 43 TFLOPS), with their biases added
+  in FP32 inside the GEMM (hipBLASLt's bias epilogue). Their consumers round
+  to binary16 anyway. Adding the bias after rounding instead moved the
+  20-row thumbnail prompt's KL from 0.02 to 0.19. The output and down
+  projections feed the FP32 residual stream and keep FP32 output.
+- Attention is computed transposed (S^T = K Q^T, O^T += V^T P^T), so each
+  lane owns one query. The softmax max and sum become lane-local plus one
+  cross-half shuffle, and P^T goes to the next WMMA through four shuffles
+  instead of LDS. A wave holds two blocks of 16 queries, which share each K
+  and V fragment, and updates its softmax every 32 keys. Swept: 2 x 4
+  blocks 5.20 s, 2 x 2 4.39 s, 4 x 2 11.9 s, 4 x 1 7.9 s, 1 x 4 7.8 s
+  (more query blocks spill). Base-2 softmax with a skipped rescale was
+  slower (4.98 s). Attention went from 7.0 s to 3.2 s.
+
+Accuracy: projector output against the float64 reference, relative L2
+0.0085 (before 0.0079; llama.cpp 0.025). E26's FP64-scored prompts c1-c4,
+mean KL over text positions:
+
+| Build | c1 | c2 | c3 | c4 | Mean |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 0.039 | 0.069 | 0.020 | 0.035 | 0.041 |
+| After | 0.046 | 0.041 | 0.032 | 0.026 | 0.036 |
+
+`image-inputs` and `tool-images` pass on `result/bin/gufo`.

@@ -81,6 +81,7 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_glm53flash
     gufo_glm53flash_mmq
+    roc::hipblaslt
     gufo_ext_runtime
     gufo_ext_core
     gufo_ext_hip
