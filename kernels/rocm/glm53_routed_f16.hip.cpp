@@ -413,10 +413,14 @@ struct Format<23> {
   static constexpr bool kAligned = true;
   static constexpr bool kShareActivations = false;
   struct Tables {
-    _Float16 lut[16];
+    uint32_t lut2[256];
   };
   static __device__ void fill(Tables& t, int tid) {
-    if (tid < 16) t.lut[tid] = static_cast<_Float16>(kvalues_iq4nl[tid]);
+    if (tid < 256) {
+      const _Float16 lo = static_cast<_Float16>(kvalues_iq4nl[tid & 0xFu]);
+      const _Float16 hi = static_cast<_Float16>(kvalues_iq4nl[tid >> 4]);
+      t.lut2[tid] = __builtin_bit_cast(uint32_t, half2_t{lo, hi});
+    }
   }
   struct Sub {
     uint32_t q[4];
@@ -437,9 +441,10 @@ struct Format<23> {
     const uint32_t sh = (l >= 2) ? 4u : 0u;
     const half2_t sc = __builtin_bit_cast(half2_t, s.scale);
     const auto pair = [&](uint32_t w, uint32_t byte_lo) {
-      const uint32_t i0 = ((w >> (8 * byte_lo + sh)) & 0xFu);
-      const uint32_t i1 = ((w >> (8 * (byte_lo + 1) + sh)) & 0xFu);
-      return __builtin_bit_cast(uint32_t, half2_t{t.lut[i0], t.lut[i1]} * sc);
+      const uint32_t i0 = (w >> (8 * byte_lo + sh)) & 0xFu;
+      const uint32_t i1 = (w >> (8 * (byte_lo + 1) + sh)) & 0xFu;
+      const half2_t v = __builtin_bit_cast(half2_t, t.lut2[i0 | (i1 << 4)]);
+      return __builtin_bit_cast(uint32_t, v* sc);
     };
     out[0] = pair(w0, 0);
     out[1] = pair(w0, 2);
@@ -512,6 +517,29 @@ __device__ __forceinline__ uint32_t other_half(uint32_t v) {
 
 __device__ __forceinline__ float finite_or_zero(float v) { return __builtin_isfinite(v) ? v : 0.0f; }
 
+__device__ __forceinline__ void lds_barrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
+template<typename T>
+__device__ __forceinline__ void swap_halves(const T& mine, int h, T (&out)[2]) {
+  static_assert(sizeof(T) % sizeof(uint32_t) == 0);
+  constexpr int kN = sizeof(T) / sizeof(uint32_t);
+  struct Words {
+    uint32_t w[kN];
+  };
+  const Words src = __builtin_bit_cast(Words, mine);
+  Words w0, w1;
+#pragma unroll
+  for (int i = 0; i < kN; ++i) {
+    const uint32_t other = other_half(src.w[i]);
+    w0.w[i] = h ? other : src.w[i];
+    w1.w[i] = h ? src.w[i] : other;
+  }
+  out[0] = __builtin_bit_cast(T, w0);
+  out[1] = __builtin_bit_cast(T, w1);
+}
+
 template <int kType, bool kPair, bool kHalfOut>
 __global__ __launch_bounds__(256) void routed_f16_kernel(
     const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1,
@@ -575,32 +603,49 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
   __syncthreads();
 
   /* Weights: half-wave h loads the blocks of projection h (gate or up, or
-   * the second 16 rows) two blocks ahead; the halves swap their words across
-   * lanes. Ordinary loads: the 50-byte blocks share cache lines with the
-   * next block, which nontemporal loads fetched again from DRAM. */
+   * the second 16 rows). Narrow formats prefetch two blocks ahead; wide
+   * formats (IQ4_XS, Q6_K) prefetch one block ahead and swap only each
+   * sub-block across half-waves to stay within the VGPR budget. */
   const int h = lane / 16;
   const uint8_t* own = h ? wp[1] : wp[0];
   const uint32_t blocks = k / 256;
-  Block ring[2];
+  constexpr bool kWide = F::kWords >= 32;
+  Block ring[kWide ? 1 : 2];
   ring[0] = load_raw<F::kWords>(own);
-  if (blocks > 1) ring[1] = load_raw<F::kWords>(own + F::kBytes);
+  if constexpr (!kWide) {
+    if (blocks > 1)
+      ring[1] = load_raw<F::kWords>(own + F::kBytes);
+  }
   /* One copy of the block body (the kernel's code stays within the
    * instruction cache); the ring shifts by register moves. */
   for (uint32_t sb = 0; sb < blocks; ++sb) {
-    const Block mine = ring[0];
-    ring[0] = ring[1];
-    if (sb + 2 < blocks) ring[1] = load_raw<F::kWords>(own + (uint64_t)(sb + 2) * F::kBytes);
-    Block blk[2];
-#pragma unroll
-    for (int i = 0; i < F::kWords; ++i) {
-      const uint32_t other = other_half(mine.w[i]);
-      blk[0].w[i] = h ? other : mine.w[i];
-      blk[1].w[i] = h ? mine.w[i] : other;
+    Block mine = ring[0];
+    if constexpr (kWide) {
+      if (sb + 1 < blocks)
+        ring[0] = load_raw<F::kWords>(own + (uint64_t)(sb + 1) * F::kBytes);
+      if constexpr (!F::kAligned)
+        mine = realign(mine,
+                       (reinterpret_cast<uintptr_t>(own) + sb * F::kBytes) & 3);
+    } else {
+      ring[0] = ring[1];
+      if (sb + 2 < blocks)
+        ring[1] = load_raw<F::kWords>(own + (uint64_t)(sb + 2) * F::kBytes);
     }
-    if constexpr (!F::kAligned) {
+    Block blk[kWide ? 1 : 2];
+    if constexpr (!kWide) {
 #pragma unroll
-      for (int p = 0; p < 2; ++p)
-        blk[p] = realign(blk[p], (reinterpret_cast<uintptr_t>(wp[p]) + sb * F::kBytes) & 3);
+      for (int i = 0; i < F::kWords; ++i) {
+        const uint32_t other = other_half(mine.w[i]);
+        blk[0].w[i] = h ? other : mine.w[i];
+        blk[1].w[i] = h ? mine.w[i] : other;
+      }
+      if constexpr (!F::kAligned) {
+#pragma unroll
+        for (int p = 0; p < 2; ++p)
+          blk[p] = realign(
+              blk[p],
+              (reinterpret_cast<uintptr_t>(wp[p]) + sb * F::kBytes) & 3);
+      }
     }
 #pragma unroll
     for (int stage = 0; stage < kStages; ++stage) {
@@ -615,8 +660,13 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
       for (int jj = 0; jj < kStageK / 32; ++jj) {
         const int ib = stage * (kStageK / 32) + jj;
         typename F::Sub sub[2];
+        if constexpr (kWide) {
+          swap_halves(F::sub(mine, ib), h, sub);
+        } else {
 #pragma unroll
-        for (int p = 0; p < 2; ++p) sub[p] = F::sub(blk[p], ib);
+          for (int p = 0; p < 2; ++p)
+            sub[p] = F::sub(blk[p], ib);
+        }
 #pragma unroll
         for (int e2 = 0; e2 < 2; ++e2) {
           /* Each half-wave decodes one of the two groups (half h group
@@ -657,7 +707,7 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
 #pragma unroll
         for (int c = 0; c < kVec; ++c) reinterpret_cast<u32x4*>(act[1 - stage % 2] + as)[c] = next[c];
       }
-      __syncthreads();
+      lds_barrier();
     }
   }
 

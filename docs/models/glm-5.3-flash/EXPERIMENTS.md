@@ -941,3 +941,44 @@ ABBA benchmark (`result/bin/gufo bench -p 2048 -n 128 -d 0`, resident
 | MTP (2 drafts) | `tg128` | 58.69 / 58.72 (58.70) | 61.61 / 61.58 (61.59) | +4.9% |
 | AR (`none`) | `pp2048` | 553.95 / 552.94 (553.4) | 553.66 / 555.67 (554.7) | +0.2% |
 | AR (`none`) | `tg128` | 19.59 / 19.60 (19.60) | 19.82 / 19.82 (19.82) | +1.2% |
+
+## E29: Routed FP16 prefetch/VGPR/LUT, `hipblasSgemm` F32 router, register-cached mHC, MLA WMMA overlap
+
+Four prefill and verify kernel improvements on top of E28:
+
+1. **Routed FP16 (`kernels/rocm/glm53_routed_f16.hip.cpp`)**: replaced
+   `__syncthreads()` in the K-stage loop with `lds_barrier()`; replaced
+   `Format<23>` (`IQ4_XS`) `lut[16]` with a bank-conflict-free paired
+   `uint32_t lut2[256]`; for wide formats (`kWords >= 32`: `IQ4_XS`, `Q6_K`),
+   switched to 1-ahead weight prefetch and per-sub-block half-wave swaps
+   (`swap_halves`) to cut VGPR pressure.
+2. **F32 prefill router/indexer (`kernels/rocm/glm53_ops.hip.cpp`)**: routed
+   `glm53_matvec_small` (`type == 0`, `n > 16`) through `hipblasSgemm`
+   instead of scalar `GemmSmallKernel<false>`.
+3. **mHC norms (`kernels/rocm/glm53_ops.hip.cpp`, `runtime/glm53_decode.cpp`)**:
+   register-cached the per-thread intermediates in `HcPostNormKernel` and
+   `HcPreNormHalfKernel` to remove redundant DRAM round-trips, and added
+   `glm53_hc_post_norm_half` so prefill writes `flat_` directly as FP16 for
+   `hc_*_fn`.
+4. **MLA WMMA (`kernels/rocm/glm53_mla_wmma.hip.cpp`)**: added
+   `target("no-real-true16")`, set `Perm16` `permlanex16(..., true, true)`,
+   moved `wK()` after PV with `LdsBarrier()`, and reversed causal query
+   block order in prefill.
+
+A `kCols = 3` specialization in `glm53_expert_gemv.hip.cpp` was tested and
+reverted because `-ffast-math` reassociated `Q2_K`/`Q4_K` by 1 ulp against
+single-token decode (`glm53flash.expert_gemv`).
+
+All 5 `glm53flash.*` unit tests pass. Greedy 128-token output on resident
+`UD-Q2_K_XL` is identical across `E28 AR == E29 AR == E29 MTP`.
+
+ABBA benchmark (`result/bin/gufo bench -p 2048 -n 128 -d 0`, resident
+`UD-Q2_K_XL`, fresh process per arm; B1 MTP `pp2048` 515.4 reflected the
+first cold rocBLAS library load):
+
+| Mode | Metric | E28 (A1 / A2) | E29 (B1 / B2) | Change |
+| --- | --- | ---: | ---: | ---: |
+| MTP (2 drafts) | `pp2048` | 553.58 / 555.36 (554.5) | 515.38* / 559.00 | +0.8% (warm) |
+| MTP (2 drafts) | `tg128` | 61.64 / 61.60 (61.62) | 62.18 / 62.13 (62.15) | +0.9% |
+| AR (`none`) | `pp2048` | 554.90 / 554.57 (554.7) | 557.52 / 558.00 (557.8) | +0.6% |
+| AR (`none`) | `tg128` | 19.82 / 19.82 (19.82) | 19.82 / 19.82 (19.82) | neutral |

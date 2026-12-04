@@ -664,11 +664,18 @@ bool Decoder::HcPre(const DeviceTensor& fn, const DeviceTensor& scale,
                     bool flat_ready) {
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
-  bool ok = (flat_ready || glm53_rmsnorm(h_, nullptr, flat_, kHc * dm, n_,
-                                         c.rms_eps, stream_) == 0) &&
-            Matvec(fn, flat_, mixes_) &&
-            glm53_hc_coeffs(mixes_, F32(scale), F32(base), pre_, post_, comb_,
-                            c.hc_eps, c.hc_sinkhorn_iters, n_, stream_) == 0;
+  const bool flat_half =
+      flat_ready && n_ > kVerifyMax && !tap_ &&
+      DenseF16(fn.type, static_cast<std::uint32_t>(fn.dims[1]),
+               static_cast<std::uint32_t>(fn.dims[0]));
+  bool ok =
+      (flat_ready || glm53_rmsnorm(h_, nullptr, flat_, kHc * dm, n_, c.rms_eps,
+                                   stream_) == 0) &&
+      (flat_half ? MatvecHalf(fn, reinterpret_cast<const std::uint16_t*>(flat_),
+                              flat_, mixes_)
+                 : Matvec(fn, flat_, mixes_)) &&
+      glm53_hc_coeffs(mixes_, F32(scale), F32(base), pre_, post_, comb_,
+                      c.hc_eps, c.hc_sinkhorn_iters, n_, stream_) == 0;
   if (!tap_) {
     const bool write_half = n_ > kVerifyMax;
     ok = ok && glm53_hc_pre_norm_half(h_, pre_, F32(norm), xn_,
@@ -1272,23 +1279,43 @@ bool Decoder::RunTrunkDeviceX(std::uint32_t n, bool save_snaps) {
     const LayerWeights& L = model_.layers()[il];
     const int li = static_cast<int>(il);
     const bool fuse = !tap_;
+    const bool post_half_attn =
+        fuse && n_ > kVerifyMax &&
+        DenseF16(L.hc_ffn_fn.type,
+                 static_cast<std::uint32_t>(L.hc_ffn_fn.dims[1]),
+                 static_cast<std::uint32_t>(L.hc_ffn_fn.dims[0]));
     ok = HcPre(L.hc_attn_fn, L.hc_attn_scale, L.hc_attn_base, L.attn_norm, li,
                "hc_attn_pre", "attn_norm", flat_ready) &&
          (L.is_mla ? Mla(L, slot_[il], li) : Kda(L, slot_[il], li)) &&
-         (fuse ? glm53_hc_post_norm(out_, h_, post_, comb_, h_, flat_, dm, n_,
-                                    c.rms_eps, stream_) == 0
-               : glm53_hc_post(out_, h_, post_, comb_, h_, dm, n_, stream_) ==
-                     0);
+         (post_half_attn
+              ? glm53_hc_post_norm_half(out_, h_, post_, comb_, h_,
+                                        reinterpret_cast<std::uint16_t*>(flat_),
+                                        dm, n_, c.rms_eps, stream_) == 0
+          : fuse ? glm53_hc_post_norm(out_, h_, post_, comb_, h_, flat_, dm, n_,
+                                      c.rms_eps, stream_) == 0
+                 : glm53_hc_post(out_, h_, post_, comb_, h_, dm, n_, stream_) ==
+                       0);
     Emit("hc_attn_post", li, h_, kHc * dm);
     const bool fuse_next = fuse && (il + 1 < c.n_layer);
+    const bool post_half_ffn =
+        fuse_next && n_ > kVerifyMax &&
+        DenseF16(model_.layers()[il + 1].hc_attn_fn.type,
+                 static_cast<std::uint32_t>(
+                     model_.layers()[il + 1].hc_attn_fn.dims[1]),
+                 static_cast<std::uint32_t>(
+                     model_.layers()[il + 1].hc_attn_fn.dims[0]));
     ok = ok &&
          HcPre(L.hc_ffn_fn, L.hc_ffn_scale, L.hc_ffn_base, L.ffn_norm, li,
                "hc_ffn_pre", "ffn_norm", fuse) &&
          Ffn(L, li) &&
-         (fuse_next ? glm53_hc_post_norm(out_, h_, post_, comb_, h_, flat_, dm,
-                                         n_, c.rms_eps, stream_) == 0
-                    : glm53_hc_post(out_, h_, post_, comb_, h_, dm, n_,
-                                    stream_) == 0);
+         (post_half_ffn
+              ? glm53_hc_post_norm_half(out_, h_, post_, comb_, h_,
+                                        reinterpret_cast<std::uint16_t*>(flat_),
+                                        dm, n_, c.rms_eps, stream_) == 0
+          : fuse_next ? glm53_hc_post_norm(out_, h_, post_, comb_, h_, flat_,
+                                           dm, n_, c.rms_eps, stream_) == 0
+                      : glm53_hc_post(out_, h_, post_, comb_, h_, dm, n_,
+                                      stream_) == 0);
     flat_ready = fuse_next;
     Emit("l_out", li, h_, kHc * dm);
   }
@@ -1390,11 +1417,21 @@ bool Decoder::RunTrunkSliced(std::uint32_t n) {
     const bool fuse_next = il + 1 < c.n_layer;
     for (std::uint32_t off = 0; ok && off < n; off += slice_) {
       at(off, std::min(slice_, n - off));
+      const bool post_half_attn =
+          n_ > kVerifyMax &&
+          DenseF16(L.hc_ffn_fn.type,
+                   static_cast<std::uint32_t>(L.hc_ffn_fn.dims[1]),
+                   static_cast<std::uint32_t>(L.hc_ffn_fn.dims[0]));
       ok = HcPre(L.hc_attn_fn, L.hc_attn_scale, L.hc_attn_base, L.attn_norm, li,
                  "hc_attn_pre", "attn_norm", flat_ready) &&
            (L.is_mla ? Mla(L, slot_[il], li) : Kda(L, slot_[il], li)) &&
-           glm53_hc_post_norm(out_, h_, post_, comb_, h_, flat_, dm, n_,
-                              c.rms_eps, stream_) == 0 &&
+           (post_half_attn
+                ? glm53_hc_post_norm_half(
+                      out_, h_, post_, comb_, h_,
+                      reinterpret_cast<std::uint16_t*>(flat_), dm, n_,
+                      c.rms_eps, stream_) == 0
+                : glm53_hc_post_norm(out_, h_, post_, comb_, h_, flat_, dm, n_,
+                                     c.rms_eps, stream_) == 0) &&
            HcPre(L.hc_ffn_fn, L.hc_ffn_scale, L.hc_ffn_base, L.ffn_norm, li,
                  "hc_ffn_pre", "ffn_norm", true) &&
            (L.is_dense_ffn || Ffn(L, li, FfnPart::kRoute));
@@ -1411,11 +1448,22 @@ bool Decoder::RunTrunkSliced(std::uint32_t n) {
       at(off, std::min(slice_, n - off));
       // HcPre wrote this slice's FP16 FFN input in phase A.
       x_half_ready_ = n_ > kVerifyMax;
+      const bool post_half_ffn =
+          fuse_next && n_ > kVerifyMax &&
+          DenseF16(model_.layers()[il + 1].hc_attn_fn.type,
+                   static_cast<std::uint32_t>(
+                       model_.layers()[il + 1].hc_attn_fn.dims[1]),
+                   static_cast<std::uint32_t>(
+                       model_.layers()[il + 1].hc_attn_fn.dims[0]));
       ok = Ffn(L, li, L.is_dense_ffn ? FfnPart::kAll : FfnPart::kExperts) &&
-           (fuse_next ? glm53_hc_post_norm(out_, h_, post_, comb_, h_, flat_,
-                                           dm, n_, c.rms_eps, stream_) == 0
-                      : glm53_hc_post(out_, h_, post_, comb_, h_, dm, n_,
-                                      stream_) == 0);
+           (post_half_ffn ? glm53_hc_post_norm_half(
+                                out_, h_, post_, comb_, h_,
+                                reinterpret_cast<std::uint16_t*>(flat_), dm, n_,
+                                c.rms_eps, stream_) == 0
+            : fuse_next ? glm53_hc_post_norm(out_, h_, post_, comb_, h_, flat_,
+                                             dm, n_, c.rms_eps, stream_) == 0
+                        : glm53_hc_post(out_, h_, post_, comb_, h_, dm, n_,
+                                        stream_) == 0);
     }
     flat_ready = fuse_next;
   }

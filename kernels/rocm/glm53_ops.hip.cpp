@@ -4,9 +4,11 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
 
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 
 namespace {
 
@@ -366,15 +368,15 @@ __global__ void HcPostKernel(const float* x, const float* residual,
   }
 }
 
-__global__ void HcPostNormKernel(const float* x, const float* residual,
-                                 const float* post, const float* comb,
-                                 float* out, float* flat, uint32_t dim,
-                                 float eps) {
+template<bool kFlatHalf>
+__global__ void HcPostNormKernel(
+    const float* __restrict__ x, const float* __restrict__ residual,
+    const float* __restrict__ post, const float* __restrict__ comb,
+    float* __restrict__ out, void* __restrict__ flat, uint32_t dim, float eps) {
   __shared__ float red[32];
   const size_t t = blockIdx.x;
   const float* rt = residual + t * kHc * dim;
   float* ot = out + t * kHc * dim;
-  float* ft = flat + t * kHc * dim;
   const float* xt = x + t * dim;
   float pt[kHc];
   float ct[kHc * kHc];
@@ -383,6 +385,49 @@ __global__ void HcPostNormKernel(const float* x, const float* residual,
   for (int i = 0; i < kHc * kHc; ++i)
     ct[i] = comb[t * kHc * kHc + i];
   float ss = 0.0F;
+  constexpr int kMaxUnroll = 4;
+  if (dim <= kMaxUnroll * blockDim.x) {
+    float reg[kMaxUnroll][kHc];
+    for (int k = 0; k < kMaxUnroll; ++k) {
+      const uint32_t i = threadIdx.x + k * blockDim.x;
+      if (i >= dim)
+        break;
+      float r[kHc];
+      for (int s = 0; s < kHc; ++s)
+        r[s] = rt[s * dim + i];
+      const float xv = xt[i];
+      for (int d = 0; d < kHc; ++d) {
+        float sum = xv * pt[d];
+        for (int s = 0; s < kHc; ++s)
+          sum += r[s] * ct[d + kHc * s];
+        ot[d * dim + i] = sum;
+        reg[k][d] = sum;
+        ss += sum * sum;
+      }
+    }
+    ss = BlockSum(ss, red);
+    const float inv = 1.0F / sqrtf(ss / static_cast<float>(kHc * dim) + eps);
+    if constexpr (kFlatHalf) {
+      auto* fth = reinterpret_cast<_Float16*>(flat) + t * kHc * dim;
+      for (int k = 0; k < kMaxUnroll; ++k) {
+        const uint32_t i = threadIdx.x + k * blockDim.x;
+        if (i >= dim)
+          break;
+        for (int d = 0; d < kHc; ++d)
+          fth[d * dim + i] = static_cast<_Float16>(reg[k][d] * inv);
+      }
+    } else {
+      auto* ft = static_cast<float*>(flat) + t * kHc * dim;
+      for (int k = 0; k < kMaxUnroll; ++k) {
+        const uint32_t i = threadIdx.x + k * blockDim.x;
+        if (i >= dim)
+          break;
+        for (int d = 0; d < kHc; ++d)
+          ft[d * dim + i] = reg[k][d] * inv;
+      }
+    }
+    return;
+  }
   for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
     float r[kHc];
     for (int s = 0; s < kHc; ++s)
@@ -398,8 +443,15 @@ __global__ void HcPostNormKernel(const float* x, const float* residual,
   }
   ss = BlockSum(ss, red);
   const float inv = 1.0F / sqrtf(ss / static_cast<float>(kHc * dim) + eps);
-  for (uint32_t i = threadIdx.x; i < kHc * dim; i += blockDim.x)
-    ft[i] = ot[i] * inv;
+  if constexpr (kFlatHalf) {
+    auto* fth = reinterpret_cast<_Float16*>(flat) + t * kHc * dim;
+    for (uint32_t i = threadIdx.x; i < kHc * dim; i += blockDim.x)
+      fth[i] = static_cast<_Float16>(ot[i] * inv);
+  } else {
+    auto* ft = static_cast<float*>(flat) + t * kHc * dim;
+    for (uint32_t i = threadIdx.x; i < kHc * dim; i += blockDim.x)
+      ft[i] = ot[i] * inv;
+  }
 }
 
 __global__ void HcMeanKernel(const float* h, float* out, uint32_t dim) {
@@ -1788,7 +1840,34 @@ __global__ void HcPreNormHalfKernel(const float* __restrict__ h,
   const float p2 = pre[t * kHc + 2];
   const float p3 = pre[t * kHc + 3];
   float* xnt = xn + t * dim;
+  auto* xht = x_half != nullptr ? reinterpret_cast<_Float16*>(x_half + t * dim)
+                                : nullptr;
   float ss = 0.0F;
+  constexpr int kMaxUnroll = 16;
+  if (dim <= kMaxUnroll * blockDim.x) {
+    float reg[kMaxUnroll];
+    for (int k = 0; k < kMaxUnroll; ++k) {
+      const uint32_t i = threadIdx.x + k * blockDim.x;
+      if (i >= dim)
+        break;
+      const float v = p0 * ht[i] + p1 * ht[dim + i] + p2 * ht[2 * dim + i] +
+                      p3 * ht[3 * dim + i];
+      reg[k] = v;
+      ss += v * v;
+    }
+    ss = BlockSum(ss, red);
+    const float inv = 1.0F / sqrtf(ss / static_cast<float>(dim) + eps);
+    for (int k = 0; k < kMaxUnroll; ++k) {
+      const uint32_t i = threadIdx.x + k * blockDim.x;
+      if (i >= dim)
+        break;
+      const float v = reg[k] * inv * norm_w[i];
+      xnt[i] = v;
+      if (xht != nullptr)
+        xht[i] = static_cast<_Float16>(v);
+    }
+    return;
+  }
   for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
     const float v = p0 * ht[i] + p1 * ht[dim + i] + p2 * ht[2 * dim + i] +
                     p3 * ht[3 * dim + i];
@@ -1797,8 +1876,6 @@ __global__ void HcPreNormHalfKernel(const float* __restrict__ h,
   }
   ss = BlockSum(ss, red);
   const float inv = 1.0F / sqrtf(ss / static_cast<float>(dim) + eps);
-  auto* xht = x_half != nullptr ? reinterpret_cast<_Float16*>(x_half + t * dim)
-                                : nullptr;
   for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
     const float v = xnt[i] * inv * norm_w[i];
     xnt[i] = v;
@@ -1887,6 +1964,28 @@ int glm53_matvec_small(int type, const void* W, const float* x, float* out,
           <<<M, kBlock, 0, stream>>>(wf, x, out, M, K, n);
     return LaunchStatus();
   }
+  if (type == 0 && n > 16) {
+    static std::mutex blas_mu;
+    static hipblasHandle_t blas_handle = nullptr;
+    const std::lock_guard<std::mutex> lock(blas_mu);
+    if (blas_handle == nullptr) {
+      if (hipblasCreate(&blas_handle) != HIPBLAS_STATUS_SUCCESS)
+        blas_handle = nullptr;
+    }
+    if (blas_handle != nullptr &&
+        hipblasSetStream(blas_handle, stream) == HIPBLAS_STATUS_SUCCESS) {
+      const float alpha = 1.0F;
+      const float beta = 0.0F;
+      if (hipblasSgemm(blas_handle, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                       static_cast<int>(M), static_cast<int>(n),
+                       static_cast<int>(K), &alpha,
+                       static_cast<const float*>(W), static_cast<int>(K), x,
+                       static_cast<int>(K), &beta, out,
+                       static_cast<int>(M)) == HIPBLAS_STATUS_SUCCESS) {
+        return 0;
+      }
+    }
+  }
   if (n > 8 && K % kGemmK == 0 && (type == 8 || type == 0)) {
     const dim3 tiles((M + kGemmTile - 1) / kGemmTile,
                      (n + kGemmTile - 1) / kGemmTile);
@@ -1958,8 +2057,19 @@ int glm53_hc_post_norm(const float* x, const float* residual, const float* post,
                        uint32_t n, float eps, hipStream_t stream) {
   if (n == 0)
     return 0;
-  HcPostNormKernel<<<n, 1024, 0, stream>>>(x, residual, post, comb, out, flat,
-                                           dim, eps);
+  HcPostNormKernel<false>
+      <<<n, 1024, 0, stream>>>(x, residual, post, comb, out, flat, dim, eps);
+  return LaunchStatus();
+}
+
+int glm53_hc_post_norm_half(const float* x, const float* residual,
+                            const float* post, const float* comb, float* out,
+                            uint16_t* flat_half, uint32_t dim, uint32_t n,
+                            float eps, hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  HcPostNormKernel<true><<<n, 1024, 0, stream>>>(x, residual, post, comb, out,
+                                                 flat_half, dim, eps);
   return LaunchStatus();
 }
 

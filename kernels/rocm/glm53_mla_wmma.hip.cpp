@@ -1,3 +1,8 @@
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma clang attribute push(__attribute__((target("no-real-true16"))), \
+                             apply_to = function)
+#endif
+
 // Absorbed-MLA prefill attention for gfx1151 (WMMA f16, wave32).
 //
 // Ported and adapted from kyojin / exllamav3 `hipsp/sp_mla.cu` (MIT license),
@@ -33,8 +38,12 @@ constexpr float kLog2E = 1.4426950408889634F;
 constexpr float kLazy = 8.0F;
 
 __device__ __forceinline__ uint32_t Perm16(uint32_t x) {
-  return __builtin_amdgcn_permlanex16(x, x, 0x76543210U, 0xfedcba98U, false,
-                                      false);
+  return __builtin_amdgcn_permlanex16(x, x, 0x76543210U, 0xfedcba98U, true,
+                                      true);
+}
+
+__device__ __forceinline__ void LdsBarrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
 
 __device__ __forceinline__ float PermF(float x) {
@@ -79,7 +88,9 @@ __global__ void __launch_bounds__(512)
   const int mt = w & 3;
   const int qq = w >> 2;
 
-  const uint32_t t = blockIdx.x;
+  // Schedule heaviest causal queries first in prefill to avoid tail-wave
+  // stalls.
+  const uint32_t t = kSplitK ? blockIdx.x : (gridDim.x - 1U - blockIdx.x);
   const int sp = kSplitK ? static_cast<int>(blockIdx.y) : 0;
   const int32_t* cells = cells_all + static_cast<size_t>(t) * max_cells;
   const int nv = static_cast<int>(n_cells[t]);
@@ -209,10 +220,7 @@ __global__ void __launch_bounds__(512)
 #pragma unroll
     for (int i = 0; i < 8; ++i)
       spw[2 * i * 16] = s0[i];
-    __syncthreads();
-
-    if (more)
-      wK();
+    LdsBarrier();
 
     float sv[8];
 #pragma unroll
@@ -289,7 +297,9 @@ __global__ void __launch_bounds__(512)
           MakeH16(fv[tt % 3][0], fv[tt % 3][1]), pb, acc[tt]);
       __builtin_amdgcn_sched_barrier(0);
     }
-    __syncthreads();
+    if (more)
+      wK();
+    LdsBarrier();
   }
 
   ls += PermF(ls);
@@ -395,3 +405,7 @@ extern "C" int glm53_mla_attn_wmma_splitk(
       part_o, part_m, part_l, out, splits);
   return hipGetLastError() == hipSuccess ? 0 : 1;
 }
+
+#if defined(__HIP_DEVICE_COMPILE__)
+#pragma clang attribute pop
+#endif
