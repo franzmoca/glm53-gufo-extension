@@ -766,3 +766,22 @@ in any implementation. The structure matches (median rows 0.99997), and
 the GPU encoder's gate is end-to-end KL rather than an embedding bound.
 The JPEG decoded by stb_image instead of PIL: projector output relative L2
 0.068.
+
+GPU encoder (`vision/encoder.hip`: binary16 GEMM operands through hipBLAS,
+FP32 accumulation and residual stream, WMMA flash attention), stage outputs
+against the float64 reference on the same PNG:
+
+| Stage | Relative L2 |
+| --- | ---: |
+| Patch embedding | 5.0e-7 |
+| Block 0 / 11 / 23 | 1.3e-4 / 1.4e-3 / 0.022 |
+| ViT output | 0.011 |
+| Projector output | 0.0079 (llama.cpp CPU: 0.025) |
+
+Resizing matches Pillow's bicubic, which llama.cpp copies: patch embeddings
+within 6e-7 of the reference for an image enlarged to the minimum budget
+(101 x 77 -> 140 x 106 on a 140 x 112 canvas, 20 rows) and one reduced
+under the maximum (3301 x 2513 -> 2856 x 2174 on 2856 x 2184, 7,956 rows).
+The 101 x 77 image against llama.cpp: projector output relative L2 0.036,
+the same row count. One encode: 277 ms for 1,656 patches (414 rows), 12.1 s
+for 31,824 patches.

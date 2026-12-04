@@ -2,8 +2,9 @@
 
 Follows llama.cpp's mtmd_graph_glm4v with the glm5v preprocessor: each side
 aligned up to 28 within the pixel budget (never upscaled above the minimum),
-the content at the top left of a black canvas, CLIP standardization; two
-patch convolutions summed plus bias; 24 pre-norm blocks (RMSNorm, fused QKV
+the content resized with Pillow's bicubic to the top left of a black
+canvas, CLIP standardization; two patch convolutions summed plus bias; 24
+pre-norm blocks (RMSNorm, fused QKV
 with bias, per-head q/k RMSNorm, 2D vision RoPE, full attention, output
 projection with bias, RMSNorm, SwiGLU with bias and clamp); post RMSNorm; a
 2 x 2 patch merger, FC, LayerNorm, exact GELU and a clamped SwiGLU.
@@ -85,9 +86,10 @@ def main():
     content_h = max(1, min(ch, math.floor(height * scale)))
     content_w = max(1, min(cw, math.floor(width * scale)))
     if (content_w, content_h) != (width, height):
-        raise SystemExit("resize needed: compare an image that fits its canvas")
+        # Pillow's bicubic, which llama.cpp's RESIZE_ALGO_BICUBIC copies.
+        img = img.resize((content_w, content_h), Image.BICUBIC, reducing_gap=None)
     canvas = np.zeros((ch, cw, 3))
-    canvas[:height, :width] = np.asarray(img, dtype=np.float64)
+    canvas[:content_h, :content_w] = np.asarray(img, dtype=np.float64)
     pixels = (canvas / 255.0 - mean) / std  # [H][W][3]
 
     px, py = cw // PATCH, ch // PATCH
