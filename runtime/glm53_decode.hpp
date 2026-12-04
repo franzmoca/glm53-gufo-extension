@@ -122,6 +122,18 @@ public:
   /// chunk when all_logits is set (token-major, n_vocab floats each).
   bool Logits(std::vector<float>* out, std::string* error) const;
 
+  /// Device rows [count][d_model] which replace the token embeddings of
+  /// positions [position, position + count) in the trunk; the MTP layer
+  /// keeps the token embeddings. The caller keeps `data` alive while set.
+  struct InputRows {
+    std::uint32_t position{0};
+    std::uint32_t count{0};
+    const float* data{nullptr};
+  };
+  void set_input_rows(std::vector<InputRows> rows) {
+    input_rows_ = std::move(rows);
+  }
+
   /// Taps receive token-major data for every token of the chunk.
   void set_tap(Tap tap) { tap_ = std::move(tap); }
   void set_all_logits(bool all) { all_logits_ = all; }
@@ -176,6 +188,7 @@ private:
   float* Alloc(std::size_t floats);
   bool Forward(const std::int32_t* tokens, std::uint32_t n);
   bool RunTrunk(const std::int32_t* tokens, std::uint32_t n, bool save_snaps);
+  bool ApplyInputRows(std::uint32_t n);
   bool RunTrunkDeviceX(std::uint32_t n, bool save_snaps);
   bool RunTrunkSliced(std::uint32_t n);
   bool RunMtp(const std::int32_t* tokens, const float* h_in,
@@ -231,6 +244,7 @@ private:
   std::uint32_t logit_rows_ = 1;   // rows held in logits_
   std::uint32_t pool_stride_ = 0;  // pool_scores_ row stride
   bool all_logits_ = false;
+  std::vector<InputRows> input_rows_;
   Tap tap_;
   bool failed_ = false;
   std::vector<void*> owned_;

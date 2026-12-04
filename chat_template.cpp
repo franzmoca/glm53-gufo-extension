@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace gufo::models::glm53 {
@@ -82,10 +83,18 @@ public:
     out_ += text;
   }
 
+  /// An image part's markup; the part is recorded in rendering order.
+  void Image(std::string_view markup, const ChatMessage::ImagePart& part) {
+    out_ += markup;
+    images_.push_back(&part);
+  }
+
   std::string& str() { return out_; }
+  std::vector<const ChatMessage::ImagePart*>& images() { return images_; }
 
 private:
   std::string out_;
+  std::vector<const ChatMessage::ImagePart*> images_;
   std::vector<ContentSpan>* spans_;
 };
 
@@ -123,22 +132,22 @@ void Content(Writer& w, const ChatMessage& message, std::string_view image,
   const std::string full = message.content + message.framing_suffix;
   end = std::min(end, full.size());
   begin = std::min(begin, end);
-  std::vector<std::size_t> offsets;
-  offsets.reserve(message.images.size());
+  std::vector<std::pair<std::size_t, const ChatMessage::ImagePart*>> parts;
+  parts.reserve(message.images.size());
   for (const auto& part : message.images) {
-    offsets.push_back(std::min(part.offset, message.content.size()));
+    parts.emplace_back(std::min(part.offset, message.content.size()), &part);
   }
-  std::ranges::stable_sort(offsets);
+  std::ranges::stable_sort(parts, {}, [](const auto& p) { return p.first; });
   const std::string_view text = full;
   std::size_t cursor = begin;
-  for (const std::size_t offset : offsets) {
+  for (const auto& [offset, part] : parts) {
     if (offset < begin || offset > end)
       continue;
     if (offset > cursor) {
       w.Text(text.substr(cursor, offset - cursor));
       cursor = offset;
     }
-    w.Markup(image);
+    w.Image(image, *part);
   }
   if (cursor < end)
     w.Text(text.substr(cursor, end - cursor));
@@ -285,10 +294,10 @@ std::string_view EffortName(const ReasoningOptions& reasoning) {
 
 }  // namespace
 
-std::string RenderChat(const ext::ChatRequest& request,
-                       std::vector<std::size_t>* image_offsets,
-                       std::vector<ContentSpan>* content_spans,
-                       std::size_t* stable_prefix_bytes) {
+std::string RenderChat(
+    const ext::ChatRequest& request, std::vector<std::size_t>* image_offsets,
+    std::vector<ContentSpan>* content_spans, std::size_t* stable_prefix_bytes,
+    std::vector<const ChatMessage::ImagePart*>* image_parts) {
   const auto& messages = request.messages;
   if (messages.empty()) {
     throw std::invalid_argument("GLM-5.3 chat request has no messages");
@@ -410,6 +419,8 @@ std::string RenderChat(const ext::ChatRequest& request,
   }
   if (stable_prefix_bytes != nullptr)
     *stable_prefix_bytes = stable_bytes;
+  if (image_parts != nullptr)
+    *image_parts = std::move(w.images());
   return std::move(out);
 }
 

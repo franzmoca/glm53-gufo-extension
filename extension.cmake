@@ -12,6 +12,7 @@ gufo_extension_target(
     text_contract.cpp
     tool_calls.cpp
     vision/preprocess.cpp
+    vision/prompt.cpp
     vision/weights.cpp
   LINK_LIBRARIES
     gufo_ext_runtime

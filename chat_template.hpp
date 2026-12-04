@@ -60,12 +60,14 @@ struct ContentSpan {
 /// result is appended instead. `content_spans` receives the request-text
 /// byte ranges in order. `stable_prefix_bytes` receives how much of the
 /// result the request extended by this turn's reply and a user message
-/// renders identically.
+/// renders identically. `image_parts` receives the rendered image parts in
+/// order, one per image offset.
 [[nodiscard]] std::string RenderChat(
     const ext::ChatRequest& request,
     std::vector<std::size_t>* image_offsets = nullptr,
     std::vector<ContentSpan>* content_spans = nullptr,
-    std::size_t* stable_prefix_bytes = nullptr);
+    std::size_t* stable_prefix_bytes = nullptr,
+    std::vector<const ext::ChatMessage::ImagePart*>* image_parts = nullptr);
 
 }  // namespace gufo::models::glm53
 

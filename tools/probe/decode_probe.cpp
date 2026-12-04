@@ -4,7 +4,7 @@
 //   glm53_decode_probe MODEL.gguf "prompt" [--generate N] [--tap]
 //                      [--chunk N] [--context N]
 //                      [--tokens FILE] [--dump DIR [--dump-regex RE]]
-//                      [--logits-only]
+//                      [--logits-only] [--rows POS:FILE]...
 //                      [--stream-experts [--expert-cache-bytes N]]
 //
 // --stream-experts streams the trunk's routed experts through Gufo's expert
@@ -18,6 +18,10 @@
 // --logits-only writes only the logits and installs no tap: a tap switches
 // some kernels (2-8 token chunks run the chunked FP16 KDA instead of the
 // fused recurrence), so only this measures the path serving runs.
+//
+// --rows replaces the input embeddings from position POS with FILE's F32
+// rows of d_model values (an image's, from glm53_vision_probe or
+// tools/oracle/mtmd_dump); a -1 in --tokens stands for `<|image|>`.
 //
 // --tap prints every named intermediate as "name-layer sum first3 last3"
 // over all prompt tokens, in llama-eval-callback's form, for comparison
@@ -34,6 +38,7 @@
 #include <numeric>
 #include <regex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "runtime/glm53_decode.hpp"
@@ -61,6 +66,7 @@ int main(int argc, char** argv) {
   bool tap = false;
   bool logits_only = false;
   const char* tokens_file = nullptr;
+  std::vector<std::pair<std::size_t, std::string>> row_files;
   std::string dump_dir;
   std::regex dump_regex(".*");
   gufo::models::glm53::LoadOptions load_options;
@@ -81,6 +87,15 @@ int main(int argc, char** argv) {
       dump_dir = argv[++i];
     } else if (std::strcmp(argv[i], "--dump-regex") == 0 && i + 1 < argc) {
       dump_regex = std::regex(argv[++i]);
+    } else if (std::strcmp(argv[i], "--rows") == 0 && i + 1 < argc) {
+      const std::string spec = argv[++i];
+      const auto colon = spec.find(':');
+      if (colon == std::string::npos) {
+        std::fprintf(stderr, "--rows takes POS:FILE\n");
+        return 2;
+      }
+      row_files.emplace_back(std::stoul(spec.substr(0, colon)),
+                             spec.substr(colon + 1));
     } else if (std::strcmp(argv[i], "--logits-only") == 0) {
       logits_only = true;
     } else if (std::strcmp(argv[i], "--stream-experts") == 0) {
@@ -122,6 +137,39 @@ int main(int argc, char** argv) {
   } else {
     prompt = model->tokenizer().Encode(argv[2]);
   }
+  const std::int32_t image_token = model->tokenizer().Find("<|image|>");
+  for (auto& t : prompt) {
+    if (t == -1)
+      t = image_token;
+  }
+  std::vector<Decoder::InputRows> input_rows;
+  std::vector<void*> row_buffers;
+  const std::size_t dm = model->config().d_model;
+  for (const auto& [position, path] : row_files) {
+    std::vector<float> host;
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+      float v = 0;
+      while (std::fread(&v, sizeof(float), 1, f) == 1)
+        host.push_back(v);
+      std::fclose(f);
+    }
+    if (host.empty() || host.size() % dm != 0) {
+      std::fprintf(stderr, "%s: not rows of %zu floats\n", path.c_str(), dm);
+      return 1;
+    }
+    void* device = nullptr;
+    if (hipMalloc(&device, host.size() * sizeof(float)) != hipSuccess ||
+        hipMemcpy(device, host.data(), host.size() * sizeof(float),
+                  hipMemcpyHostToDevice) != hipSuccess) {
+      std::fprintf(stderr, "cannot upload %s\n", path.c_str());
+      return 1;
+    }
+    row_buffers.push_back(device);
+    input_rows.push_back({static_cast<std::uint32_t>(position),
+                          static_cast<std::uint32_t>(host.size() / dm),
+                          static_cast<const float*>(device)});
+  }
+  dec->set_input_rows(input_rows);
   std::printf("prompt tokens:");
   for (auto t : prompt)
     std::printf(" %d", t);

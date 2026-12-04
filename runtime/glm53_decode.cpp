@@ -1439,11 +1439,29 @@ bool Decoder::RunTrunk(const std::int32_t* tokens, std::uint32_t n,
   }
   if (hipMemcpyAsync(x_, embed_host_.data(),
                      static_cast<std::size_t>(n) * dm * sizeof(float),
-                     hipMemcpyHostToDevice, stream_) != hipSuccess) {
+                     hipMemcpyHostToDevice, stream_) != hipSuccess ||
+      !ApplyInputRows(n)) {
     failed_ = true;
     return false;
   }
   return RunTrunkDeviceX(n, save_snaps);
+}
+
+bool Decoder::ApplyInputRows(std::uint32_t n) {
+  const std::size_t dm = model_.config().d_model;
+  for (const InputRows& rows : input_rows_) {
+    const std::uint32_t begin = std::max(rows.position, pos_);
+    const std::uint32_t end = std::min(rows.position + rows.count, pos_ + n);
+    if (begin >= end)
+      continue;
+    if (hipMemcpyAsync(x_ + (begin - pos_) * dm,
+                       rows.data + (begin - rows.position) * dm,
+                       (end - begin) * dm * sizeof(float),
+                       hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool Decoder::RunMtp(const std::int32_t* tokens, const float* h_in,
@@ -1499,6 +1517,7 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
     model_.Embed(tokens[0], embed_host_.data());
     ok = hipMemcpyAsync(x_, embed_host_.data(), dm * sizeof(float),
                         hipMemcpyHostToDevice, stream_) == hipSuccess &&
+         ApplyInputRows(1) &&
          hipMemcpyAsync(d_pos_, &pos_, sizeof(std::uint32_t),
                         hipMemcpyHostToDevice, stream_) == hipSuccess;
     if (ok && decode_graph_exec_ != nullptr) {

@@ -268,8 +268,9 @@ Steps, each against llama.cpp's `mtmd` on the same image:
    against step 1.
 3. GPU encoder (BF16 weights, FP32 accumulation): cosine against the
    reference, time per 448 px image.
-4. Preprocessing and prompt construction (spans that a prompt step never
-   splits, cache identity extended at each image), runner and server.
+4. Preprocessing and prompt construction (cache identity extended at each
+   image), runner and server. Done (E25): attention is causal, so a prompt
+   step may end inside an image and no span is declared.
 5. Greedy replies and logit KL on image prompts against llama.cpp; suites
    `image-inputs` and `tool-images`.
 

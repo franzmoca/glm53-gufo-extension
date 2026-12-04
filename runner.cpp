@@ -14,6 +14,7 @@
 #include <gufo/ext/text.hpp>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -28,6 +29,9 @@
 #include "runtime/glm53_model.hpp"
 #include "runtime/tokenizer.hpp"
 #include "text_contract.hpp"
+#include "vision/encoder.hpp"
+#include "vision/prompt.hpp"
+#include "vision/weights.hpp"
 
 namespace gufo::models::glm53 {
 namespace {
@@ -119,6 +123,12 @@ std::vector<std::uint8_t> ProcessIdentity(const void* model,
   return {canonical.begin(), canonical.end()};
 }
 
+/// A prompt with images: the encoder's rows replace the embeddings of its
+/// `<|image|>` placeholders during prefill.
+struct Glm53ImageContext final : TextPromptContext {
+  std::shared_ptr<const vision::Prompt> prompt;
+};
+
 class Glm53TextRunnerState final : public TextRunnerState {
 public:
   Glm53TextRunnerState(Decoder& session, cache::Adapter& adapter,
@@ -131,6 +141,20 @@ public:
     lookup_.Clear();
   }
 
+  /// The prompt's images and the embeddings encoded so far, by image.
+  void set_images(std::shared_ptr<const vision::Prompt> prompt) {
+    if (prompt != images_)
+      embeddings_.clear();
+    images_ = std::move(prompt);
+    if (images_ != nullptr)
+      embeddings_.resize(images_->images.size());
+  }
+  [[nodiscard]] const vision::Prompt* images() const { return images_.get(); }
+  [[nodiscard]] std::vector<std::shared_ptr<const vision::Encoder::Embedding>>&
+  embeddings() {
+    return embeddings_;
+  }
+
   [[nodiscard]] Decoder& session() const { return *session_; }
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
@@ -140,6 +164,8 @@ public:
 
 private:
   speculative::PromptLookup<std::int32_t> lookup_;
+  std::shared_ptr<const vision::Prompt> images_;
+  std::vector<std::shared_ptr<const vision::Encoder::Embedding>> embeddings_;
   Decoder* session_{nullptr};
   cache::Adapter* adapter_{nullptr};
   cache::Slot* slot_{nullptr};
@@ -192,8 +218,10 @@ public:
   Glm53TextRunner(std::shared_ptr<Model> model, std::string model_name,
                   std::uint32_t max_context, std::string artifact_fingerprint,
                   std::size_t sessions, bool use_mtp, std::uint32_t mtp_drafts,
-                  std::size_t ram_share_bytes)
+                  std::size_t ram_share_bytes,
+                  std::shared_ptr<vision::Encoder> encoder)
       : model_(std::move(model)),
+        encoder_(std::move(encoder)),
         model_name_(std::move(model_name)),
         max_context_(max_context),
         sessions_(sessions),
@@ -259,7 +287,7 @@ public:
         .max_context = max_context_,
         .capabilities =
             TextRunnerCapabilities{
-                .supports_vision = false,
+                .supports_vision = encoder_ != nullptr,
                 .incremental_prefill = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
@@ -294,7 +322,8 @@ public:
     }
     return {
         .resident_weights_bytes =
-            static_cast<std::size_t>(model_->weight_bytes()),
+            static_cast<std::size_t>(model_->weight_bytes()) +
+            (encoder_ != nullptr ? encoder_->ResidentBytes() : 0),
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = std::nullopt,
         .temporary_scratch_bytes = std::nullopt,
@@ -362,6 +391,16 @@ public:
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override {
+    if (HasImages(request)) {
+      auto prompt = std::make_shared<const vision::Prompt>(Images(request));
+      auto context = std::make_shared<Glm53ImageContext>();
+      context->cache_identity = prompt->cache_identity;
+      context->cache_prefixes = prompt->cache_prefixes;
+      context->prompt = prompt;
+      return TextPreparedPrompt{RunnerTokens(prompt->tokens),
+                                std::move(context),
+                                prompt->stable_prefix_tokens};
+    }
     std::vector<ContentSpan> spans;
     std::size_t stable = 0;
     const std::string rendered = RenderChat(request, nullptr, &spans, &stable);
@@ -373,6 +412,30 @@ public:
     prepared.cache_prefix_tokens = model_->tokenizer().TokensBefore(
         rendered, stable, prepared.tokens.size(), spans);
     return prepared;
+  }
+
+  [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
+      const ChatRequest& request) const override {
+    if (HasImages(request))
+      return Images(request).tokens.size();
+    const auto prompt = PreparePrompt(request);
+    if (!prompt)
+      return std::nullopt;
+    return prompt->tokens.size();
+  }
+
+  void SetPromptContext(
+      TextRunnerState& state,
+      std::shared_ptr<const TextPromptContext> context) const override {
+    std::shared_ptr<const vision::Prompt> prompt;
+    if (context != nullptr) {
+      const auto* images =
+          dynamic_cast<const Glm53ImageContext*>(context.get());
+      if (images == nullptr)
+        throw std::invalid_argument("invalid GLM-5.3 Flash prompt context");
+      prompt = images->prompt;
+    }
+    RequireState(state).set_images(std::move(prompt));
   }
 
   [[nodiscard]] std::string Decode(
@@ -408,10 +471,12 @@ public:
         std::min<std::size_t>(max_input_tokens, prompt.size() - offset);
     const auto tokens = EngineTokens(prompt.subspan(offset, consumed));
     glm.lookup().BeginRequest();
+    SetInputRows(glm, offset, offset + consumed);
     std::string error;
-    if (!glm.session().Prefill(tokens.data(), tokens.size(), &error)) {
+    const bool ok = glm.session().Prefill(tokens.data(), tokens.size(), &error);
+    glm.session().set_input_rows({});
+    if (!ok)
       throw std::runtime_error("GLM-5.3 Flash prefill failed: " + error);
-    }
     glm.set_position(offset + consumed);
     return {.consumed_tokens = consumed,
             .decode_ready = (offset + consumed == prompt.size())};
@@ -560,6 +625,55 @@ private:
     return model_->tokenizer().Decode(token);
   }
 
+  static bool HasImages(const ChatRequest& request) {
+    return std::ranges::any_of(request.messages,
+                               [](const auto& m) { return !m.images.empty(); });
+  }
+
+  vision::Prompt Images(const ChatRequest& request) const {
+    if (encoder_ == nullptr) {
+      throw std::invalid_argument(
+          "image input requires the GLM-5.3 Flash mmproj-BF16.gguf sidecar");
+    }
+    const vision::Weights& weights = encoder_->weights();
+    return vision::Prepare(request, model_->tokenizer(),
+                           {.encoder_identity = encoder_->identity(),
+                            .min_pixels = weights.min_pixels,
+                            .max_pixels = weights.max_pixels});
+  }
+
+  /// Encodes the images whose rows fall in [begin, end) and points the
+  /// decoder at them; embeddings of images ending before `end` are dropped
+  /// after use by the next call.
+  void SetInputRows(Glm53TextRunnerState& glm, std::size_t begin,
+                    std::size_t end) const {
+    const vision::Prompt* images = glm.images();
+    if (images == nullptr)
+      return;
+    auto& embeddings = glm.embeddings();
+    std::vector<Decoder::InputRows> rows;
+    for (std::size_t i = 0; i < images->images.size(); ++i) {
+      const vision::PromptImage& image = images->images[i];
+      const std::size_t first = image.position;
+      const std::size_t last = first + image.layout.rows();
+      if (last <= begin) {
+        embeddings[i].reset();
+        continue;
+      }
+      if (first >= end)
+        break;
+      if (embeddings[i] == nullptr) {
+        const std::lock_guard lock(encode_mutex_);
+        const core::Image canvas = vision::Canvas(*image.image, image.layout);
+        embeddings[i] = encoder_->Encode(canvas);
+      }
+      rows.push_back({static_cast<std::uint32_t>(first),
+                      static_cast<std::uint32_t>(image.layout.rows()),
+                      embeddings[i]->data()});
+    }
+    glm.session().set_input_rows(std::move(rows));
+  }
+
   [[nodiscard]] bool IsStopToken(std::int32_t token) const noexcept {
     return token == eos_id_ || (eot_id_ >= 0 && token == eot_id_) ||
            (user_id_ >= 0 && token == user_id_) ||
@@ -616,6 +730,8 @@ private:
   }
 
   std::shared_ptr<Model> model_;
+  std::shared_ptr<vision::Encoder> encoder_;
+  mutable std::mutex encode_mutex_;
   std::string model_name_;
   std::uint32_t max_context_;
   std::size_t sessions_;
@@ -729,6 +845,12 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     }
     const std::string name(
         reader->GetMetadataString("general.name").value_or("GLM 5.3 Flash"));
+    auto encoder = vision::Encoder::Open(
+        options.model_path, options.vision_model_path, model->config().d_model);
+    if (encoder != nullptr) {
+      encoder->Upload();
+      (void)encoder->identity();
+    }
     const std::size_t ram_share =
         model->expert_store() != nullptr
             ? CheckpointBytes(model->config(), max_context, use_mtp)
@@ -740,12 +862,14 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
             (model->expert_store() != nullptr ? "1" : "0") +
             " prompt_cache_share_bytes=" + std::to_string(ram_share) +
             " context=" + std::to_string(max_context) +
-            " mtp=" + (use_mtp ? "on" : "off") +
-            " mtp_drafts=" + std::to_string(use_mtp ? mtp_drafts_opt : 0));
+            " mtp=" + (use_mtp ? "on" : "off") + " mtp_drafts=" +
+            std::to_string(use_mtp ? mtp_drafts_opt : 0) + " vision_bytes=" +
+            std::to_string(encoder != nullptr ? encoder->ResidentBytes() : 0));
     return std::make_shared<Glm53TextRunner>(
         std::move(model), name, max_context, std::move(model_fingerprint),
         options.session_count, use_mtp,
-        static_cast<std::uint32_t>(mtp_drafts_opt), ram_share);
+        static_cast<std::uint32_t>(mtp_drafts_opt), ram_share,
+        std::move(encoder));
   } catch (const std::exception& e) {
     set_error(std::string("GLM-5.3 Flash runner init failed: ") + e.what());
     return nullptr;

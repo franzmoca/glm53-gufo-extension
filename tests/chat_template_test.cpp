@@ -388,9 +388,41 @@ void CheckToolScan() {
 
 }  // namespace
 
+// Image parts come back in rendering order, one per offset: by offset within
+// a message, in message order.
+void CheckImageParts() {
+  ChatRequest request;
+  ChatMessage first(ChatRole::kUser, "abcdef");
+  const auto bytes = std::make_shared<const std::vector<std::uint8_t>>();
+  first.images.push_back({4, bytes});
+  first.images.push_back({1, bytes});
+  ChatMessage second(ChatRole::kUser, "xyz");
+  second.images.push_back({3, bytes});
+  request.messages = {first, ChatMessage(ChatRole::kAssistant, "ok"), second};
+  std::vector<std::size_t> offsets;
+  std::vector<const ChatMessage::ImagePart*> parts;
+  const std::string text =
+      glm::RenderChat(request, &offsets, nullptr, nullptr, &parts);
+  Expect(offsets.size() == 3 && parts.size() == 3, "image parts: count");
+  if (parts.size() != 3)
+    return;
+  Expect(parts[0] == &request.messages[0].images[1] &&
+             parts[1] == &request.messages[0].images[0] &&
+             parts[2] == &request.messages[2].images[0],
+         "image parts: order");
+  Expect(text.substr(offsets[0] - 1, 1) == "a" &&
+             text.substr(offsets[1] - 4, 4) == "abcd" &&
+             text.substr(offsets[2] - 3, 3) == "xyz",
+         "image parts: offsets");
+  std::vector<const ChatMessage::ImagePart*> marked;
+  (void)glm::RenderChat(request, nullptr, nullptr, nullptr, &marked);
+  Expect(marked == parts, "image parts: without offsets");
+}
+
 int main() {
   try {
     CheckGoldens();
+    CheckImageParts();
     CheckSpelledControls();
     CheckToolScan();
   } catch (const std::exception& e) {

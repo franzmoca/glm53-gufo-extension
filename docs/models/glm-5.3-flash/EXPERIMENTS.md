@@ -785,3 +785,37 @@ under the maximum (3301 x 2513 -> 2856 x 2174 on 2856 x 2184, 7,956 rows).
 The 101 x 77 image against llama.cpp: projector output relative L2 0.036,
 the same row count. One encode: 277 ms for 1,656 patches (414 rows), 12.1 s
 for 31,824 patches.
+
+## E25: Image prompts in the runner (P6 step 4)
+
+`vision/prompt.cpp` renders the chat with each image as
+`<|begin_of_image|><|image|><|end_of_image|>`, expands the one `<|image|>`
+to the image's rows and lays each image out under the sidecar's pixel
+budget. The cache identity hashes the encoder, and each image's position,
+layout and decoded pixels; the identity of a prefix ending at an image's
+first row covers only the images before it, so text before the first image
+shares the text-only cache. Prefill encodes an image when a step first
+reaches its rows (`Decoder::set_input_rows` copies them over the
+placeholder embeddings) and drops it once the prompt is past it. The MTP
+layer keeps the placeholder embeddings.
+
+Logits on llama.cpp's tokens for `test-1` (428 positions, image rows at
+4-417, the last 10 positions text), all through this decoder unless noted,
+against the same decoder fed the float64 reference rows:
+
+| Image rows | Mean KL, text positions | Top-1 |
+| --- | ---: | ---: |
+| GPU encoder | 0.035 | 9/10 |
+| llama.cpp's | 0.044 | 8/10 |
+| llama.cpp end to end (its rows, its decoder) | 0.057 | 9/10 |
+
+Positions inside the image predict the next placeholder and are not scored.
+Greedy replies (40 tokens) agree in substance and differ in wording:
+"a front page of The New York Times" (reference rows), "a vintage copy"
+(GPU rows), "a historical front page" (llama.cpp rows).
+
+Server (`UD-Q2_K_XL` resident, sidecar found beside the model, 1.13 GB
+resident): the first request prefills 436 tokens in 1.65 s including the
+encode; the same request again reuses all 436 tokens with the same reply;
+the same text with a different image reuses nothing (no checkpoint ends
+before the image); a follow-up turn reuses 497 of 510 tokens.
