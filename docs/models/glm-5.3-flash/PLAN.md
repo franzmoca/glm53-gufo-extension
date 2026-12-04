@@ -248,6 +248,31 @@ decode path; `gufo prompt` produces coherent chat.
   construction. Check the clamp key from Unsloth's `Shard_Rewrite`
   (`clip.vision.swiglu_clamp`). Suites `image-inputs` and `tool-images`.
 
+The sidecar (`clip.projector_type = glm5v`, BF16, 348 tensors) is llama.cpp's
+`mtmd_graph_glm4v`: two 14 x 14 patch convolutions summed (the two frames of
+a still image) plus bias; 24 blocks of RMSNorm, QKV with bias, per-head
+q/k RMSNorm, 2D vision M-RoPE (four 16-dim sections), full attention, output
+projection with bias, RMSNorm and a biased SwiGLU FFN (clamp 10); `post_ln`;
+a 2 x 2 patch merger (`[2][2][1024][4096]` plus bias), an FC 4096 -> 4096,
+LayerNorm, exact GELU, and a SwiGLU 4096 -> 10240 -> 4096. One output row per
+2 x 2 patches, placed between `<|begin_of_image|>` and `<|end_of_image|>` at
+ordinary text positions (the text model has no M-RoPE). Preprocessing aligns
+each side to 28 within 12,544-6,272,000 pixels, never upscales above the
+minimum, pads black at the bottom right and standardizes with the CLIP mean
+and std.
+
+Steps, each against llama.cpp's `mtmd` on the same image:
+1. Oracle: dump the projector output (`after_ffn_proj`) and the logits of an
+   image prompt from llama.cpp.
+2. FP32 CPU reference encoder (`vision/reference.cpp`): cosine and max error
+   against step 1.
+3. GPU encoder (BF16 weights, FP32 accumulation): cosine against the
+   reference, time per 448 px image.
+4. Preprocessing and prompt construction (spans that a prompt step never
+   splits, cache identity extended at each image), runner and server.
+5. Greedy replies and logit KL on image prompts against llama.cpp; suites
+   `image-inputs` and `tool-images`.
+
 ### P7: performance
 
 From the optimize-kernel skill, by measured size: KDA decode bandwidth,
