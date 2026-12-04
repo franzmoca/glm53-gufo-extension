@@ -9,10 +9,13 @@ selected by the k-pool indexer as in transformers' Glm5NextTextIndexer
 
     LLAMA_GGUF_PY=.../llama.cpp/gguf-py uv run -q --no-project \\
       --with numpy --with pyyaml python -I tools/oracle/fp64_ref.py \\
-      GGUF_DIR TOKENS.txt OUT_DIR [--tokens N] [--workers W]
+      GGUF_DIR TOKENS.txt OUT_DIR [--tokens N] [--workers W] [--rows POS:FILE]
 
 Writes OUT_DIR/logits.bin [N][n_vocab], OUT_DIR/l_out-<il>.bin
 [N][4][4096] (F32) and OUT_DIR/tokens.txt, in llama_dump.cpp's form.
+--rows replaces the input embeddings from position POS with FILE's F32 rows
+(an image's, e.g. vision_ref.py's after_ffn_proj.bin); a -1 in TOKENS.txt
+marks such a position.
 """
 
 import argparse
@@ -244,6 +247,7 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--tokens", dest="n", type=int, default=0)
     ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--rows", action="append", default=[])
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     open_model(args.gguf_dir)
@@ -275,8 +279,14 @@ def main():
     print(f"{T} tokens, {n_layer} layers, eps {cfg['eps']}", flush=True)
 
     emb = TENSORS["token_embd.weight"]
-    x = np.stack([np.asarray(dequantize(emb.data[t], emb.tensor_type),
+    x = np.stack([np.asarray(dequantize(emb.data[max(t, 0)], emb.tensor_type),
                              dtype=np.float64) for t in tokens])
+    for spec in args.rows:
+        pos, path = spec.split(":", 1)
+        rows = np.fromfile(path, dtype=np.float32).reshape(-1, x.shape[1])
+        pos = int(pos)
+        n = min(len(rows), T - pos)
+        x[pos:pos + n] = rows[:n]
     X = np.repeat(x[:, None, :], 4, axis=1)  # [T][4][4096]
 
     # Children import numpy single-threaded; the parent keeps its BLAS threads.

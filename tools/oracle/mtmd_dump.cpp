@@ -3,7 +3,7 @@
 // logits for every position.
 //
 //   mtmd_dump MODEL.gguf MMPROJ.gguf PROMPT.txt OUT_DIR IMAGE... [--embd-only]
-//             [--tensors REGEX]
+//             [--tensors REGEX] [--generate N]
 //
 // PROMPT.txt is the raw prompt text (special tokens parsed) with one
 // "<__media__>" marker per image, in order. Writes OUT_DIR/embd-<i>.bin
@@ -11,7 +11,9 @@
 // image rows) and OUT_DIR/logits.bin [positions][n_vocab], all F32. With
 // --tensors, the encoder's intermediates whose names match REGEX (e.g.
 // "inp_raw|layer_out-.*|vit_out|after_.*") go to OUT_DIR/<name>.bin as F32
-// in ggml's layout, from the last image encoded. Build
+// in ggml's layout, from the last image encoded. --generate continues the
+// prompt greedily for N tokens into OUT_DIR/generated.txt (one id per line).
+// Build
 // against a llama.cpp checkout:
 //
 //   c++ -O2 -std=c++17 tools/oracle/mtmd_dump.cpp -I$L/include \
@@ -88,10 +90,13 @@ int main(int argc, char** argv) {
   const std::string dir = argv[4];
   std::vector<std::string> images;
   bool embd_only = false;
+  int generate = 0;
   DumpState st{std::regex("$^"), dir};
   for (int i = 5; i < argc; ++i) {
     if (std::strcmp(argv[i], "--embd-only") == 0)
       embd_only = true;
+    else if (std::strcmp(argv[i], "--generate") == 0 && i + 1 < argc)
+      generate = std::atoi(argv[++i]);
     else if (std::strcmp(argv[i], "--tensors") == 0 && i + 1 < argc)
       st.pattern = std::regex(argv[++i]);
     else
@@ -177,7 +182,7 @@ int main(int argc, char** argv) {
 
   const int n_pos = static_cast<int>(ids.size());
   llama_context_params ctxp = llama_context_default_params();
-  ctxp.n_ctx = n_pos + 16;
+  ctxp.n_ctx = n_pos + generate + 16;
   ctxp.n_batch = n_pos;
   ctxp.n_ubatch = n_pos;
   llama_context* ctx = llama_init_from_model(model, ctxp);
@@ -213,5 +218,26 @@ int main(int argc, char** argv) {
     llama_batch_free(b);
     begin = end;
   }
-  return Write(dir + "/logits.bin", logits.data(), logits.size()) ? 0 : 1;
+  if (!Write(dir + "/logits.bin", logits.data(), logits.size()))
+    return 1;
+  if (generate <= 0)
+    return 0;
+  std::FILE* out = std::fopen((dir + "/generated.txt").c_str(), "w");
+  if (out == nullptr)
+    return 1;
+  const float* last = &logits[static_cast<size_t>(n_pos - 1) * n_vocab];
+  for (int g = 0; g < generate; ++g) {
+    llama_token next = 0;
+    for (int v = 1; v < n_vocab; ++v) {
+      if (last[v] > last[next])
+        next = v;
+    }
+    std::fprintf(out, "%d\n", next);
+    llama_batch b = llama_batch_get_one(&next, 1);
+    if (llama_decode(ctx, b) != 0)
+      return 1;
+    last = llama_get_logits_ith(ctx, -1);
+  }
+  std::fclose(out);
+  return 0;
 }

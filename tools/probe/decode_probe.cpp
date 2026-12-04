@@ -11,10 +11,11 @@
 // store, its cache sized to the available memory less 4 GiB (or N bytes).
 //
 // --tokens reads the prompt ids (one per line) instead of encoding PROMPT.
-// --dump writes every tap as DIR/<name>-<layer>.bin and the logits of every
-// prompt position as DIR/logits.bin, in tools/oracle/llama_dump.cpp's form
-// (compare with tools/oracle/compare_dump.py). --dump-regex limits the taps
-// written to the keys matching RE (the logits are always written).
+// --dump writes every tap as DIR/<name>-<layer>.bin, the logits of every
+// prompt position as DIR/logits.bin in tools/oracle/llama_dump.cpp's form
+// (compare with tools/oracle/compare_dump.py) and the greedy continuation
+// as DIR/generated.txt. --dump-regex limits the taps written to the keys
+// matching RE (the logits are always written).
 // --logits-only writes only the logits and installs no tap: a tap switches
 // some kernels (2-8 token chunks run the chunked FP16 KDA instead of the
 // fused recurrence), so only this measures the path serving runs.
@@ -284,6 +285,13 @@ int main(int argc, char** argv) {
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t1)
           .count();
   std::printf("continuation: %s\n", model->tokenizer().Decode(out).c_str());
+  if (!dump_dir.empty()) {
+    if (FILE* f = std::fopen((dump_dir + "/generated.txt").c_str(), "w")) {
+      for (const std::int32_t t : out)
+        std::fprintf(f, "%d\n", t);
+      std::fclose(f);
+    }
+  }
   std::printf(
       "prompt %zu tok in %.2f s (%.2f tok/s), %d tok in %.2f s "
       "(%.2f tok/s)\n",

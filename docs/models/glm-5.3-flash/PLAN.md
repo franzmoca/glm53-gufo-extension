@@ -272,7 +272,8 @@ Steps, each against llama.cpp's `mtmd` on the same image:
    image), runner and server. Done (E25): attention is causal, so a prompt
    step may end inside an image and no span is declared.
 5. Greedy replies and logit KL on image prompts against llama.cpp; suites
-   `image-inputs` and `tool-images`.
+   `image-inputs` and `tool-images`. Done (E26): replies are not identical
+   to llama.cpp's, and against float64 this build is the closer of the two.
 
 ### P7: performance
 

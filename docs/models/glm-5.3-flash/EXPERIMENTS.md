@@ -819,3 +819,45 @@ resident): the first request prefills 436 tokens in 1.65 s including the
 encode; the same request again reuses all 436 tokens with the same reply;
 the same text with a different image reuses nothing (no checkpoint ends
 before the image); a follow-up turn reuses 497 of 510 tokens.
+
+## E26: Image prompt accuracy and suites (P6 step 5)
+
+Five image prompts (`UD-Q2_K_XL`, thinking closed, 64 greedy tokens): the
+`test-1` page (414 rows) described (c1) and its headlines transcribed (c4),
+a 101 x 77 thumbnail of it (20 rows, c2), a 1100 x 837 scan of the same page
+(1,200 rows, c3), and both images compared (c5, 1,636 tokens). Three arms
+run on llama.cpp's tokens: llama.cpp end to end (`mtmd_dump --generate`),
+this build end to end (GPU encoder rows through `glm53_decode_probe
+--rows`), and this decoder fed llama.cpp's rows. `tools/oracle/fp64_ref.py
+--rows` with `vision_ref.py`'s float64 rows is the truth.
+
+Mean KL against float64 over the text positions after the last image, and
+top-1 agreement:
+
+| Case | llama.cpp | This build | This decoder, llama.cpp rows |
+| --- | ---: | ---: | ---: |
+| c1 | 0.091 | 0.039 | 0.051 |
+| c2 | 0.279 | 0.069 | 0.128 |
+| c3 | 0.060 | 0.020 | 0.021 |
+| c4 | 0.057 | 0.035 | 0.046 |
+| c5 | 0.089 | 0.078 | 0.093 |
+| Mean / top-1 | 0.115 / 59 of 66 | 0.048 / 59 of 66 | 0.068 / 60 of 66 |
+
+Greedy replies are not identical to llama.cpp's: the common prefix is
+4-24 of 64 tokens for this build and 4-24 for this decoder fed
+llama.cpp's own rows, so the decoders diverge on image prompts without any
+encoder difference. Every reply is correct and they differ in wording ("a
+vintage copy" against "a vintage front page"); all three transcribe c4's
+three headlines exactly. This build is the closer to float64 on four of the
+five prompts, and llama.cpp on none.
+
+Functional suites (`tests/functional/run.py`, `result/bin/gufo serve llm
+--mmproj`): `image-inputs`, `tool-images` and `messages-image-counts` pass,
+as do `image-count`'s cancel cases. `image-count` fails one case: with
+`reasoning_effort: low` and a JSON schema, GLM-5.3 Flash closes `<think>` at
+once (text-only requests do the same), and the suite requires reasoning.
+`image-detail` expects Qwen's token counts for `detail: low`; GLM, as in
+llama.cpp, has no low-detail layout and ignores the field. Run after the
+other suites, `image-count`'s first control request captured only its
+stable-prefix checkpoint, so the repeat reused 55 of 58 tokens; alone it
+captures both and the repeat reuses all 58. Not yet explained.
