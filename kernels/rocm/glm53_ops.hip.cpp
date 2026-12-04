@@ -18,6 +18,21 @@ constexpr int kMixes = (2 + kHc) * kHc;
 constexpr int kKdaDim = 128;
 constexpr int kLatent = 512;
 
+std::mutex g_blas_mu;
+hipblasHandle_t g_blas_handle = nullptr;
+
+hipblasHandle_t GetBlasHandle() {
+  if (g_blas_handle == nullptr) {
+    if (hipblasCreate(&g_blas_handle) != HIPBLAS_STATUS_SUCCESS)
+      g_blas_handle = nullptr;
+  }
+  return g_blas_handle;
+}
+
+struct KdaSnapPtrs {
+  float* p[7];
+};
+
 int Status(hipError_t e) {
   return e == hipSuccess ? 0 : 1;
 }
@@ -139,6 +154,63 @@ __global__ void MatvecF32WideBatchKernel(const float* __restrict__ W,
       if (threadIdx.x == 0)
         out[static_cast<size_t>(t) * M + row] = s;
       __syncthreads();
+    }
+  }
+}
+
+// Vectorized Q8_0 K=128 matvec for decode/verify (4 lanes/row = 64 rows/block):
+// loads 9 aligned 32-bit words per 34-byte Q8_0 block instead of 32 scalar
+// bytes.
+template<int kN>
+__global__ void MatvecQ8K128BatchKernel(const void* __restrict__ W,
+                                        const float* __restrict__ x,
+                                        float* __restrict__ out, uint32_t M,
+                                        uint32_t n) {
+  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t row = tid >> 2;
+  const uint32_t b = tid & 3U;
+  if (row >= M)
+    return;
+  const auto* base = static_cast<const uint8_t*>(W) +
+                     static_cast<size_t>(row) * 136U + 34U * b;
+  const bool odd = (b & 1U) != 0;
+  const auto* words = reinterpret_cast<const uint32_t*>(base - (odd ? 2U : 0U));
+  uint32_t r[9];
+#pragma unroll
+  for (int i = 0; i < 9; ++i)
+    r[i] = words[i];
+  const uint16_t d_bits = static_cast<uint16_t>(odd ? (r[0] >> 16) : r[0]);
+  const float d = __half2float(__ushort_as_half(d_bits));
+  uint32_t qs[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    qs[i] = odd ? r[i + 1] : __builtin_amdgcn_alignbyte(r[i + 1], r[i], 2);
+  }
+  const auto* q = reinterpret_cast<const int8_t*>(qs);
+  float wv[32];
+#pragma unroll
+  for (int i = 0; i < 32; ++i)
+    wv[i] = d * static_cast<float>(q[i]);
+  float sum[kN];
+#pragma unroll
+  for (int t = 0; t < kN; ++t) {
+    float acc = 0.0F;
+    if (t < static_cast<int>(n)) {
+      const float* xt = x + static_cast<size_t>(t) * 128U + b * 32U;
+#pragma unroll
+      for (int i = 0; i < 32; ++i)
+        acc = fmaf(wv[i], xt[i], acc);
+    }
+    sum[t] = acc;
+  }
+#pragma unroll
+  for (int t = 0; t < kN; ++t) {
+    if (t < static_cast<int>(n)) {
+      float s = sum[t];
+      s += __shfl_xor(s, 2);
+      s += __shfl_xor(s, 1);
+      if (b == 0)
+        out[static_cast<size_t>(t) * M + row] = s;
     }
   }
 }
@@ -648,13 +720,13 @@ __device__ __forceinline__ void WriteKdaStateCoalesced(
 // Fused KDA prep + register-resident recurrence + RMSNorm*sigmoid(g2) for
 // decode and speculative verify (one 128-thread block per head).
 __launch_bounds__(128, 1) __global__ void KdaFusedDecodeKernel(
-    float* __restrict__ state, float* __restrict__ snaps,
-    const float* __restrict__ q, const float* __restrict__ k,
-    const float* __restrict__ v, const float* __restrict__ f,
-    const float* __restrict__ dt_b, const float* __restrict__ a,
-    const float* __restrict__ beta_in, const float* __restrict__ g2,
-    const float* __restrict__ ssm_norm, float* __restrict__ out, uint32_t heads,
-    uint32_t n, float lower_bound, float rms_eps) {
+    float* __restrict__ state, KdaSnapPtrs snaps, const float* __restrict__ q,
+    const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ f, const float* __restrict__ dt_b,
+    const float* __restrict__ a, const float* __restrict__ beta_in,
+    const float* __restrict__ g2, const float* __restrict__ ssm_norm,
+    float* __restrict__ out, uint32_t heads, uint32_t n, float lower_bound,
+    float rms_eps) {
   const uint32_t h = blockIdx.x;
   const uint32_t tid = threadIdx.x;
   const uint32_t lane = tid & 31U;
@@ -676,7 +748,6 @@ __launch_bounds__(128, 1) __global__ void KdaFusedDecodeKernel(
   const float dt_bi = dt_b[h * kKdaDim + tid];
   const float norm_w = ssm_norm[tid];
   const uint64_t d_inner = static_cast<uint64_t>(heads) * kKdaDim;
-  const uint64_t snap_stride = static_cast<uint64_t>(heads) * kKdaDim * kKdaDim;
   constexpr float kInvSqrtD = 0.08838834764831845F;  // 1 / sqrt(128)
   constexpr float kL2Eps = 1e-6F;
 
@@ -757,10 +828,8 @@ __launch_bounds__(128, 1) __global__ void KdaFusedDecodeKernel(
     const float inv = 1.0F / sqrtf(tot_o / kDimF + rms_eps);
     out[base + tid] = o_col * inv * norm_w * Sigmoid(g2[base + tid]);
 
-    if (snaps != nullptr && t + 1 < n) {
-      WriteKdaStateCoalesced(
-          snaps + static_cast<uint64_t>(t) * snap_stride + head_off, tid,
-          resident);
+    if (t < 7 && snaps.p[t] != nullptr && t + 1 < n) {
+      WriteKdaStateCoalesced(snaps.p[t] + head_off, tid, resident);
     }
     __syncthreads();
   }
@@ -782,9 +851,11 @@ __global__ void KdaRollbackKernel(float* const* __restrict__ kda_dst,
   const uint64_t conv_v4 = conv_1_floats / 4;
   const uint64_t total_v4 = kda_v4 + 3 * conv_v4;
   const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-  auto* kd = reinterpret_cast<float4*>(kda_dst[s]);
-  const auto* ks =
-      reinterpret_cast<const float4*>(kda_src[s] + snap_idx * kda_floats);
+  float4* kd = kda_v4 > 0 ? reinterpret_cast<float4*>(kda_dst[s]) : nullptr;
+  const float4* ks =
+      kda_v4 > 0
+          ? reinterpret_cast<const float4*>(kda_src[s] + snap_idx * kda_floats)
+          : nullptr;
   float* cd_base = conv_dst[s];
   const float* cs_base = conv_src[s];
   for (uint64_t i =
@@ -1918,6 +1989,11 @@ __global__ void SwigluHalfKernel(const float* __restrict__ gate,
 
 extern "C" {
 
+int glm53_ops_init(void) {
+  const std::lock_guard<std::mutex> lock(g_blas_mu);
+  return GetBlasHandle() != nullptr ? 0 : 1;
+}
+
 int glm53_rmsnorm(const float* x, const float* w, float* out, uint32_t dim,
                   uint32_t rows, float eps, hipStream_t stream) {
   if (rows == 0)
@@ -1965,13 +2041,8 @@ int glm53_matvec_small(int type, const void* W, const float* x, float* out,
     return LaunchStatus();
   }
   if (type == 0 && n > 16) {
-    static std::mutex blas_mu;
-    static hipblasHandle_t blas_handle = nullptr;
-    const std::lock_guard<std::mutex> lock(blas_mu);
-    if (blas_handle == nullptr) {
-      if (hipblasCreate(&blas_handle) != HIPBLAS_STATUS_SUCCESS)
-        blas_handle = nullptr;
-    }
+    const std::lock_guard<std::mutex> lock(g_blas_mu);
+    hipblasHandle_t blas_handle = GetBlasHandle();
     if (blas_handle != nullptr &&
         hipblasSetStream(blas_handle, stream) == HIPBLAS_STATUS_SUCCESS) {
       const float alpha = 1.0F;
@@ -1999,6 +2070,25 @@ int glm53_matvec_small(int type, const void* W, const float* x, float* out,
   if (type == 8) {
     if (K % 32 != 0 || wave != 32)
       return 1;
+    if (K == 128 && n <= 8) {
+      const unsigned blocks128 = (M + 63U) / 64U;
+      if (n == 1)
+        MatvecQ8K128BatchKernel<1>
+            <<<blocks128, kBlock, 0, stream>>>(W, x, out, M, 1);
+      else if (n == 2)
+        MatvecQ8K128BatchKernel<2>
+            <<<blocks128, kBlock, 0, stream>>>(W, x, out, M, 2);
+      else if (n == 3)
+        MatvecQ8K128BatchKernel<3>
+            <<<blocks128, kBlock, 0, stream>>>(W, x, out, M, 3);
+      else if (n == 4)
+        MatvecQ8K128BatchKernel<4>
+            <<<blocks128, kBlock, 0, stream>>>(W, x, out, M, 4);
+      else
+        MatvecQ8K128BatchKernel<8>
+            <<<blocks128, kBlock, 0, stream>>>(W, x, out, M, n);
+      return LaunchStatus();
+    }
     if (n == 1)
       MatvecSmallBatchKernel<true, 1>
           <<<row_blocks, kBlock, 0, stream>>>(W, x, out, M, K, 1);
@@ -2293,8 +2383,38 @@ int glm53_kda_fused_decode(float* state, float* snaps, const float* q,
                            hipStream_t stream) {
   if (n == 0)
     return 0;
+  KdaSnapPtrs sp{};
+  if (snaps != nullptr && n > 1) {
+    const uint64_t snap_stride =
+        static_cast<uint64_t>(heads) * kKdaDim * kKdaDim;
+    const uint32_t cnt = n - 1 < 7 ? n - 1 : 7;
+    for (uint32_t t = 0; t < cnt; ++t)
+      sp.p[t] = snaps + static_cast<uint64_t>(t) * snap_stride;
+  }
   KdaFusedDecodeKernel<<<heads, kKdaDim, 0, stream>>>(
-      state, snaps, q, k, v, f, dt_b, a, beta_in, g2, ssm_norm, out, heads, n,
+      state, sp, q, k, v, f, dt_b, a, beta_in, g2, ssm_norm, out, heads, n,
+      lower_bound, rms_eps);
+  return LaunchStatus();
+}
+
+int glm53_kda_fused_decode_snaps(float* state, float* const* snap_slots,
+                                 uint32_t n_snaps, const float* q,
+                                 const float* k, const float* v, const float* f,
+                                 const float* dt_b, const float* a,
+                                 const float* beta_in, const float* g2,
+                                 const float* ssm_norm, float* out,
+                                 uint32_t heads, uint32_t n, float lower_bound,
+                                 float rms_eps, hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  KdaSnapPtrs sp{};
+  if (snap_slots != nullptr && n > 1) {
+    const uint32_t cnt = n_snaps < 7 ? n_snaps : 7;
+    for (uint32_t t = 0; t < cnt; ++t)
+      sp.p[t] = snap_slots[t];
+  }
+  KdaFusedDecodeKernel<<<heads, kKdaDim, 0, stream>>>(
+      state, sp, q, k, v, f, dt_b, a, beta_in, g2, ssm_norm, out, heads, n,
       lower_bound, rms_eps);
   return LaunchStatus();
 }

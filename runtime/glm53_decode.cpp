@@ -175,14 +175,16 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
                     hipMemcpyHostToDevice);
   }
   if (enable_verify) {
-    const std::size_t kda_snap_floats =
-        static_cast<std::size_t>(kVerifyMax - 1) * heads * c.kda_head_dim *
-        c.kda_head_dim;
+    const std::size_t kda_one_floats =
+        static_cast<std::size_t>(heads) * c.kda_head_dim * c.kda_head_dim;
     const std::size_t conv_snap_floats =
         static_cast<std::size_t>(kVerifyMax - 1) * 3 * 3 * di;
     for (std::uint32_t il = 0; il < c.n_layer; ++il) {
       if (!c.is_mla[il]) {
-        s->kda_state_snaps.push_back(s->Alloc(kda_snap_floats));
+        std::array<float*, kVerifyMax - 1> slots{};
+        for (std::uint32_t j = 0; j < kVerifyMax - 1; ++j)
+          slots[j] = s->Alloc(kda_one_floats);
+        s->kda_state_snaps.push_back(slots);
         s->conv_state_snaps.push_back(s->Alloc(conv_snap_floats));
       }
     }
@@ -245,6 +247,7 @@ std::unique_ptr<Decoder> Decoder::Create(
       *error = "glm53: HIP initialization failed";
     return nullptr;
   }
+  (void)glm53_ops_init();
   glm53_pool_set_stream(d->stream_);
   if (std::getenv("GLM53_NO_SIDE_STREAM") == nullptr) {
     if (hipStreamCreateWithFlags(&d->side_stream_, hipStreamNonBlocking) ==
@@ -349,20 +352,11 @@ std::unique_ptr<Decoder> Decoder::Create(
         d->scratch_->conv_state_snaps.size() == nkda) {
       const std::size_t ptr_floats =
           (nkda * sizeof(void*) + sizeof(float) - 1) / sizeof(float);
-      d->kda_dst_ptrs_ = reinterpret_cast<float**>(d->Alloc(ptr_floats));
-      d->kda_src_ptrs_ = reinterpret_cast<const float**>(d->Alloc(ptr_floats));
       d->conv_dst_ptrs_ = reinterpret_cast<float**>(d->Alloc(ptr_floats));
       d->conv_src_ptrs_ = reinterpret_cast<const float**>(d->Alloc(ptr_floats));
-      if (d->kda_dst_ptrs_ && d->kda_src_ptrs_ && d->conv_dst_ptrs_ &&
-          d->conv_src_ptrs_) {
-        std::vector<const float*> ksrc(d->scratch_->kda_state_snaps.begin(),
-                                       d->scratch_->kda_state_snaps.end());
+      if (d->conv_dst_ptrs_ && d->conv_src_ptrs_) {
         std::vector<const float*> csrc(d->scratch_->conv_state_snaps.begin(),
                                        d->scratch_->conv_state_snaps.end());
-        (void)hipMemcpy(d->kda_dst_ptrs_, d->kda_state_.data(),
-                        nkda * sizeof(void*), hipMemcpyHostToDevice);
-        (void)hipMemcpy(d->kda_src_ptrs_, ksrc.data(), nkda * sizeof(void*),
-                        hipMemcpyHostToDevice);
         (void)hipMemcpy(d->conv_dst_ptrs_, d->conv_state_.data(),
                         nkda * sizeof(void*), hipMemcpyHostToDevice);
         (void)hipMemcpy(d->conv_src_ptrs_, csrc.data(), nkda * sizeof(void*),
@@ -755,11 +749,12 @@ bool Decoder::Kda(const LayerWeights& L, std::uint32_t slot, int il) {
   if (n_ <= kVerifyMax && !tap_) {
     ok = ok && MatvecHalf(L.ssm_g_a, x_half_, xn_, lr_) &&
          Matvec(L.ssm_g_b, lr_, g2_) &&
-         glm53_kda_fused_decode(
-             kda_state_[slot], snap ? scratch_->kda_state_snaps[slot] : nullptr,
-             qc_, kc_, vc_, f_, F32(L.ssm_dt_b), F32(L.ssm_a), beta_, g2_,
-             F32(L.ssm_norm), gated_, c.n_head, n_, c.kda_gate_lower_bound,
-             c.rms_eps, stream_) == 0 &&
+         glm53_kda_fused_decode_snaps(
+             kda_state_[slot],
+             snap ? scratch_->kda_state_snaps[slot].data() : nullptr,
+             snap ? kVerifyMax - 1 : 0, qc_, kc_, vc_, f_, F32(L.ssm_dt_b),
+             F32(L.ssm_a), beta_, g2_, F32(L.ssm_norm), gated_, c.n_head, n_,
+             c.kda_gate_lower_bound, c.rms_eps, stream_) == 0 &&
          Matvec(L.attn_output, gated_, out_);
   } else {
     ok = ok &&
@@ -769,7 +764,7 @@ bool Decoder::Kda(const LayerWeights& L, std::uint32_t slot, int il) {
     Emit("kda_beta", il, beta_, c.n_head);
     if (snap) {
       ok = ok && glm53_kda_scan_snap(
-                     kda_state_[slot], scratch_->kda_state_snaps[slot], qc_,
+                     kda_state_[slot], scratch_->kda_state_snaps[slot][0], qc_,
                      kc_, vc_, g_, beta_, o_, c.n_head, n_, stream_) == 0;
     } else if (n_ > 1) {
       ok = ok && glm53_kda_wmma(kda_state_[slot], qc_, kc_, vc_, g_, beta_, o_,
@@ -1833,28 +1828,40 @@ bool Decoder::Keep(std::uint32_t kept, std::string* error) {
     const std::uint64_t conv_snap_stride =
         static_cast<std::uint64_t>(kVerifyMax - 1) * 3 * di;
     const std::uint32_t snap_idx = kept - 1;
-    if (kda_dst_ptrs_ != nullptr && kda_src_ptrs_ != nullptr &&
-        conv_dst_ptrs_ != nullptr && conv_src_ptrs_ != nullptr) {
-      if (glm53_kda_rollback(kda_dst_ptrs_, kda_src_ptrs_, kda_floats,
-                             conv_dst_ptrs_, conv_src_ptrs_, conv_1_floats,
-                             conv_snap_stride,
-                             static_cast<std::uint32_t>(kda_state_.size()),
-                             snap_idx, stream_) != 0) {
-        if (error)
-          *error = "glm53: KDA rollback kernel failed";
-        return false;
+    // Exclusive scratch: swap the 34 x 4 MiB KDA state pointers in O(1)
+    // instead of copying 136 MiB on the GPU, then roll back only conv_state.
+    if (scratch_.use_count() == 1 && !tap_) {
+      for (std::size_t s = 0; s < kda_state_.size(); ++s) {
+        std::swap(kda_state_[s], scratch_->kda_state_snaps[s][snap_idx]);
+      }
+      if (decode_graph_exec_ != nullptr) {
+        (void)hipGraphExecDestroy(decode_graph_exec_);
+        decode_graph_exec_ = nullptr;
       }
     } else {
       const std::size_t kda_bytes = kda_floats * sizeof(float);
-      const std::size_t conv_1_bytes = conv_1_floats * sizeof(float);
       for (std::size_t s = 0; s < kda_state_.size(); ++s) {
-        const float* ks = scratch_->kda_state_snaps[s] + snap_idx * kda_floats;
-        if (hipMemcpyAsync(kda_state_[s], ks, kda_bytes,
+        if (hipMemcpyAsync(kda_state_[s],
+                           scratch_->kda_state_snaps[s][snap_idx], kda_bytes,
                            hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
           if (error)
             *error = "glm53: KDA rollback copy failed";
           return false;
         }
+      }
+    }
+    if (conv_dst_ptrs_ != nullptr && conv_src_ptrs_ != nullptr) {
+      if (glm53_kda_rollback(nullptr, nullptr, 0, conv_dst_ptrs_,
+                             conv_src_ptrs_, conv_1_floats, conv_snap_stride,
+                             static_cast<std::uint32_t>(kda_state_.size()),
+                             snap_idx, stream_) != 0) {
+        if (error)
+          *error = "glm53: conv rollback kernel failed";
+        return false;
+      }
+    } else {
+      const std::size_t conv_1_bytes = conv_1_floats * sizeof(float);
+      for (std::size_t s = 0; s < kda_state_.size(); ++s) {
         const float* cs = scratch_->conv_state_snaps[s];
         for (std::size_t qkv = 0; qkv < 3; ++qkv) {
           const float* src =

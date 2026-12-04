@@ -8,6 +8,7 @@
 
 #include <hip/hip_runtime_api.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -65,7 +66,8 @@ struct DecoderScratch {
   float* ones = nullptr;
 
   // Verify / MTP scratch (allocated when enable_verify is true).
-  std::vector<float*> kda_state_snaps;  // [n_kda] x [(kVerifyMax-1)*64*128*128]
+  std::vector<std::array<float*, kVerifyMax - 1>>
+      kda_state_snaps;                   // [n_kda][kVerifyMax-1] x [64*128*128]
   std::vector<float*> conv_state_snaps;  // [n_kda] x [(kVerifyMax-1)*3*3*di]
   float* mtp_h = nullptr;                // [max_chunk][d_model]
   float* verify_h = nullptr;             // [kVerifyMax][d_model]

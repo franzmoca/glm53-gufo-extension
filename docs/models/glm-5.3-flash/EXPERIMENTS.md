@@ -982,3 +982,52 @@ first cold rocBLAS library load):
 | MTP (2 drafts) | `tg128` | 61.64 / 61.60 (61.62) | 62.18 / 62.13 (62.15) | +0.9% |
 | AR (`none`) | `pp2048` | 554.90 / 554.57 (554.7) | 557.52 / 558.00 (557.8) | +0.6% |
 | AR (`none`) | `tg128` | 19.82 / 19.82 (19.82) | 19.82 / 19.82 (19.82) | neutral |
+
+## E30: hipBLAS pre-init, vectorized Q8_0 K=128 decode/verify, zero-copy KDA rollback, and streamed `UD-Q3_K_XL` card
+
+Three improvements on top of E29, plus ABBA measurement on streamed `UD-Q3_K_XL`:
+
+1. **Pre-initialized hipBLAS handle (`glm53_ops_init`)**: creates the
+   `hipblasHandle_t` in `Decoder::Create` instead of lazily inside the first
+   prefill pass.
+2. **Vectorized Q8_0 `K = 128` decode/verify (`MatvecQ8K128BatchKernel` in
+   `kernels/rocm/glm53_ops.hip.cpp`)**: 4 lanes per row (64 rows/block),
+   loading 9 aligned `uint32_t` words per 34-byte Q8_0 block instead of 32
+   scalar byte loads for `ssm_f_b` and `ssm_g_b` (68 launches, 75.7 MB/tok).
+3. **Zero-copy KDA rollback (`glm53_kda_fused_decode_snaps`,
+   `runtime/glm53_decode.cpp`)**: allocates each verify KDA snapshot slot as an
+   independent 4 MiB buffer (`std::array<float*, kVerifyMax - 1>`). When the
+   decoder has exclusive scratch (`scratch_.use_count() == 1 && !tap_`), `Keep`
+   pointer-swaps `kda_state_` with the kept snapshot slot in O(1) instead of
+   copying 136 MiB on GPU, rolling back only `conv_state` (9.6 MB).
+
+Fusing `KdaOutHalf` into `KdaFusedHWmmaKernel` (`glm53_kda_wmma_out_half`) was
+also tested and reverted: the extra barriers and VGPR pressure inside the chunk
+loop regressed `pp2048` by ~0.2% (`558.0 → 556.7 tok/s`).
+
+All 5 `glm53flash.*` unit tests pass. Greedy 128-token replies are identical
+across `E29 AR == E30 AR == E30 MTP` on resident `UD-Q2_K_XL`, and across
+`666aff1 MTP == E30 MTP == E30 AR` on streamed `UD-Q3_K_XL`.
+
+Resident `UD-Q2_K_XL` ABBA (`result/bin/gufo bench -p 2048 -n 128 -d 0`,
+E29 vs E30):
+
+| Mode | Metric | E29 (A1 / A2) | E30 (B1 / B2) | Change |
+| --- | --- | ---: | ---: | ---: |
+| AR (`none`) | `tg128` | 19.82 / 19.81 (19.81) | 19.88 / 19.89 (19.89) | +0.4% |
+| MTP (2 drafts) | `tg128` | 62.10 / 62.13 (62.12) | 62.07 / 62.09 (62.08) | neutral (bench ~100% accept) |
+
+Streamed `UD-Q3_K_XL` ABBA (`--stream-experts --expert-cache-bytes 96636764160`
+[90 GiB], `-p 2048 -n 128 -d 0`, cumulative `666aff1` baseline vs E30):
+
+| Mode | Metric | Baseline `666aff1` (A1 / A2) | E30 (B1 / B2) | Change |
+| --- | --- | ---: | ---: | ---: |
+| MTP (2 drafts) | `pp2048` | 322.56 / 321.41 (322.0) | 333.54 / 333.04 (333.3) | +3.5% |
+| MTP (2 drafts) | `tg128` | 45.98 / 46.02 (46.00) | 48.87 / 48.19 (48.53) | +5.5% |
+| AR (`none`) | `pp2048` | 328.92 / 329.53 (329.2) | 333.21 / 331.74 (332.5) | +1.0% |
+| AR (`none`) | `tg128` | 14.64 / 14.66 (14.65) | 14.82 / 14.82 (14.82) | +1.2% |
+
+Note: with the 1.13 GB vision sidecar auto-loaded beside `UD-Q3_K_XL`, the
+default 2 GiB `kExpertHeadroomBytes` granted ~97.7 GiB and triggered kernel
+page-reclaim thrashing during seeding (>15 min stall); capping at 90 GiB seeded
+in 17.3 s.

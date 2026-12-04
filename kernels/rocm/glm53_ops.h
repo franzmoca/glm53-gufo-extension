@@ -12,6 +12,10 @@
 
 extern "C" {
 
+// Pre-initializes hipBLAS handle so the first prefill does not pay creation
+// overhead. Safe to call multiple times.
+int glm53_ops_init(void);
+
 // out = x / sqrt(mean(x^2) + eps) * w (w may be null), per row of `dim`.
 int glm53_rmsnorm(const float* x, const float* w, float* out, uint32_t dim,
                   uint32_t rows, float eps, hipStream_t stream);
@@ -111,6 +115,18 @@ int glm53_kda_fused_decode(float* state, float* snaps, const float* q,
                            const float* ssm_norm, float* out, uint32_t heads,
                            uint32_t n, float lower_bound, float rms_eps,
                            hipStream_t stream);
+
+// Same as glm53_kda_fused_decode, saving post-token states 0 .. n-2 into
+// independent per-slot snapshot buffers `snap_slots[0 .. n_snaps-1]` so
+// rollback can pointer-swap without copying 136 MiB.
+int glm53_kda_fused_decode_snaps(float* state, float* const* snap_slots,
+                                 uint32_t n_snaps, const float* q,
+                                 const float* k, const float* v, const float* f,
+                                 const float* dt_b, const float* a,
+                                 const float* beta_in, const float* g2,
+                                 const float* ssm_norm, float* out,
+                                 uint32_t heads, uint32_t n, float lower_bound,
+                                 float rms_eps, hipStream_t stream);
 
 // Single-launch rollback of all KDA state and conv buffers from snapshot
 // `snap_idx`.
