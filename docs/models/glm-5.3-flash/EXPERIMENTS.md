@@ -737,3 +737,32 @@ pre-norm kernel's first thread (one launch fewer, logits bit-identical):
 probe ABBA, 4 runs each, 12.37 tok/s against 12.37 (HEAD's cold first run
 left out), greedy output identical; not kept. A faster chain needs the
 norms reduced across workgroups, which changes rounding.
+
+## E24: Vision encoder reference (P6 steps 1-2)
+
+`tools/oracle/mtmd_dump.cpp` runs an image prompt through llama.cpp's mtmd
+(CPU build) and writes each image's embedding rows, the named encoder
+intermediates and the prompt's logits. `tools/oracle/vision_ref.py` is the
+encoder in float64 over the dequantized sidecar.
+
+`test-1.jpeg` from llama.cpp (640 x 488: a 644 x 504 canvas, 1,656 patches,
+414 rows), saved losslessly as PNG so both sides decode the same pixels:
+
+| Stage | Cosine | Relative L2 | Worst row cosine |
+| --- | ---: | ---: | ---: |
+| Patch embedding | 1.000000 | 0.0003 | |
+| Block 0 | 0.999999 | 0.0011 | |
+| Block 11 | 0.999953 | 0.0097 | |
+| Block 17 | 0.993361 | 0.115 | 0.27 (patch 739, norm 346 against a median 41) |
+| Block 23 | 0.998971 | 0.045 | |
+| ViT output (`post_ln`) | 0.999639 | 0.027 | 0.87 |
+| Projector output | 0.999696 | 0.025 | 0.95 (median 0.99994) |
+
+The gap grows in a few high-norm patches. With the reference's matmul inputs
+rounded to BF16 as ggml's CPU path does, the reference moves as far from
+itself (projector output relative L2 0.0275) as llama.cpp is from it; flash
+attention off changes nothing. These outlier patches are sensitive to rounding
+in any implementation. The structure matches (median rows 0.99997), and
+the GPU encoder's gate is end-to-end KL rather than an embedding bound.
+The JPEG decoded by stb_image instead of PIL: projector output relative L2
+0.068.
