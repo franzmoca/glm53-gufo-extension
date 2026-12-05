@@ -228,7 +228,8 @@ private:
   bool PrepareExperts(int il);
   void PredictRoutes(int il);
   bool ExpertGemv(const LayerWeights& L, const void* const* tables,
-                  const std::int32_t* ids, int zero_dropped);
+                  const std::int32_t* ids, int zero_dropped,
+                  bool wait_down = false);
   void PredictNext(int il, bool misses_now);
   void PredictLayer(int il);
   void Emit(const char* name, int layer, const float* p, std::size_t n);

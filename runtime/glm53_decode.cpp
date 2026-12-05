@@ -594,6 +594,10 @@ bool Decoder::RoutedF16(const LayerWeights& L, const void* const* tables) {
           plan_rows_, plan_bounds_, plan_tiles_, cap, weights_, L.clamp_exp,
           down_f16 ? static_cast<void*>(mid_half_) : static_cast<void*>(act_),
           down_f16 ? 1 : 0, fe, dm, e.gate_table, e.up_table, stream_) == 0;
+  if (tables != nullptr) {
+    if (auto* store = model_.expert_store())
+      ok = store->WaitDeferred(stream_) && ok;
+  }
   if (down_f16) {
     ok = ok && glm53_routed_f16(
                    L.ffn_down_exps.type, e.down, nullptr, down_bytes, mid_half_,
@@ -953,7 +957,8 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
 // `ids` (-1 rows are skipped, or zeroed with zero_dropped). `tables` are a
 // streamed layer's per-piece tables, null when resident.
 bool Decoder::ExpertGemv(const LayerWeights& L, const void* const* tables,
-                         const std::int32_t* ids, int zero_dropped) {
+                         const std::int32_t* ids, int zero_dropped,
+                         bool wait_down) {
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
   const std::uint32_t k = c.n_expert_used;
@@ -974,6 +979,11 @@ bool Decoder::ExpertGemv(const LayerWeights& L, const void* const* tables,
             e.up_table, zero_dropped, stream_) != 0) {
       return false;
     }
+    if (wait_down) {
+      if (auto* store = model_.expert_store();
+          store != nullptr && !store->WaitDeferred(stream_))
+        return false;
+    }
     if (down_gemv) {
       return glm53_gemv_experts(L.ffn_down_exps.type, e.down, down_bytes, ids,
                                 slots, act_, c.d_ff_exp, 1, y_, dm, c.d_ff_exp,
@@ -988,6 +998,11 @@ bool Decoder::ExpertGemv(const LayerWeights& L, const void* const* tables,
           expert_plan_, slots, n_, xn_, dm, k, act_, c.d_ff_exp, dm,
           e.gate_table, e.up_table, zero_dropped, stream_) != 0) {
     return false;
+  }
+  if (wait_down) {
+    if (auto* store = model_.expert_store();
+        store != nullptr && !store->WaitDeferred(stream_))
+      return false;
   }
   if (down_gemv) {
     return glm53_gemv_experts_grouped(
@@ -1182,9 +1197,12 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
       w.miss_ids = info->miss_ids;
       return w.d->ExpertGemv(*w.L, info->table, info->hit_ids, 0);
     };
+    const std::uint32_t eager_pieces =
+        ((n_ > kVerifyMax && RoutedF16Pair(L)) || (gemv && down_gemv)) ? 2u
+                                                                       : 0u;
     ok = model_.expert_store()->Prepare(static_cast<std::uint32_t>(el), ids_,
                                         n_, tables_store, overlap, &work,
-                                        nullptr, stream_);
+                                        nullptr, stream_, eager_pieces);
     tables = tables_store;
   }
   // The y_ rows' weights for the combine: fused gate/up kernels apply them.
@@ -1193,8 +1211,9 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
     ok = RoutedF16(L, tables);
     combine_w = ones_;
   } else if (ok && gemv) {
-    ok = work.miss_ids != nullptr ? ExpertGemv(L, tables, work.miss_ids, 0)
-                                  : ExpertGemv(L, tables, ids_, 1);
+    ok = work.miss_ids != nullptr
+             ? ExpertGemv(L, tables, work.miss_ids, 0, tables != nullptr)
+             : ExpertGemv(L, tables, ids_, 1, tables != nullptr);
     combine_w = ones_;
   } else {
     // MMQ reads resident experts only.
@@ -1352,10 +1371,12 @@ bool Decoder::PrepareExperts(int il) {
   const int el = model_.expert_layer(il);
   if (el < 0)
     return true;
+  const LayerWeights& L = model_.layers()[static_cast<std::size_t>(il)];
+  const std::uint32_t eager_pieces = RoutedF16Pair(L) ? 2u : 0u;
   // Phase A predicted the block from its first slice's routes.
   if (!model_.expert_store()->Prepare(static_cast<std::uint32_t>(el), ids_, n_,
                                       layer_tables_, nullptr, nullptr, nullptr,
-                                      stream_)) {
+                                      stream_, eager_pieces)) {
     failed_ = true;
     return false;
   }

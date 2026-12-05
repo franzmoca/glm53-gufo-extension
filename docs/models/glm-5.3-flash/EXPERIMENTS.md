@@ -1071,3 +1071,48 @@ Fitted-cache streamed `UD-Q3_K_XL` (`result/bin/gufo bench -p 2048 -n 128 -d 0
 On the 128-token real-prompt MTP run, fitted-cache route hits rose from 80.4%
 to 85.0% in the first 66 tokens (read wait 28.2 → 20.1 ms/tok) and 93.2% to
 94.4% in the next 64 tokens (19.1 → 15.7 ms/tok).
+
+## E32 — Expert Store fork optimizations & two-stage piece readiness
+
+Target: reduce streamed expert I/O stalls and admission overhead on `UD-Q3_K_XL`
+(`--stream-experts` with 43-layer `.expert-tails`) via private Gufo fork
+changes in `src/core/hip/expert_stream/store.{hpp,cpp}` and caller wiring in
+`runtime/glm53_decode.{hpp,cpp}`.
+
+Changes:
+1. **Direct-to-slot demand reads**: read admitted misses straight into their
+   target cache slot when `.expert-tails` is attached, during seeding, or when
+   misses exceed `stage_rows`, avoiding 3× D2D staging copies on admission.
+2. **Smaller read buffers & wider victim list**: `kReadBytes` `32 MiB → 8 MiB`
+   (reclaims 192 MiB for the expert cache, +13–18 cached experts) and `kVictims`
+   `32 → 128` with same-class eviction preference in `rebuild_victims`.
+3. **Lower host/H2D overhead**: gate `split` H2D upload on `overlap != nullptr`;
+   use `hipEventSynchronize` instead of CPU spin-wait when `n_tokens > 16`.
+4. **Two-stage piece readiness (`gate+up` before `down`)**:
+   `Store::Prepare(..., eager_pieces)` + `Store::WaitDeferred(stream)` splits
+   demand/adopted phase tasks so `Prepare` returns as soon as `gate` and `up`
+   pieces land, letting the GPU run `gate+up` while NVMe workers finish reading
+   `down` in the background. `Decoder::Ffn` and `Decoder::PrepareExperts` pass
+   `eager_pieces = 2` and call `WaitDeferred(stream_)` before launching `down`.
+
+Verification:
+- `expert_stream_test` and all 5 `glm53flash.*` tests pass; `clang-format`
+  clean.
+- Greedy 128-token MTP output on fitted-cache streamed `UD-Q3_K_XL` is
+  bit-identical to E31.
+
+ABBA `gufo bench` on fitted-cache streamed `UD-Q3_K_XL` (43-layer tails, 2 GiB
+headroom, fresh process per arm, `accelerator-performance`):
+
+| Benchmark | E31 Upstream | E32 Fork + Two-Stage | Delta |
+| --- | ---: | ---: | ---: |
+| MTP `pp2048` (tok/s) | 356.6 (`355.2, 358.0`) | **408.4** (`406.4, 410.5`) | **+14.5%** (+2.4% store, +11.9% two-stage) |
+| AR `pp2048` (tok/s) | 370.7 (`370.6, 370.8`) | **413.4** (`419.9, 406.9`) | **+11.5%** |
+| MTP `pp8192` (tok/s) | 455.5 (`455.2, 455.8`) | **477.7** (`477.8, 477.7`) | **+4.9%** |
+| AR `tg128` (tok/s) | 14.89 (`14.89, 14.89`) | **14.93** (`14.93, 14.93`) | **+0.3%** |
+| MTP `tg128` (after `pp2048`) | 47.03 (`47.33, 46.73`) | **47.84** (`48.36, 47.32`) | **+1.7%** |
+| MTP `tg64` (after `pp8192`) | 43.09 (`40.52, 45.66`) | 43.66 (`45.11, 42.21`) | inconclusive (noisy) |
+
+On the 128-token real-prompt MTP run, steady-state route hits rose from 94.0%
+to 94.6%, reads dropped from 267.5 to 242.5 MiB/tok (-9.3%), and host wait
+dropped from 49.39 to 46.52 ms/tok (-2.9 ms/tok).
