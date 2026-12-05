@@ -362,7 +362,270 @@ __global__ void MlaAttnSplitReduceKernel(const float* __restrict__ part_o,
       acc / fmaxf(l_tot, 1e-30F);
 }
 
+// 2-query-per-workgroup (1024 threads = 32 waves) dense causal absorbed-MLA
+// prefill kernel. Shares Kn (16.6 KiB) and Vt (24.6 KiB) across two adjacent
+// queries, halving KV cache reads and LDS staging while filling all 32
+// waves/CU. Query 1 reuses Kn as its score reduction buffer after QK finishes,
+// keeping total LDS at the same 57,600 B.
+__global__ void __launch_bounds__(1024)
+    MlaAttnWmmaKernel2Q(const float* __restrict__ q_all,
+                        const _Float16* __restrict__ cache,
+                        const uint32_t* __restrict__ n_cells, float scale,
+                        float* __restrict__ out_all, uint32_t n) {
+  __shared__ __attribute__((aligned(16))) char Kn[16 * kKPitch];
+  __shared__ __attribute__((aligned(16))) char Vt[kLatent * kVPitch];
+  __shared__ __attribute__((aligned(16))) float Sp[4 * 4 * 16 * 16];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int w = tid >> 5;  // 0..31
+  const int l = tid & 31;
+  const int n_lane = l & 15;
+  const int hh = l >> 4;
+  const int qi = w >> 4;        // 0..1 (query within pair)
+  const int qq = (w >> 2) & 3;  // 0..3 (128-dim latent quarter)
+  const int mt = w & 3;         // 0..3 (16-head tile)
+
+  // Schedule heaviest causal pairs first to avoid tail-wave stalls.
+  const uint32_t pair = gridDim.x - 1U - blockIdx.x;
+  const uint32_t t0 = 2U * pair;
+  const uint32_t t1 = t0 + 1U;
+  const uint32_t t = t0 + static_cast<uint32_t>(qi);
+  const bool t_valid = t < n;
+  const int nv0 = t0 < n ? static_cast<int>(n_cells[t0]) : 0;
+  const int nv1 = t1 < n ? static_cast<int>(n_cells[t1]) : 0;
+  const int nv_max = nv0 > nv1 ? nv0 : nv1;
+  const int nv_mine = qi == 0 ? nv0 : nv1;
+  const int total_tiles = (nv_max + 15) >> 4;
+  const int head = mt * 16 + n_lane;
+
+  h16 qf[8];
+  if (t_valid) {
+    const float* qp =
+        q_all + (static_cast<size_t>(t) * kHeads + head) * kLatent + 128 * qq;
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+      const float4* p = reinterpret_cast<const float4*>(qp + 16 * s);
+      const float4 f0 = p[0];
+      const float4 f1 = p[1];
+      const float4 f2 = p[2];
+      const float4 f3 = p[3];
+      qf[s] = MakeH16(make_uint4(Pack2(f0.x, f0.y), Pack2(f0.z, f0.w),
+                                 Pack2(f1.x, f1.y), Pack2(f1.z, f1.w)),
+                      make_uint4(Pack2(f2.x, f2.y), Pack2(f2.z, f2.w),
+                                 Pack2(f3.x, f3.y), Pack2(f3.z, f3.w)));
+    }
+  } else {
+#pragma unroll
+    for (int s = 0; s < 8; ++s)
+      qf[s] = MakeH16(make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0));
+  }
+
+  f8 acc[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    acc[i] = f8{0, 0, 0, 0, 0, 0, 0, 0};
+
+  float m = -1e30F;
+  float ls = 0.0F;
+  const float c = scale * kLog2E;
+
+  // Gather geometry: 1024 threads load 16 keys x 512 FP16 = 1 uint4 each.
+  const int cT0 = tid >> 4;       // 0..63 (dim chunk 8*cT0 .. 8*cT0+7)
+  const int tg = (tid >> 2) & 3;  // 0..3 (key group 4*tg)
+  const int te = (tid >> 1) & 1;  // 0..1 (key parity)
+  const int ph = tid & 1;         // 0 = key 4*tg+te, 1 = key 4*tg+te+2
+  const int k_my = 4 * tg + te + 2 * ph;
+  uint4 ga = make_uint4(0, 0, 0, 0);
+
+  auto gload = [&](int tau) {
+    const int v = tau * 16 + k_my;
+    ga = v < nv_max ? *reinterpret_cast<const uint4*>(
+                          cache + static_cast<size_t>(v) * kLatent + 8 * cT0)
+                    : make_uint4(0, 0, 0, 0);
+  };
+
+  auto wK = [&]() {
+    *reinterpret_cast<uint4*>(Kn + k_my * kKPitch + 16 * cT0) = ga;
+  };
+
+  auto wV = [&]() {
+    uint4 pr_other;
+    pr_other.x = __shfl_xor(ga.x, 1, 32);
+    pr_other.y = __shfl_xor(ga.y, 1, 32);
+    pr_other.z = __shfl_xor(ga.z, 1, 32);
+    pr_other.w = __shfl_xor(ga.w, 1, 32);
+    const uint32_t av[4] = {
+        ph == 0 ? ga.x : pr_other.x, ph == 0 ? ga.y : pr_other.y,
+        ph == 0 ? ga.z : pr_other.z, ph == 0 ? ga.w : pr_other.w};
+    const uint32_t bv[4] = {
+        ph == 0 ? pr_other.x : ga.x, ph == 0 ? pr_other.y : ga.y,
+        ph == 0 ? pr_other.z : ga.z, ph == 0 ? pr_other.w : ga.w};
+    const int j0 = ph * 4;
+#pragma unroll
+    for (int jj = 0; jj < 4; ++jj) {
+      const int j = j0 + jj;
+      const uint32_t a = av[j >> 1];
+      const uint32_t b = bv[j >> 1];
+      const uint32_t pr = (j & 1) ? ((a >> 16) | (b & 0xffff0000U))
+                                  : ((a & 0xffffU) | (b << 16));
+      const int d = (8 * cT0 + j) ^ (cT0 & 3);
+      *reinterpret_cast<uint32_t*>(Vt + d * kVPitch + 16 * te + 4 * tg) = pr;
+    }
+  };
+
+  if (total_tiles > 0) {
+    gload(0);
+    wK();
+  }
+  __syncthreads();
+
+  const char* kb = Kn + n_lane * kKPitch + 2 * 128 * qq;
+  float* sp_buf = qi == 0 ? Sp : reinterpret_cast<float*>(Kn);
+  float* spw = sp_buf + ((mt * 4 + qq) * 16 + hh) * 16 + n_lane;
+
+  for (int tau = 0; tau < total_tiles; ++tau) {
+    const bool more = tau + 1 < total_tiles;
+    wV();
+    if (more)
+      gload(tau + 1);
+
+    // QK: 8 WMMA steps over the 128-dim quarter (16 keys x 16 heads).
+    f8 s0 = f8{0, 0, 0, 0, 0, 0, 0, 0};
+    f8 s1 = s0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const uint4* kp = reinterpret_cast<const uint4*>(kb + 32 * k);
+      const h16 af = MakeH16(kp[0], kp[1]);
+      if ((k & 1) == 0) {
+        s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, qf[k], s0);
+      } else {
+        s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, qf[k], s1);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      s0[i] += s1[i];
+    // Wait for all 32 waves to finish reading Kn before qi==1 reuses Kn.
+    LdsBarrier();
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      spw[2 * i * 16] = s0[i];
+    LdsBarrier();
+
+    float sv[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float p[4];
+#pragma unroll
+      for (int q2 = 0; q2 < 4; ++q2) {
+        p[q2] = (q2 == qq)
+                    ? s0[i]
+                    : sp_buf[(((mt * 4 + q2) * 16 + 2 * i + hh) * 16) + n_lane];
+      }
+      sv[i] = ((p[0] + p[1]) + (p[2] + p[3])) * c;
+    }
+
+    float mx = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const bool ok = tau * 16 + 2 * i + hh < nv_mine;
+      sv[i] = ok ? sv[i] : -INFINITY;
+      mx = fmaxf(mx, sv[i]);
+    }
+    mx = fmaxf(mx, PermF(mx));
+    const bool upd = mx > m + kLazy;
+    const float mn = upd ? mx : m;
+    const float alpha = upd ? __builtin_amdgcn_exp2f(m - mn) : 1.0F;
+    m = mn;
+
+    float ps = 0.0F;
+    uint32_t pw[4];
+#pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+      const float p0 = __builtin_amdgcn_exp2f(sv[i] - mn);
+      const float p1 = __builtin_amdgcn_exp2f(sv[i + 1] - mn);
+      ps += p0 + p1;
+      pw[i >> 1] = Pack2(p0, p1);
+    }
+    ls = ls * alpha + ps;
+    if (__any(upd)) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+          acc[i][j] *= alpha;
+      }
+    }
+
+    const h16 pb = MakeH16(
+        make_uint4(pw[0], pw[1], pw[2], pw[3]),
+        make_uint4(Perm16(pw[0]), Perm16(pw[1]), Perm16(pw[2]), Perm16(pw[3])));
+
+    // PV: 8 WMMA steps over the 128 output dims owned by this quarter.
+    uint4 fv[3][2];
+    const char* vpb[8];
+#pragma unroll
+    for (int tt = 0; tt < 8; ++tt) {
+      const int d = 16 * (8 * qq + tt) + n_lane;
+      vpb[tt] = Vt + (d ^ ((d >> 3) & 3)) * kVPitch;
+    }
+#pragma unroll
+    for (int tt = 0; tt < 2; ++tt) {
+      fv[tt][0] = *reinterpret_cast<const uint4*>(vpb[tt] + 16 * hh);
+      fv[tt][1] = *reinterpret_cast<const uint4*>(vpb[tt] + 16 * (hh ^ 1));
+    }
+#pragma unroll
+    for (int tt = 0; tt < 8; ++tt) {
+      if (tt + 2 < 8) {
+        fv[(tt + 2) % 3][0] =
+            *reinterpret_cast<const uint4*>(vpb[tt + 2] + 16 * hh);
+        fv[(tt + 2) % 3][1] =
+            *reinterpret_cast<const uint4*>(vpb[tt + 2] + 16 * (hh ^ 1));
+      }
+      __builtin_amdgcn_sched_barrier(0);
+      acc[tt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+          MakeH16(fv[tt % 3][0], fv[tt % 3][1]), pb, acc[tt]);
+      __builtin_amdgcn_sched_barrier(0);
+    }
+    LdsBarrier();
+    if (more) {
+      wK();
+      LdsBarrier();
+    }
+  }
+
+  if (!t_valid)
+    return;
+  ls += PermF(ls);
+  const float inv = 1.0F / fmaxf(ls, 1e-30F);
+  float* op =
+      out_all + (static_cast<size_t>(t) * kHeads + head) * kLatent + 128 * qq;
+#pragma unroll
+  for (int tt = 0; tt < 8; ++tt) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      op[16 * tt + 2 * i + hh] = acc[tt][i] * inv;
+    }
+  }
+}
+
 }  // namespace
+
+extern "C" int glm53_mla_attn_wmma_causal(const float* q,
+                                          const uint16_t* cache_f16,
+                                          const uint32_t* n_cells, float scale,
+                                          float* out, uint32_t heads,
+                                          uint32_t n, hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  if (heads != kHeads)
+    return 1;
+  const uint32_t pairs = (n + 1U) / 2U;
+  MlaAttnWmmaKernel2Q<<<pairs, 1024, 0, stream>>>(
+      q, reinterpret_cast<const _Float16*>(cache_f16), n_cells, scale, out, n);
+  return hipGetLastError() == hipSuccess ? 0 : 1;
+}
 
 extern "C" int glm53_mla_attn_wmma(const float* q, const uint16_t* cache_f16,
                                    const int32_t* cells,

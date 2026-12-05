@@ -23,6 +23,12 @@ int glm53_mla_attn_wmma(const float* q, const uint16_t* cache_f16,
                         uint32_t max_cells, float scale, float* out,
                         uint32_t heads, uint32_t n, hipStream_t stream);
 
+// 2-query-per-workgroup dense causal absorbed-MLA prefill attention:
+// valid when every query attends to contiguous cells [0, n_cells[t]).
+int glm53_mla_attn_wmma_causal(const float* q, const uint16_t* cache_f16,
+                               const uint32_t* n_cells, float scale, float* out,
+                               uint32_t heads, uint32_t n, hipStream_t stream);
+
 // Split-K WMMA MLA attention for small batches (decode and verify, n <= 8):
 // splits each query's attended cells across `splits` workgroups so all CUs stay
 // busy while reading the FP16 latent cache once across all 64 heads.

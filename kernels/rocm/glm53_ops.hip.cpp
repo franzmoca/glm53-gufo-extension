@@ -2065,6 +2065,103 @@ int glm53_layernorm(const float* x, const float* w, const float* b, float* out,
   return LaunchStatus();
 }
 
+// Exact FP32 register-tiled SGEMM (64x64x16, 4x4 micro-tile per thread, 256
+// threads) for F32 prefill matrices (router 288x4096x2048, indexer proj
+// 32x4096x2048) where rocBLAS falls back to an MT32x32x8 tile (~2.3 TFLOPS).
+__global__ void __launch_bounds__(256)
+    GemmF32TiledKernel(const float* __restrict__ w, const float* __restrict__ x,
+                       float* __restrict__ out, uint32_t m, uint32_t k,
+                       uint32_t n) {
+  constexpr int kBM = 64;
+  constexpr int kBN = 64;
+  constexpr int kBK = 16;
+  constexpr int kPad = 68;  // 4-float pad avoids bank conflicts
+
+  __shared__ float sA[2][kBK][kPad];
+  __shared__ float sB[2][kBK][kPad];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ty = tid >> 4;  // 0..15 (row micro-tile: 4 rows each)
+  const int tx = tid & 15;  // 0..15 (col micro-tile: 4 tokens each)
+
+  const uint32_t r0 = blockIdx.x * kBM;
+  const uint32_t t0 = blockIdx.y * kBN;
+
+  // Each of 256 threads loads 1 float4 of W and 1 float4 of x per BK=16 step.
+  const int lr = tid >> 2;        // 0..63 (row / token within tile)
+  const int lc = (tid & 3) << 2;  // 0, 4, 8, 12 (k offset within BK=16)
+
+  auto load_tile = [&](int buf, uint32_t k0) {
+    const uint32_t gr = r0 + lr;
+    const float4 va = gr < m ? *reinterpret_cast<const float4*>(
+                                   w + static_cast<size_t>(gr) * k + k0 + lc)
+                             : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    sA[buf][lc + 0][lr] = va.x;
+    sA[buf][lc + 1][lr] = va.y;
+    sA[buf][lc + 2][lr] = va.z;
+    sA[buf][lc + 3][lr] = va.w;
+
+    const uint32_t gt = t0 + lr;
+    const float4 vb = gt < n ? *reinterpret_cast<const float4*>(
+                                   x + static_cast<size_t>(gt) * k + k0 + lc)
+                             : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    sB[buf][lc + 0][lr] = vb.x;
+    sB[buf][lc + 1][lr] = vb.y;
+    sB[buf][lc + 2][lr] = vb.z;
+    sB[buf][lc + 3][lr] = vb.w;
+  };
+
+  float acc[4][4] = {};
+  const uint32_t n_tiles = k / kBK;
+  int buf = 0;
+  load_tile(0, 0);
+  __syncthreads();
+
+  for (uint32_t kt = 0; kt < n_tiles; ++kt) {
+    const int cur = buf;
+    const int nxt = buf ^ 1;
+    if (kt + 1 < n_tiles)
+      load_tile(nxt, (kt + 1) * kBK);
+#pragma unroll
+    for (int kk = 0; kk < kBK; ++kk) {
+      const float4 a = *reinterpret_cast<const float4*>(&sA[cur][kk][ty * 4]);
+      const float4 b = *reinterpret_cast<const float4*>(&sB[cur][kk][tx * 4]);
+      acc[0][0] = fmaf(a.x, b.x, acc[0][0]);
+      acc[0][1] = fmaf(a.x, b.y, acc[0][1]);
+      acc[0][2] = fmaf(a.x, b.z, acc[0][2]);
+      acc[0][3] = fmaf(a.x, b.w, acc[0][3]);
+      acc[1][0] = fmaf(a.y, b.x, acc[1][0]);
+      acc[1][1] = fmaf(a.y, b.y, acc[1][1]);
+      acc[1][2] = fmaf(a.y, b.z, acc[1][2]);
+      acc[1][3] = fmaf(a.y, b.w, acc[1][3]);
+      acc[2][0] = fmaf(a.z, b.x, acc[2][0]);
+      acc[2][1] = fmaf(a.z, b.y, acc[2][1]);
+      acc[2][2] = fmaf(a.z, b.z, acc[2][2]);
+      acc[2][3] = fmaf(a.z, b.w, acc[2][3]);
+      acc[3][0] = fmaf(a.w, b.x, acc[3][0]);
+      acc[3][1] = fmaf(a.w, b.y, acc[3][1]);
+      acc[3][2] = fmaf(a.w, b.z, acc[3][2]);
+      acc[3][3] = fmaf(a.w, b.w, acc[3][3]);
+    }
+    buf = nxt;
+    if (kt + 1 < n_tiles)
+      __syncthreads();
+  }
+
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t gt = t0 + tx * 4 + j;
+    if (gt < n) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint32_t gr = r0 + ty * 4 + i;
+        if (gr < m)
+          out[static_cast<size_t>(gt) * m + gr] = acc[i][j];
+      }
+    }
+  }
+}
+
 int glm53_matvec_small(int type, const void* W, const float* x, float* out,
                        uint32_t M, uint32_t K, uint32_t n, hipStream_t stream) {
   const int wave = WaveSize();
@@ -2092,6 +2189,12 @@ int glm53_matvec_small(int type, const void* W, const float* x, float* out,
     else
       MatvecF32WideBatchKernel<16>
           <<<M, kBlock, 0, stream>>>(wf, x, out, M, K, n);
+    return LaunchStatus();
+  }
+  if (type == 0 && n > 16 && K % 16 == 0) {
+    const dim3 grid((M + 63U) / 64U, (n + 63U) / 64U);
+    GemmF32TiledKernel<<<grid, 256, 0, stream>>>(static_cast<const float*>(W),
+                                                 x, out, M, K, n);
     return LaunchStatus();
   }
   if (type == 0 && n > 16) {

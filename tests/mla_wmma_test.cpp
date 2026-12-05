@@ -255,6 +255,77 @@ int main() {
          CheckCase(3, 4096, max_c, {2048, 2050, 2051}, cells, scale, 2e-3F, 16);
   }
 
+  // Case 5: 2-query-per-WG dense causal prefill (odd n=19, includes nv=0 and
+  // boundary tiles) matched against 1-query glm53_mla_attn_wmma.
+  {
+    const uint32_t n = 19;
+    const uint32_t cache_rows = 64;
+    const uint32_t max_c = 64;
+    std::vector<uint32_t> ncells(n);
+    std::vector<int32_t> cells(static_cast<size_t>(n) * max_c, 0);
+    for (uint32_t t = 0; t < n; ++t) {
+      ncells[t] = t < 2 ? 0U : (t * 3U) % cache_rows + 1U;
+      for (uint32_t c = 0; c < ncells[t]; ++c)
+        cells[static_cast<size_t>(t) * max_c + c] = static_cast<int32_t>(c);
+    }
+    std::mt19937 rng(99);
+    std::normal_distribution<float> dist(0.0F, 0.25F);
+    std::vector<float> h_q(static_cast<size_t>(n) * kHeads * kLatent);
+    std::vector<float> h_cache(static_cast<size_t>(cache_rows) * kLatent);
+    for (float& v : h_q)
+      v = dist(rng);
+    for (float& v : h_cache)
+      v = dist(rng);
+    float *d_q = nullptr, *d_cache = nullptr, *d_out1 = nullptr,
+          *d_out2 = nullptr;
+    uint16_t* d_cache_f16 = nullptr;
+    int32_t* d_cells = nullptr;
+    uint32_t* d_ncells = nullptr;
+    hipStream_t stream = nullptr;
+    (void)hipStreamCreate(&stream);
+    (void)hipMalloc(&d_q, h_q.size() * sizeof(float));
+    (void)hipMalloc(&d_cache, h_cache.size() * sizeof(float));
+    (void)hipMalloc(&d_cache_f16, h_cache.size() * sizeof(uint16_t));
+    (void)hipMalloc(&d_cells, cells.size() * sizeof(int32_t));
+    (void)hipMalloc(&d_ncells, ncells.size() * sizeof(uint32_t));
+    (void)hipMalloc(&d_out1, h_q.size() * sizeof(float));
+    (void)hipMalloc(&d_out2, h_q.size() * sizeof(float));
+    (void)hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float),
+                    hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_cache, h_cache.data(), h_cache.size() * sizeof(float),
+                    hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_cells, cells.data(), cells.size() * sizeof(int32_t),
+                    hipMemcpyHostToDevice);
+    (void)hipMemcpy(d_ncells, ncells.data(), ncells.size() * sizeof(uint32_t),
+                    hipMemcpyHostToDevice);
+    (void)glm53_to_half(d_cache, d_cache_f16, h_cache.size(), stream);
+    const int rc1 =
+        glm53_mla_attn_wmma(d_q, d_cache_f16, d_cells, d_ncells, max_c, scale,
+                            d_out1, kHeads, n, stream);
+    const int rc2 = glm53_mla_attn_wmma_causal(
+        d_q, d_cache_f16, d_ncells, scale, d_out2, kHeads, n, stream);
+    (void)hipStreamSynchronize(stream);
+    std::vector<float> o1(h_q.size()), o2(h_q.size());
+    (void)hipMemcpy(o1.data(), d_out1, o1.size() * sizeof(float),
+                    hipMemcpyDeviceToHost);
+    (void)hipMemcpy(o2.data(), d_out2, o2.size() * sizeof(float),
+                    hipMemcpyDeviceToHost);
+    float max_abs = 0.0F;
+    for (size_t i = 0; i < o1.size(); ++i)
+      max_abs = std::max(max_abs, std::fabs(o1[i] - o2[i]));
+    std::fprintf(stderr, "mla_wmma causal2q n=%u: rc=(%d,%d) max_abs=%.6g\n", n,
+                 rc1, rc2, max_abs);
+    ok = ok && rc1 == 0 && rc2 == 0 && max_abs <= 1e-5F;
+    (void)hipFree(d_q);
+    (void)hipFree(d_cache);
+    (void)hipFree(d_cache_f16);
+    (void)hipFree(d_cells);
+    (void)hipFree(d_ncells);
+    (void)hipFree(d_out1);
+    (void)hipFree(d_out2);
+    (void)hipStreamDestroy(stream);
+  }
+
   if (std::getenv("GLM53_MLA_BENCH") != nullptr)
     Bench();
 

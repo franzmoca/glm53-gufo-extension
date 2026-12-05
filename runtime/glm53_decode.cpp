@@ -929,9 +929,15 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
   const bool v_b_out_half =
       prefill_half && !tap_ && DenseF16(L.attn_v_b.type, hd, lat) &&
       DenseF16(L.attn_output.type, c.d_model, c.n_head * hd);
+  const bool dense_causal =
+      n_ > kVerifyMax &&
+      ((pos_ + n_) / c.indexer_kpool <= (c.indexer_top_k / c.indexer_kpool));
   ok = ok &&
        (c.n_head == 64
-            ? (n_ > kVerifyMax
+            ? (dense_causal ? glm53_mla_attn_wmma_causal(
+                                  qabs_, cache_f16, n_cells_, scale, lat_,
+                                  c.n_head, n_, stream_) == 0
+               : n_ > kVerifyMax
                    ? glm53_mla_attn_wmma(qabs_, cache_f16, cells_, n_cells_,
                                          max_cells_, scale, lat_, c.n_head, n_,
                                          stream_) == 0

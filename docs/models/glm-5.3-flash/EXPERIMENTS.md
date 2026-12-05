@@ -1166,3 +1166,44 @@ per arm, `accelerator-performance`):
 | MTP `pp2048` (tok/s) | 559.81 (`560.13, 559.49`) | **577.48** (`577.13, 577.84`) | **+3.16%** |
 | AR `tg128` (tok/s) | 19.89 (`19.89, 19.89`) | **20.07** (`20.06, 20.07`) | **+0.90%** |
 | MTP `tg128` (tok/s) | 62.75 (`62.76, 62.74`) | 62.35 (`62.36, 62.35`) | -0.63% |
+
+## E34 — 2-query dense causal MLA prefill & exact FP32 tiled router SGEMM
+
+Two more prefill wins from the E33 roofline trace:
+
+1. **2-query-per-WG dense causal MLA prefill (`kernels/rocm/glm53_mla_wmma.{h,hip.cpp}`,
+   `runtime/glm53_decode.cpp`, `tests/mla_wmma_test.cpp`)**:
+   - Added `MlaAttnWmmaKernel2Q` (1024 threads = 32 waves/WG, sharing `Kn` and
+     `Vt` across 2 adjacent causal queries via `__shfl_xor` partner exchange
+     and reusing `Kn` as query 1's score-reduction buffer after QK so total LDS
+     stays at 57,600 B).
+   - Dispatched via `glm53_mla_attn_wmma_causal` when `n_ > kVerifyMax` and
+     `(pos_ + n_) / kpool <= top_k / kpool` (all queries attend contiguous
+     cells `[0, n_cells[t])`).
+   - Matches 1-query `glm53_mla_attn_wmma` to `max_abs = 2.98e-8` (1 ULP) on
+     odd `n = 19` including `nv = 0` and tile boundaries.
+   - Cut 11-layer MLA prefill on `pp2048` from `221.0 → 184.0 ms` (-37.0 ms,
+     -16.7%).
+2. **Exact FP32 register-tiled router SGEMM (`kernels/rocm/glm53_ops.hip.cpp`)**:
+   - An initial FP16-input/FP32-accum WMMA router (`GemmF32WmmaKernel`) caused
+     a greedy token divergence at token 14 by flipping a borderline top-8
+     expert selection; rejected.
+   - Replaced it with `GemmF32TiledKernel` (exact FP32 `64×64×16` double-buffered
+     LDS tile, `4×4` register micro-tile, 256 threads) for `type == 0, n > 16,
+     K % 16 == 0`, cutting 42-layer router GEMM on `pp2048` from `88.2 → 68.8 ms`
+     (-19.4 ms, -22.0%) with zero FP16 rounding.
+
+Verification:
+- All 5 `glm53flash.*` tests pass (including new `causal2q` case);
+  `git clang-format` clean.
+- Greedy 64-token MTP output is bit-identical to baseline AR.
+
+ABBA `gufo bench -p 2048 -n 128 -d 0` on resident `UD-Q2_K_XL` (fresh process
+per arm, `accelerator-performance`):
+
+| Benchmark | E33 | E34 | Delta vs E33 | Cumulative vs pre-E33 |
+| --- | ---: | ---: | ---: | ---: |
+| AR `pp2048` (tok/s) | 579.00 (`579.62, 578.38`) | **587.94** (`588.04, 587.83`) | **+1.54%** | **+5.14%** |
+| MTP `pp2048` (tok/s) | 577.09 (warm arm) | **586.06** (`585.68, 586.44`) | **+1.56%** | **+4.69%** |
+| AR `tg128` (tok/s) | 20.04 (`20.02, 20.07`) | **20.06** (`20.07, 20.06`) | +0.09% | **+0.88%** |
+| MTP `tg128` (tok/s) | 62.27 (`62.28, 62.26`) | 61.94 (`61.96, 61.93`) | -0.52% | -1.28% |
