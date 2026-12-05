@@ -1855,3 +1855,22 @@ routed / ~40 dense" as its realistic targets). IQ4_XS (13 down and 8 up
 projections) is the outlier at 1.8x IQ3_XXS's time: ~0.15 s a 2,048-token
 slice, ~0.7 s (3%) of the 10K-token prompt. In the served trace the IQ3_XXS
 pair took 20.9 ms against 18.0 here.
+
+## E55 — IQ4_XS routed kernel out of scratch memory
+
+E54's IQ4_XS outlier: the routed kernel's IQ4_XS instantiations used 48
+bytes a lane of scratch (no spills). `Format<23>::decode` picked its words
+with `(l & 1) ? s.q[2] : s.q[0]`, `l & 1` being the lane's half-wave, and
+the compiler turned the choice into a dynamically indexed load of the
+sub-block from scratch, inside the K loop. A bitwise select (`odd` mask)
+keeps it in registers: scratch 0, same words, same arithmetic.
+Microbenchmark (E54), real routes: IQ4_XS down 16.6 -> 27.9 TFLOPS, up
+alone 16.6 -> 29.9, level with IQ3_XXS. Served, 9,985-token real prompt,
+fresh server per arm, ABBA: prefill 421.5 / 425.8 -> 439.5 / 441.7 tok/s
+(+4.0%), the 32 greedy tokens after it identical.
+
+A scan of every kernel's resource usage (`-Rpass-analysis=
+kernel-resource-usage`) finds scratch in two more places: the Q3_K expert
+GEMVs (160-240 bytes a lane; `blk.45` of `UD-Q3_K_XL` and `UD-Q2_K_XL`, not
+Bartowski IQ3_XXS) and the MLA prefill attention kernels (`MlaAttnWmmaKernel` 16 and
+`MlaAttnWmmaKernel2Q` 55 spilled VGPRs).

@@ -494,8 +494,11 @@ struct Format<23> {
             pack_half2(dl, dl)};
   }
   static __device__ __forceinline__ void decode(const Sub& s, int l, const Tables& t, uint32_t* out) {
-    const uint32_t w0 = (l & 1) ? s.q[2] : s.q[0];
-    const uint32_t w1 = (l & 1) ? s.q[3] : s.q[1];
+    // A bitwise select: a conditional on the lane's half (l & 1) becomes a
+    // dynamically indexed load of s.q from scratch memory.
+    const uint32_t odd = 0u - static_cast<uint32_t>(l & 1);
+    const uint32_t w0 = s.q[0] ^ ((s.q[0] ^ s.q[2]) & odd);
+    const uint32_t w1 = s.q[1] ^ ((s.q[1] ^ s.q[3]) & odd);
     const uint32_t sh = (l >= 2) ? 4u : 0u;
     const half2_t sc = __builtin_bit_cast(half2_t, s.scale);
     const auto pair = [&](uint32_t w, uint32_t byte_lo) {

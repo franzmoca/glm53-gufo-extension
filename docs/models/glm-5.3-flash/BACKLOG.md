@@ -54,10 +54,9 @@ One list across areas; the tag names the area.
     token. Find what the dispatch waits on (end-of-kernel fence, clocks)
     before fusing anything.
 3. **[prefill] Real-prompt prefill leads (E54).** A 10K-token real prompt
-   prefills at 427 tok/s: 13% of the pass is the GPU waiting on expert reads
-   with the drives ~30% busy (deeper prompt-pass prefetch); the IQ4_XS routed
-   projections run at 16.6 TFLOPS against 28.7-30.5 for IQ3_XXS (~0.7 s);
-   the served pair is 16% slower than in isolation (20.9 vs 18.0 ms);
+   prefills at 440 tok/s (E55): 13% of the pass is the GPU waiting on expert reads
+   with the drives ~30% busy (deeper prompt-pass prefetch); the MLA prefill
+   kernels spill 16-55 VGPRs (E55); the served pair is 16% slower than in isolation (20.9 vs 18.0 ms);
    the FP32 router/indexer GEMMs take 6% (a split-FP16 WMMA form must keep
    routes identical); dense FP16 runs 27-36 TFLOPS against a 53.5 WMMA peak,
    level with ds41's.
