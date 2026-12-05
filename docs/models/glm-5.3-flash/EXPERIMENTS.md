@@ -1687,3 +1687,60 @@ token against 85 and waits 4.6 ms against 7.0, and the split saves it
 experiments should run the sampled pass cold. The
 share is this host's (drive rates), not the model's; the packer's default
 stays 0.5.
+
+## E51 — E42 explained: blk.45 experts resident, ranked seeds
+
+Backlog item "Explain E42's ranked-seed slowdown". The fork's store
+(`5e72071`) now logs each interval at layer 0 (the last layer's deferred
+prepares had skipped it, which is why E42's ranked runs logged nothing) and
+the layers with the most missed routes a token. Served mixed corpus, E50
+defaults (blk.45 streamed as store layer 42):
+
+| Seed | blk.45 misses a token | Read wait | MiB read a token | Greedy | Sampled |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Unranked | 0.5-0.9 | 6.6 ms | 85 | 23.81 | 22.83 |
+| E42 histogram | 5-7 | 10.1 ms | 112 | 20.61 | 19.85 |
+
+E42's histogram covered only blk.3-44: the converter dropped store layer 42.
+A ranked seed gives each ranked expert protected uses, so blk.45's experts,
+unranked, were the cheapest victims: each draft step re-read 5-7 of them,
+serially, on the critical path, in every case alike. Even unranked, blk.45
+was the layer that missed most: drafting runs it at every step, and E31 had
+streamed it for 3.4 GiB of cache on a `gufo bench` result.
+
+**blk.45 experts resident.** A 42-layer tails file (head share 0.566)
+keeps them resident; the cache shrinks from 103.3 to 99.8 GiB. ABBA,
+unranked:
+
+| Arm | Greedy | Sampled | Read wait |
+| --- | ---: | ---: | ---: |
+| A streamed | 23.92, 23.95 | 23.04, 22.59 | 6.56, 6.59 ms |
+| B resident | 24.38, 24.38 | 22.99, 22.93 | 6.01, 6.02 ms |
+
+Greedy +1.9%, sampled +0.3% (its pass runs on a warm cache, E50); replies
+identical. Now the default: blk.45 streams only with a 43-layer tails file,
+and `pack_expert_tails.py` packs 42 layers unless `--mtp`.
+
+**Ranked seeds with blk.45 resident.** One arm each against B (two ranked
+runs of our histogram), replies identical:
+
+| Seed | Greedy | Sampled | Read wait | MiB a token |
+| --- | ---: | ---: | ---: | ---: |
+| Unranked (B) | 24.38, 24.38 | 22.99, 22.93 | 6.0 ms | 82 |
+| Our routing histogram (E42's) | 25.10, 25.01 | 23.58, 23.82 | 4.5 ms | 61 |
+| Public base imatrices (E11's merged) | 24.91 | 23.74 | 4.8 ms | 64 |
+| Bartowski imatrix | 24.99 | 23.87 | 4.6 ms | 62 |
+
+Every ranking gains ~2.5-3.5% over none. Offline, seeding 86% of the trunk
+experts covers 94.8% of the evaluation corpus's decode routes by our
+histogram, 92.0% by the base imatrices, 90.4% by the Bartowski IQ3_XXS imatrix (97.4%
+by the corpus's own); the Bartowski IQ3_XXS imatrix agrees more with the base one
+(median per-layer Spearman 0.62) than with Bartowski IQ3_XXS's decode routing (0.34),
+as an imatrix counts prompt routes of calibration text. Served, eviction
+evens the rankings out; what they share is a seed with protected uses.
+Our histogram is installed on this host (decode routes weigh 16, from the
+18-case corpus of E42); `tools/glm53/trace_histogram.py` builds one from
+`GLM53_EXPERT_TRACE` files and keeps every streamed layer, and the loader
+now skips histogram lines of blocks the store does not stream instead of
+rejecting the file. Against E50's default (blk.45 streamed, unranked):
+greedy +4.8%, sampled +2.7%.

@@ -38,8 +38,8 @@ Served MTP decode at 97-98% route hits waits 5-8 ms/token on SSD reads.
 
 One list across areas; the tag names the area.
 
-1. **[streaming] Read path, open points (E50).** Demand reads still wait
-    ~6.4 ms a token with both drives idle ~70% of the time: misses on the
+1. **[streaming] Read path, open points (E50, E51).** Demand reads still wait
+    ~4.5 ms a token with both drives mostly idle: misses on the
     critical path. Open: contiguous expert heads in a separate file on the
     model drive (one ~4 MB gate+up read per miss; `fio` gave 7.13 GB/s for
     16 MiB reads at depth 2 against ~6.1 now, but E50's merged tail reads
@@ -47,37 +47,33 @@ One list across areas; the tag names the area.
     while drafting (E45); a cheaper next-layer prediction (predicting every
     layer hid 1.3 ms of reads but cost 1.1 ms of router passes and 18% more
     bytes); part of E44's gap to Belady.
-2. **[streaming] Explain E42's ranked-seed slowdown.** A seed ranked from a
-    routing histogram decoded 13-15% slower on every case with the same hit
-    rate. A uniform loss of that size is a mechanism (slot placement is the
-    unverified suspicion) that may also cost the unranked layout.
-3. **[kernels] Graph-captured segments between store syncs.** ~1,170
+2. **[kernels] Graph-captured segments between store syncs.** ~1,170
     launches a token run uncaptured because the streamed path syncs with the
     expert store at each layer. A streamed AR kernel trace (67.1 ms a token)
     has 1.7 ms of sub-3 us gaps and 1.8 ms of 3-20 us gaps besides 1.9 ms of
     SSD stalls; E16's "graph makes no difference resident" was on a model no
     longer on disk. To do: measure whether the 3-20 us gaps are host
     submission after each sync before deciding.
-4. **[spec] Concurrent sessions.** One joint verification and one drafter pass
+3. **[spec] Concurrent sessions.** One joint verification and one drafter pass
     for all sessions (ds41 E14, E27, E42: C4/C8 +20-60%). Only with
     `--sessions` above 1.
-5. **[prefill] Last-level-cache chunking.** Sweep large prefill projections in
+4. **[prefill] Last-level-cache chunking.** Sweep large prefill projections in
     chunks that stay in the 32 MiB MALL (ds41 E108, E109: fresh 15-24K
     prompts -1.1 to -2.1%).
-6. **[spec] Wider verification for prompt-lookup copies.** Not done in E46
+5. **[spec] Wider verification for prompt-lookup copies.** Not done in E46
     on complexity alone (16-column decode GEMVs, ~1 GiB of KDA snapshots);
     estimated ~53 vs ~43 tok/s on verbatim copies longer than seven tokens
     (code edits, summaries). Needs a measured prototype.
-7. **[spec] Recalibrate or self-distill the MTP head for Bartowski IQ3_XXS.** Refit its input
+6. **[spec] Recalibrate or self-distill the MTP head for Bartowski IQ3_XXS.** Refit its input
    projection on Bartowski IQ3_XXS hidden states (as a third-party DFlash2 drafter
    refit DFlash2's `fc` by ridge regression), or train it on Bartowski IQ3_XXS's own
    generations. E41: Bartowski IQ3_XXS's head predicts Bartowski IQ3_XXS as well as base's predicts
    base (prose 52-57% on both), so only training on prose can help; that drafter
    reports prose acceptance ~0.33 after a refit.
-8. **[spec] Block drafter (DFlash2 / DSpine) with the ds41 policy.** ds41's DSpark
+7. **[spec] Block drafter (DFlash2 / DSpine) with the ds41 policy.** ds41's DSpark
    on streamed `UD-IQ2_XXS` gives 1.22x chat, 1.64x code and long documents
    (E141), about what MTP gives Bartowski IQ3_XXS now. Needs a GGUF conversion, taps of
-   layers 5, 14, 24, 33, 42, blocks of at most `kVerifyMax`, item 7 and
+   layers 5, 14, 24, 33, 42, blocks of at most `kVerifyMax`, item 6 and
    E39's width policy. Both drafter cards report weak prose acceptance.
 
 Done (E39 sampled drafts, penalty-aware
@@ -86,7 +82,8 @@ Bartowski IQ3_XXS acceptance; E42 seed ranking, 13% slower and not kept; E43
 draft screening head; E44 eviction rules, no change; E45 verify
 width costs, no change; E46 longer streamed passes, not changed; E47 BF16 matvec already at
 bandwidth; E48 fused mHC coefficients, +0.24%; E49 learned acceptance model, greedy
-+1.2%; E50 per-drive read stats, tails share 0.566, greedy +2.5%). Not done:
++1.2%; E50 per-drive read stats, tails share 0.566, greedy +2.5%; E51 blk.45
+experts resident and a ranked seed, greedy +4.8%, sampled +2.7%). Not done:
 device-side logits and draws (ds41 E12/E50/E88/E137), since host
 verification costs ~0.7 ms of a ~15 ms verify row here (E39).
 

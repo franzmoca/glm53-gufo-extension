@@ -239,12 +239,14 @@ constexpr std::uint32_t kExpertReadMargin = 256;
 // lines, tools/glm53/expert_rank.py) when `histogram` parses, else none (the
 // store interleaves every expert across layers). There is no built-in
 // ranking: the public calibration imatrices' counts did not predict routing
-// on our own text (E11). Sets `source` for the store's log.
+// on our own text (E11). Lines of blocks the store does not stream (blk.45
+// when its experts stay resident) are skipped. Sets `source` for the store's
+// log.
 std::vector<expert_stream::Ranked> SeedRanking(const Config& c,
                                                const std::string& histogram,
+                                               std::uint32_t moe_layers,
                                                std::string* source) {
   std::vector<expert_stream::Ranked> ranked;
-  const std::uint32_t moe_layers = c.n_layer - c.leading_dense;
   if (std::ifstream in(histogram); in) {
     std::string line;
     bool ok = std::getline(in, line) && line == "GLM53_EXPERT_HISTOGRAM_V1";
@@ -255,11 +257,13 @@ std::vector<expert_stream::Ranked> SeedRanking(const Config& c,
       std::uint64_t count = 0;
       std::string extra;
       ok = (row >> block >> expert >> count) && !(row >> extra) &&
-           block >= c.leading_dense && block < c.n_layer &&
+           block >= c.leading_dense && block <= c.n_layer &&
            expert < c.n_expert && count > 0;
       if (!ok)
         break;
       const std::uint32_t layer = block - c.leading_dense;
+      if (layer >= moe_layers)
+        continue;
       const std::size_t index =
           static_cast<std::size_t>(layer) * c.n_expert + expert;
       ok = !seen[index];
@@ -361,9 +365,10 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
   }
 
   if (options.stream_experts) {
-    // Stream the trunk's routed experts (blk.3 to blk.44), plus blk.45's
-    // routed experts when present and not excluded by an older 42-layer
-    // .expert-tails file.
+    // Stream the trunk's routed experts (blk.3 to blk.44). blk.45's routed
+    // experts stream only with a 43-layer .expert-tails file: drafting runs
+    // them at every step, serially, so their misses stall each draft (E51:
+    // resident, greedy +1.9% for a 3.5 GiB smaller cache).
     const std::uint32_t trunk_moe_layers = c.n_layer - c.leading_dense;
     const std::string tails = gguf_path.string() + ".expert-tails";
     const std::uint32_t tails_layers = PeekTailsLayers(tails);
@@ -371,8 +376,7 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
         c.nextn_layers > 0 && r.FindTensor("blk." + std::to_string(c.n_layer) +
                                            ".ffn_gate_exps.weight") != nullptr;
     const bool include_mtp_layer =
-        has_mtp_tensors && (tails_layers == trunk_moe_layers + 1 ||
-                            (tails_layers == 0 && options.load_mtp));
+        has_mtp_tensors && tails_layers == trunk_moe_layers + 1;
     const std::uint32_t moe_layers =
         trunk_moe_layers + (include_mtp_layer ? 1 : 0);
     m->stream_mtp_experts_ = include_mtp_layer && options.load_mtp;
@@ -452,7 +456,7 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     expert_stream::Policy policy;
     policy.cache_limit_bytes = options.expert_cache_bytes;
     policy.ranking = SeedRanking(c, gguf_path.string() + ".expert-histogram",
-                                 &policy.ranking_source);
+                                 moe_layers, &policy.ranking_source);
     if (const char* path = std::getenv("GLM53_EXPERT_TRACE");
         path != nullptr && *path != '\0') {
       policy.trace_path = path;

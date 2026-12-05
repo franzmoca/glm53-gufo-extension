@@ -15,9 +15,9 @@ copied unchanged, so results do not change.
 
 The layout is Gufo's expert-store tails format (the one ds41 packs). Store
 layer L is blk.(L + 3): the streamed trunk blocks 3 to 44; the MTP block's
-experts stay resident. For each projection the file keeps the bytes from a
-cut point (--head, the smallest share read from the GGUF, rounded up to
-4 KiB) to its end. An expert's three tails are adjacent, each padded to
+experts stay resident unless --mtp packs them. For each projection the file
+keeps the bytes from a cut point (--head, the smallest share read from the
+GGUF, rounded up to 4 KiB) to its end. An expert's three tails are adjacent, each padded to
 4 KiB, so direct I/O reads one record. On btrfs the file is created without
 copy-on-write (which also disables compression), as direct I/O needs.
 
@@ -119,12 +119,14 @@ def main() -> int:
                         help="output file on the second drive; link it as MODEL.gguf.expert-tails")
     parser.add_argument("--head", type=float, default=0.5,
                         help="smallest share of each projection read from the GGUF (default 0.5)")
-    parser.add_argument("--no-mtp", action="store_true",
-                        help="pack only trunk blk.3-44 (42 layers) and leave blk.45 MTP resident")
+    parser.add_argument("--mtp", action="store_true",
+                        help="also pack blk.45 (43 layers), which then streams; by default "
+                             "its experts stay resident, as drafting runs them every step (E51)")
+    parser.add_argument("--no-mtp", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 0.0 < args.head < 1.0:
         parser.error("--head must be between 0 and 1")
-    n_layer = TRUNK_LAYERS if args.no_mtp else ALL_LAYERS
+    n_layer = ALL_LAYERS if args.mtp and not args.no_mtp else TRUNK_LAYERS
     paths = shards(args.model)
     spans, n_expert = expert_spans(paths, n_layer)
 
