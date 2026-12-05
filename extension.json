@@ -93,6 +93,13 @@
       ],
       "role": "test"
     },
+    "glm53flash_screen_head_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
     "glm53flash_expert_gemv_test": {
       "requires": [
         "testing",

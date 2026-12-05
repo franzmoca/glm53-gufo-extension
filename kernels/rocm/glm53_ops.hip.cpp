@@ -2384,6 +2384,196 @@ __global__ void __launch_bounds__(64)
 
 }  // namespace
 
+// ---- Draft screening head (E42, after ds41 E139) ----------------------------
+// A draft-only 2-bit copy of a Q8_0 output head: per 64 weights an FP16
+// scale s = max|w| / 3 and 64 codes c in {0..3} for (2c - 3) * s. The screen
+// GEMV scores every row, a radix select keeps the top kScreenTop, and those
+// rows are re-scored exactly with the Q8_0 head.
+constexpr uint32_t kScreenGroup = 64;
+constexpr uint32_t kScreenTop = 128;
+
+__global__ void ScreenQuantizeQ8Kernel(const uint8_t* __restrict__ w,
+                                       uint8_t* __restrict__ codes,
+                                       __half* __restrict__ scales, uint32_t M,
+                                       uint32_t K) {
+  const uint32_t groups = K / kScreenGroup;
+  const uint64_t g =
+      static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (g >= static_cast<uint64_t>(M) * groups)
+    return;
+  const uint64_t row = g / groups;
+  const uint32_t gi = static_cast<uint32_t>(g % groups);
+  // Two Q8_0 blocks (34 bytes each) per group.
+  const uint8_t* blk = w + row * (K / 32) * 34 + static_cast<uint64_t>(gi) * 68;
+  float v[64];
+  float amax = 0.0F;
+  for (int b = 0; b < 2; ++b) {
+    const uint8_t* p = blk + b * 34;
+    const float d = __half2float(
+        __ushort_as_half(static_cast<uint16_t>(p[0] | (p[1] << 8))));
+    for (int i = 0; i < 32; ++i) {
+      v[b * 32 + i] = d * static_cast<float>(static_cast<int8_t>(p[2 + i]));
+      amax = fmaxf(amax, fabsf(v[b * 32 + i]));
+    }
+  }
+  const float s = amax / 3.0F;
+  const float inv = s > 0.0F ? 1.0F / s : 0.0F;
+  uint8_t* out = codes + g * 16;
+  for (int byte = 0; byte < 16; ++byte) {
+    uint32_t packed = 0;
+    for (int j = 0; j < 4; ++j) {
+      const float t = (v[byte * 4 + j] * inv + 3.0F) * 0.5F;
+      const int c = min(3, max(0, static_cast<int>(rintf(t))));
+      packed |= static_cast<uint32_t>(c) << (2 * j);
+    }
+    out[byte] = static_cast<uint8_t>(packed);
+  }
+  scales[g] = __float2half(s);
+}
+
+// One wave32 per row, eight rows per block.
+__global__ void __launch_bounds__(256)
+    ScreenGemvKernel(const uint8_t* __restrict__ codes,
+                     const __half* __restrict__ scales,
+                     const float* __restrict__ x, float* __restrict__ y,
+                     uint32_t M, uint32_t K) {
+  const uint32_t lane = threadIdx.x & 31U;
+  const uint32_t row = blockIdx.x * 8U + (threadIdx.x >> 5);
+  if (row >= M)
+    return;
+  const uint32_t groups = K / kScreenGroup;
+  const uint4* rc = reinterpret_cast<const uint4*>(codes) +
+                    static_cast<uint64_t>(row) * groups;
+  const __half* rs = scales + static_cast<uint64_t>(row) * groups;
+  float acc = 0.0F;
+  for (uint32_t gi = lane; gi < groups; gi += 32U) {
+    const uint4 q = rc[gi];
+    const uint32_t words[4] = {q.x, q.y, q.z, q.w};
+    const float4* xv =
+        reinterpret_cast<const float4*>(x + static_cast<uint64_t>(gi) * 64U);
+    float part = 0.0F;
+#pragma unroll
+    for (int wi = 0; wi < 4; ++wi) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float4 xx = xv[wi * 4 + j];
+        const uint32_t byte = (words[wi] >> (8 * j)) & 0xFFU;
+        part += static_cast<float>(2 * static_cast<int>(byte & 3U) - 3) * xx.x +
+                static_cast<float>(2 * static_cast<int>((byte >> 2) & 3U) - 3) *
+                    xx.y +
+                static_cast<float>(2 * static_cast<int>((byte >> 4) & 3U) - 3) *
+                    xx.z +
+                static_cast<float>(2 * static_cast<int>((byte >> 6) & 3U) - 3) *
+                    xx.w;
+      }
+    }
+    acc += part * __half2float(rs[gi]);
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    acc += __shfl_xor(acc, off, 32);
+  if (lane == 0)
+    y[row] = acc;
+}
+
+__device__ __forceinline__ uint32_t SortableKey(float f) {
+  const uint32_t u = __float_as_uint(f);
+  return (u & 0x80000000U) ? ~u : (u | 0x80000000U);
+}
+
+// The kScreenTop largest of y (finite rows) in one block: an 8-bit radix
+// select finds the kScreenTop-th largest key, then rows above it and enough
+// rows equal to it are compacted.
+__global__ void __launch_bounds__(1024)
+    ScreenTopKernel(const float* __restrict__ y, uint32_t M,
+                    int32_t* __restrict__ out_idx) {
+  __shared__ uint32_t hist[256];
+  __shared__ uint32_t s_prefix, s_mask, s_need;
+  __shared__ uint32_t s_above, s_equal;
+  if (threadIdx.x == 0) {
+    s_prefix = 0;
+    s_mask = 0;
+    s_need = kScreenTop;
+  }
+  __syncthreads();
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    for (uint32_t i = threadIdx.x; i < 256; i += blockDim.x)
+      hist[i] = 0;
+    __syncthreads();
+    const uint32_t prefix = s_prefix, mask = s_mask;
+    for (uint32_t i = threadIdx.x; i < M; i += blockDim.x) {
+      const uint32_t k = SortableKey(y[i]);
+      if ((k & mask) == prefix)
+        atomicAdd(&hist[(k >> shift) & 0xFFU], 1U);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      uint32_t need = s_need;
+      int bin = 255;
+      for (; bin > 0; --bin) {
+        if (hist[bin] >= need)
+          break;
+        need -= hist[bin];
+      }
+      s_need = need;
+      s_prefix = prefix | (static_cast<uint32_t>(bin) << shift);
+      s_mask = mask | (0xFFU << shift);
+    }
+    __syncthreads();
+  }
+  // s_prefix is now the threshold key; s_need rows equal to it are taken.
+  if (threadIdx.x == 0) {
+    s_above = 0;
+    s_equal = 0;
+  }
+  __syncthreads();
+  const uint32_t th = s_prefix;
+  const uint32_t take_equal = s_need;
+  const uint32_t above_total = kScreenTop - take_equal;
+  for (uint32_t i = threadIdx.x; i < M; i += blockDim.x) {
+    const uint32_t k = SortableKey(y[i]);
+    if (k > th) {
+      const uint32_t at = atomicAdd(&s_above, 1U);
+      out_idx[at] = static_cast<int32_t>(i);
+    } else if (k == th) {
+      const uint32_t at = atomicAdd(&s_equal, 1U);
+      if (at < take_equal)
+        out_idx[above_total + at] = static_cast<int32_t>(i);
+    }
+  }
+}
+
+// Exact Q8_0 scores of the selected rows: one wave32 per candidate.
+__global__ void __launch_bounds__(256)
+    ScreenRerankQ8Kernel(const uint8_t* __restrict__ w,
+                         const float* __restrict__ x,
+                         const int32_t* __restrict__ idx,
+                         float* __restrict__ out, uint32_t K) {
+  const uint32_t lane = threadIdx.x & 31U;
+  const uint32_t c = blockIdx.x * 8U + (threadIdx.x >> 5);
+  if (c >= kScreenTop)
+    return;
+  const uint32_t nb = K / 32;
+  const uint8_t* row = w + static_cast<uint64_t>(idx[c]) * nb * 34;
+  float acc = 0.0F;
+  for (uint32_t b = lane; b < nb; b += 32U) {
+    const uint8_t* p = row + b * 34;
+    const float d = __half2float(
+        __ushort_as_half(static_cast<uint16_t>(p[0] | (p[1] << 8))));
+    const float* xb = x + b * 32;
+    float part = 0.0F;
+#pragma unroll
+    for (int i = 0; i < 32; ++i)
+      part += static_cast<float>(static_cast<int8_t>(p[2 + i])) * xb[i];
+    acc += d * part;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    acc += __shfl_xor(acc, off, 32);
+  if (lane == 0)
+    out[c] = acc;
+}
+
 extern "C" {
 
 int glm53_ops_init(void) {
@@ -3012,6 +3202,44 @@ int glm53_kda_rollback(float* const* kda_dst, const float* const* kda_src,
   KdaRollbackKernel<<<dim3(16, n_layers), kBlock, 0, stream>>>(
       kda_dst, kda_src, kda_floats, conv_dst, conv_src, conv_1_floats,
       conv_snap_stride, snap_idx);
+  return LaunchStatus();
+}
+
+uint32_t glm53_screen_top() {
+  return kScreenTop;
+}
+
+uint64_t glm53_screen_bytes(uint32_t M, uint32_t K) {
+  const uint64_t groups = static_cast<uint64_t>(M) * (K / kScreenGroup);
+  return groups * 16 + groups * sizeof(__half);
+}
+
+int glm53_screen_quantize_q8_0(const void* w, void* screen, uint32_t M,
+                               uint32_t K, hipStream_t stream) {
+  if (K % kScreenGroup != 0 || w == nullptr || screen == nullptr)
+    return 1;
+  const uint64_t groups = static_cast<uint64_t>(M) * (K / kScreenGroup);
+  auto* codes = static_cast<uint8_t*>(screen);
+  auto* scales = reinterpret_cast<__half*>(codes + groups * 16);
+  ScreenQuantizeQ8Kernel<<<static_cast<uint32_t>((groups + 255) / 256), 256, 0,
+                           stream>>>(static_cast<const uint8_t*>(w), codes,
+                                     scales, M, K);
+  return LaunchStatus();
+}
+
+int glm53_screen_head(const void* screen, const void* w_q8, const float* x,
+                      float* scratch_y, int32_t* out_idx, float* out_val,
+                      uint32_t M, uint32_t K, hipStream_t stream) {
+  if (K % kScreenGroup != 0 || M < kScreenTop)
+    return 1;
+  const uint64_t groups = static_cast<uint64_t>(M) * (K / kScreenGroup);
+  const auto* codes = static_cast<const uint8_t*>(screen);
+  const auto* scales = reinterpret_cast<const __half*>(codes + groups * 16);
+  ScreenGemvKernel<<<(M + 7) / 8, 256, 0, stream>>>(codes, scales, x, scratch_y,
+                                                    M, K);
+  ScreenTopKernel<<<1, 1024, 0, stream>>>(scratch_y, M, out_idx);
+  ScreenRerankQ8Kernel<<<kScreenTop / 8, 256, 0, stream>>>(
+      static_cast<const uint8_t*>(w_q8), x, out_idx, out_val, K);
   return LaunchStatus();
 }
 

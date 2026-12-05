@@ -76,11 +76,9 @@ inline MtpCandidates TopMtpCandidates(std::span<const float> logits,
 /// A deterministic request's choice among the MTP candidates (penalties,
 /// top_k 1), with the raw softmax probability of that choice over the
 /// candidates as its confidence.
-inline sampling::TokenId PickMtpDraft(std::span<const float> logits,
-                                      std::size_t count,
+inline sampling::TokenId PickMtpDraft(const MtpCandidates& c,
                                       const sampling::SamplerState& sampler,
                                       float* confidence) {
-  const MtpCandidates c = TopMtpCandidates(logits, count);
   const auto distribution = sampler.Distribution(
       std::span(c.values).first(c.size), std::span(c.ids).first(c.size));
   const sampling::TokenId index = distribution.best_token();
@@ -92,14 +90,46 @@ inline sampling::TokenId PickMtpDraft(std::span<const float> logits,
   return c.ids[index];
 }
 
+inline sampling::TokenId PickMtpDraft(std::span<const float> logits,
+                                      std::size_t count,
+                                      const sampling::SamplerState& sampler,
+                                      float* confidence) {
+  return PickMtpDraft(TopMtpCandidates(logits, count), sampler, confidence);
+}
+
+/// The `count` largest of `n` (id, logit) candidates in any order, largest
+/// first, as TopMtpCandidates would select them from the full row.
+inline MtpCandidates SortMtpCandidates(const std::int32_t* ids,
+                                       const float* logits, std::size_t n,
+                                       std::size_t count) {
+  std::array<std::size_t, 256> order{};
+  n = std::min(n, order.size());
+  std::iota(order.begin(), order.begin() + n, std::size_t{0});
+  const auto before = [&](std::size_t a, std::size_t b) {
+    return logits[a] > logits[b] || (logits[a] == logits[b] && ids[a] < ids[b]);
+  };
+  count = std::min({count, kMtpCandidates, n});
+  std::partial_sort(order.begin(), order.begin() + count, order.begin() + n,
+                    before);
+  MtpCandidates out;
+  for (std::size_t i = 0; i < count; ++i) {
+    if (!std::isfinite(logits[order[i]]))
+      break;
+    out.ids[out.size] = static_cast<sampling::TokenId>(ids[order[i]]);
+    out.values[out.size] = logits[order[i]];
+    ++out.size;
+  }
+  if (out.size == 0)
+    throw std::invalid_argument("MTP candidates are not finite");
+  return out;
+}
+
 /// Draws a proposal from the sampler's transform of the `count` largest
 /// logits. Integer masses summing to 2^24 make the exported F32 q sum to
 /// exactly one and equal the distribution the draw used.
-inline MtpProposal SampleMtpProposal(std::span<const float> logits,
-                                     std::size_t count,
+inline MtpProposal SampleMtpProposal(const MtpCandidates& c,
                                      const sampling::SamplerState& sampler,
                                      std::uint64_t* rng) {
-  const MtpCandidates c = TopMtpCandidates(logits, count);
   const std::size_t used = c.size;
   const auto& ids = c.ids;
   const auto& values = c.values;
@@ -132,6 +162,13 @@ inline MtpProposal SampleMtpProposal(std::span<const float> logits,
   if (!selected)
     throw std::logic_error("MTP proposal draw selected nothing");
   return proposal;
+}
+
+inline MtpProposal SampleMtpProposal(std::span<const float> logits,
+                                     std::size_t count,
+                                     const sampling::SamplerState& sampler,
+                                     std::uint64_t* rng) {
+  return SampleMtpProposal(TopMtpCandidates(logits, count), sampler, rng);
 }
 
 struct MtpVerification {

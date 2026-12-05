@@ -661,17 +661,17 @@ public:
               sampling::NextRandom(work.mutable_rng_state());
           sampling::SamplerState draft = work.WithoutConstraint();
           draft.Accept(anchor.token);
-          const std::size_t vocab = model_->config().n_vocab;
-          const Decoder::DraftPicker pick = [&](const float* logits,
-                                                float* confidence) {
-            sampled_drafts.push_back(SampleMtpProposal(std::span(logits, vocab),
-                                                       draft_candidates_, draft,
-                                                       &draft_rng));
-            const MtpProposal& q = sampled_drafts.back();
-            draft.Accept(q.token);
-            *confidence = q.probability;
-            return static_cast<std::int32_t>(q.token);
-          };
+          const Decoder::DraftPicker pick =
+              [&](const std::int32_t* ids, const float* logits,
+                  std::size_t count, float* confidence) {
+                sampled_drafts.push_back(SampleMtpProposal(
+                    SortMtpCandidates(ids, logits, count, draft_candidates_),
+                    draft, &draft_rng));
+                const MtpProposal& q = sampled_drafts.back();
+                draft.Accept(q.token);
+                *confidence = q.probability;
+                return static_cast<std::int32_t>(q.token);
+              };
           drafted = session.DraftMtp(static_cast<std::int32_t>(anchor.token),
                                      want, &proposals, &error, &pick, more_ptr);
           sampled_drafts.resize(proposals.size());
@@ -682,23 +682,23 @@ public:
           // request's own choice among the MTP candidates.
           sampling::SamplerState draft = work;
           draft.Accept(anchor.token);
-          const std::size_t vocab = model_->config().n_vocab;
-          const Decoder::DraftPicker pick = [&](const float* logits,
-                                                float* confidence) {
-            const std::span<const float> row(logits, vocab);
-            sampling::TokenId token = 0;
-            try {
-              token = PickMtpDraft(row, draft_candidates_, draft, confidence);
-            } catch (const std::exception&) {
-              // No candidate the grammar allows: propose the raw argmax.
-              const MtpCandidates c = TopMtpCandidates(row, 1);
-              token = c.ids[0];
-              *confidence = 0.0F;
-              draft = draft.WithoutConstraint();
-            }
-            draft.Accept(token);
-            return static_cast<std::int32_t>(token);
-          };
+          const Decoder::DraftPicker pick =
+              [&](const std::int32_t* ids, const float* logits,
+                  std::size_t count, float* confidence) {
+                const MtpCandidates c =
+                    SortMtpCandidates(ids, logits, count, draft_candidates_);
+                sampling::TokenId token = 0;
+                try {
+                  token = PickMtpDraft(c, draft, confidence);
+                } catch (const std::exception&) {
+                  // No candidate the grammar allows: propose the raw argmax.
+                  token = c.ids[0];
+                  *confidence = 0.0F;
+                  draft = draft.WithoutConstraint();
+                }
+                draft.Accept(token);
+                return static_cast<std::int32_t>(token);
+              };
           drafted = session.DraftMtp(static_cast<std::int32_t>(anchor.token),
                                      want, &proposals, &error, &pick, more_ptr);
         } else {

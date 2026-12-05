@@ -72,6 +72,8 @@ struct DecoderScratch {
   float* mtp_h = nullptr;                // [max_chunk][d_model]
   float* verify_h = nullptr;             // [kVerifyMax][d_model]
   float* verify_logits = nullptr;        // [kVerifyMax][n_vocab]
+  // Draft screening copy of a Q8_0 output head (E42); null when disabled.
+  void* screen_head = nullptr;
 };
 
 class Decoder {
@@ -103,10 +105,12 @@ public:
                std::string* error);
 
   // Speculative decoding (MTP blk.45 + KDA verify/rollback).
-  /// Chooses a draft token from one MTP row of host logits; returns the
-  /// token and sets *confidence for the draft-length rule.
+  /// Chooses a draft token from the MTP head's largest logits (`count`
+  /// candidates, in no particular order); returns the token and sets
+  /// *confidence for the draft-length rule.
   using DraftPicker =
-      std::function<std::int32_t(const float* logits, float* confidence)>;
+      std::function<std::int32_t(const std::int32_t* ids, const float* logits,
+                                 std::size_t count, float* confidence)>;
   /// After each draft, with its confidence: whether to draft another.
   using DraftMore = std::function<bool(float confidence)>;
   /// Drafts up to max_drafts tokens after `anchor`: the MTP argmax, or the
@@ -333,6 +337,10 @@ private:
   void* argmax_scratch_ = nullptr;
   std::int32_t* argmax_idx_ = nullptr;
   float* argmax_prob_ = nullptr;
+  std::int32_t* screen_idx_ = nullptr;  // [glm53_screen_top()]
+  float* screen_val_ = nullptr;         // [glm53_screen_top()]
+  std::vector<std::int32_t> screen_ids_host_;
+  std::vector<float> screen_vals_host_;
   bool mtp_drafted_step0_ = false;
   std::int32_t mtp_drafted_tok0_ = -1;
   std::uint32_t mtp_drafted_pos0_ = 0;

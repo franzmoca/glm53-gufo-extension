@@ -1463,3 +1463,24 @@ poorly on both. The head is not mismatched to the finetune, so refitting it
 to Bartowski IQ3_XXS's hidden states has no gap to close; only training it on more prose
 could raise prose acceptance. The Bartowski IQ3_XXS default run reproduced E39's replies
 (22.28 greedy, 21.72 sampled tok/s).
+
+## E42 — Seed ranking from routing traces
+
+Backlog item "Seed ranking from routing traces". A
+`GLM53_EXPERT_HISTOGRAM_V1` from a `GLM53_EXPERT_TRACE` run of an 18-case
+corpus disjoint from the evaluation one (decode and verify routes weighted 16,
+prompt routes 1; 12,094 of 12,096 experts routed), installed as
+`MODEL.gguf.expert-histogram`. URRU on the evaluation corpus, E39 defaults:
+
+| Arm | Greedy | Sampled | Seed | Route hits (end) |
+| --- | ---: | ---: | ---: | ---: |
+| Unranked | 22.34, 22.32 | 21.59, 21.52 | 10,666 experts, 25 s | 98.7% |
+| Ranked | 19.38, 19.38 | 18.93, 18.92 | 10,744 experts, 39 s | 98.5% |
+
+Replies identical. The ranked seed is 13-15% slower on every case, greedy
+and sampled alike, while the hit rate ends within 0.2 points; a uniform loss
+of that size does not look like misses.
+Unverified suspicion: slot placement (the ranked seed spreads each layer's
+experts over the cache's chunks, the unranked one interleaves them). Not
+kept; no histogram is shipped or installed. Worth explaining before any
+other change of cache order or placement.

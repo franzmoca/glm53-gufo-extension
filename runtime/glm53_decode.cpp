@@ -6,7 +6,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <string_view>
 
 #include "glm53_dense_f16.h"
 #include "glm53_gemv.h"
@@ -204,6 +206,22 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
     s->verify_h = s->Alloc(kVerifyMax * dm);
     s->verify_logits =
         s->Alloc(static_cast<std::size_t>(kVerifyMax) * c.n_vocab);
+    // Draft screening head (E42): GLM53_DRAFT_SCREEN=0 drafts from the full
+    // head.
+    const char* screen_env = std::getenv("GLM53_DRAFT_SCREEN");
+    const DeviceTensor& head = model.output();
+    if (model.has_mtp() && head.type == kTypeQ8_0 && head.ptr != nullptr &&
+        c.d_model % 64 == 0 &&
+        (screen_env == nullptr || std::string_view(screen_env) != "0")) {
+      const std::uint64_t bytes = glm53_screen_bytes(c.n_vocab, c.d_model);
+      s->screen_head = s->Alloc(bytes / sizeof(float) + 1);
+      if (s->screen_head != nullptr &&
+          (glm53_screen_quantize_q8_0(head.ptr, s->screen_head, c.n_vocab,
+                                      c.d_model, nullptr) != 0 ||
+           hipStreamSynchronize(nullptr) != hipSuccess)) {
+        s->failed = true;
+      }
+    }
   }
   if (s->failed) {
     if (error)
@@ -366,6 +384,9 @@ std::unique_ptr<Decoder> Decoder::Create(
     d->argmax_scratch_ = d->Alloc(512);
     d->argmax_idx_ = reinterpret_cast<std::int32_t*>(d->Alloc(1));
     d->argmax_prob_ = d->Alloc(1);
+    d->screen_idx_ =
+        reinterpret_cast<std::int32_t*>(d->Alloc(glm53_screen_top()));
+    d->screen_val_ = d->Alloc(glm53_screen_top());
     const std::size_t nkda = d->kda_state_.size();
     if (nkda > 0 && d->scratch_->kda_state_snaps.size() == nkda &&
         d->scratch_->conv_state_snaps.size() == nkda) {
@@ -1728,7 +1749,11 @@ bool Decoder::RunMtp(const std::int32_t* tokens, const float* h_in,
          glm53_rmsnorm(cur_, F32(head_norm), h_out, dm, n, c.rms_eps,
                        stream_) == 0;
     if (ok && compute_logits) {
-      ok = Matvec(model_.output(), h_out, logits_);
+      ok = scratch_->screen_head != nullptr
+               ? glm53_screen_head(scratch_->screen_head, model_.output().ptr,
+                                   h_out, logits_, screen_idx_, screen_val_,
+                                   c.n_vocab, dm, stream_) == 0
+               : Matvec(model_.output(), h_out, logits_);
     }
   }
   pos_ = saved_pos;
@@ -1889,18 +1914,68 @@ bool Decoder::DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
                                                                           : 0;
     std::int32_t best = 0;
     float prob = 1.0F;
-    if (pick != nullptr) {
-      draft_logits_.resize(c.n_vocab);
-      if (!RunMtp(&tok, h_cur, mtp_pos, 1, /*compute_logits=*/true, h_next) ||
-          hipMemcpyAsync(draft_logits_.data(), logits_,
-                         c.n_vocab * sizeof(float), hipMemcpyDeviceToHost,
-                         stream_) != hipSuccess ||
-          hipStreamSynchronize(stream_) != hipSuccess) {
+    const bool screened = scratch_->screen_head != nullptr;
+    if (screened || pick != nullptr) {
+      const std::uint32_t top = glm53_screen_top();
+      bool ok =
+          RunMtp(&tok, h_cur, mtp_pos, 1, /*compute_logits=*/true, h_next);
+      if (screened) {
+        screen_ids_host_.resize(top);
+        screen_vals_host_.resize(top);
+        ok = ok &&
+             hipMemcpyAsync(screen_ids_host_.data(), screen_idx_,
+                            top * sizeof(std::int32_t), hipMemcpyDeviceToHost,
+                            stream_) == hipSuccess &&
+             hipMemcpyAsync(screen_vals_host_.data(), screen_val_,
+                            top * sizeof(float), hipMemcpyDeviceToHost,
+                            stream_) == hipSuccess;
+      } else {
+        draft_logits_.resize(c.n_vocab);
+        ok = ok && hipMemcpyAsync(draft_logits_.data(), logits_,
+                                  c.n_vocab * sizeof(float),
+                                  hipMemcpyDeviceToHost, stream_) == hipSuccess;
+      }
+      if (!ok || hipStreamSynchronize(stream_) != hipSuccess) {
         if (error)
           *error = "glm53: MTP draft forward failed";
         return false;
       }
-      best = (*pick)(draft_logits_.data(), &prob);
+      if (!screened) {
+        // The full row's largest logits, as the screen would give them.
+        constexpr std::size_t kHostTop = 64;
+        std::vector<std::pair<float, std::int32_t>> top_rows(kHostTop);
+        std::vector<std::pair<float, std::int32_t>> all(c.n_vocab);
+        for (std::uint32_t i = 0; i < c.n_vocab; ++i)
+          all[i] = {draft_logits_[i], static_cast<std::int32_t>(i)};
+        std::partial_sort_copy(all.begin(), all.end(), top_rows.begin(),
+                               top_rows.end(), std::greater<>());
+        screen_ids_host_.resize(kHostTop);
+        screen_vals_host_.resize(kHostTop);
+        for (std::size_t i = 0; i < kHostTop; ++i) {
+          screen_vals_host_[i] = top_rows[i].first;
+          screen_ids_host_[i] = top_rows[i].second;
+        }
+      }
+      const std::size_t n = screen_ids_host_.size();
+      if (pick != nullptr) {
+        best = (*pick)(screen_ids_host_.data(), screen_vals_host_.data(), n,
+                       &prob);
+      } else {
+        // Argmax of the exactly re-scored candidates; confidence is its
+        // softmax probability among them.
+        std::size_t arg = 0;
+        for (std::size_t i = 1; i < n; ++i) {
+          if (screen_vals_host_[i] > screen_vals_host_[arg])
+            arg = i;
+        }
+        best = screen_ids_host_[arg];
+        double total = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+          total += std::exp(static_cast<double>(screen_vals_host_[i] -
+                                                screen_vals_host_[arg]));
+        }
+        prob = static_cast<float>(1.0 / total);
+      }
     } else if (!RunMtp(&tok, h_cur, mtp_pos, 1, /*compute_logits=*/true,
                        h_next) ||
                glm53_draft_argmax(logits_, c.n_vocab, need_prob,
