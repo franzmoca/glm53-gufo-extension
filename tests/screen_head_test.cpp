@@ -1,4 +1,4 @@
-// The draft screening head (E42): the 2-bit copy of a Q8_0 head scores rows
+// The draft screening head (E43): the 2-bit copy of a Q8_0 head scores rows
 // as a host emulation does, the selected rows are the top
 // glm53_screen_top() of those scores, and their re-scores are the exact Q8_0
 // dot products.

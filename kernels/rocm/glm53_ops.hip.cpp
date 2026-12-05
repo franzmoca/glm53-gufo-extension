@@ -2384,7 +2384,7 @@ __global__ void __launch_bounds__(64)
 
 }  // namespace
 
-// ---- Draft screening head (E42, after ds41 E139) ----------------------------
+// ---- Draft screening head (E43, after ds41 E139) ----------------------------
 // A draft-only 2-bit copy of a Q8_0 output head: per 64 weights an FP16
 // scale s = max|w| / 3 and 64 codes c in {0..3} for (2c - 3) * s. The screen
 // GEMV scores every row, a radix select keeps the top kScreenTop, and those

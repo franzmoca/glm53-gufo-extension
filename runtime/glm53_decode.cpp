@@ -206,7 +206,7 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
     s->verify_h = s->Alloc(kVerifyMax * dm);
     s->verify_logits =
         s->Alloc(static_cast<std::size_t>(kVerifyMax) * c.n_vocab);
-    // Draft screening head (E42): GLM53_DRAFT_SCREEN=0 drafts from the full
+    // Draft screening head (E43): GLM53_DRAFT_SCREEN=0 drafts from the full
     // head.
     const char* screen_env = std::getenv("GLM53_DRAFT_SCREEN");
     const DeviceTensor& head = model.output();

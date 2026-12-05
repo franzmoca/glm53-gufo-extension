@@ -153,7 +153,7 @@ int glm53_kda_rollback(float* const* kda_dst, const float* const* kda_src,
 // `compute_prob` is nonzero) over `n` floats. Writes best index into `*out_idx`
 // and top-1 probability into `*out_prob` (when non-null). `scratch` holds at
 // least 256 floats + 256 int32_ts (512 uint32_ts).
-// Draft screening head (E42): a 2-bit copy of a Q8_0 [M, K] output head
+// Draft screening head (E43): a 2-bit copy of a Q8_0 [M, K] output head
 // (glm53_screen_bytes bytes), its top glm53_screen_top() rows for x and their
 // exact Q8_0 scores. scratch_y holds M floats.
 uint32_t glm53_screen_top();
