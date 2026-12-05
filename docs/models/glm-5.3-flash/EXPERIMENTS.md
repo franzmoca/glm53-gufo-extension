@@ -1792,3 +1792,30 @@ of streamed `gufo bench -p 4096 -n 1`, dense kernels summed, in run order:
 The first default run was slow (its large Q8_0 shape 757 against 645 ms
 later); repeated, the default matches forced chunking on Q8_0 and is faster
 on Q6_K. No change.
+
+## E54 — Prefill and decode traces after E53
+
+Served streamed Bartowski `IQ3_XXS` (MTP on, seeded cache, fresh server), one
+9,985-token real-text prompt and one generated token: 426.7 tok/s clean,
+423.4 under `rocprofv3 --kernel-trace`. Prompt-pass window, 23.7 s:
+
+| Part | Time | Share |
+| --- | ---: | ---: |
+| GPU idle, expert reads (drives busy ~30% of wall, 2-10 MiB read a token) | 3.1 s | 13% |
+| Routed experts: IQ3_XXS gate/up pair ~26 TFLOPS, IQ3_XXS down ~25, IQ4_XS down ~16 | 7.3 s | 31% |
+| Dense FP16 (Q8_0, BF16, Q6_K weights) | 6.3 s | 27% |
+| MLA attention and k-pool scores | 2.1 s | 9% |
+| KDA (intra, fused h, prep, conv, out) | 2.4 s | 10% |
+| FP32 GEMMs (router, indexer, `hc_*_fn`; E34 keeps them FP32) | 1.5 s | 6% |
+| mHC norms, MoE combine, SwiGLU, copies | 1.5 s | 6% |
+
+(Kernel times overlap on the side stream, so the rows sum past the window.)
+`gufo bench -p 4096` is not representative of real prompts: its synthetic
+prompt routes each layer to 169 distinct experts (633 64-slot tiles per
+4,096 tokens) against ~282 for real text, so its routed kernels run at ~12
+TFLOPS and the profile shifts toward them.
+
+Decode (E52's AR trace, same defaults): the Q8_0 and BF16 GEMVs read
+220-236 GB/s against the 241 GB/s ceiling; what remains is the expert read
+wait (~4.5 ms a token with MTP, backlog item 1) and the pause after long
+kernels (~1 ms a token, item 2).

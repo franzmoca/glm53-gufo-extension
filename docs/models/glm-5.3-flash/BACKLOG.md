@@ -53,20 +53,26 @@ One list across areas; the tag names the area.
     and ~2 us after shorter ones, whatever the grid size: ~1 ms of ~67 ms a
     token. Find what the dispatch waits on (end-of-kernel fence, clocks)
     before fusing anything.
-3. **[spec] Concurrent sessions.** One joint verification and one drafter pass
+3. **[prefill] Real-prompt prefill leads (E54).** A 10K-token real prompt
+   prefills at 427 tok/s: 13% of the pass is the GPU waiting on expert reads
+   with the drives ~30% busy (deeper prompt-pass prefetch); the IQ4_XS down
+   projection runs at ~16 TFLOPS against ~25 for IQ3_XXS (~0.6 s of 23.7);
+   the FP32 router/indexer GEMMs take 6% (a split-FP16 WMMA form must keep
+   routes identical); dense FP16 is 27% and has no per-shape roofline yet.
+4. **[spec] Concurrent sessions.** One joint verification and one drafter pass
     for all sessions (ds41 E14, E27, E42: C4/C8 +20-60%). Only with
     `--sessions` above 1.
-4. **[spec] Wider verification for prompt-lookup copies.** Not done in E46
+5. **[spec] Wider verification for prompt-lookup copies.** Not done in E46
     on complexity alone (16-column decode GEMVs, ~1 GiB of KDA snapshots);
     estimated ~53 vs ~43 tok/s on verbatim copies longer than seven tokens
     (code edits, summaries). Needs a measured prototype.
-5. **[spec] Recalibrate or self-distill the MTP head for Bartowski IQ3_XXS.** Refit its input
+6. **[spec] Recalibrate or self-distill the MTP head for Bartowski IQ3_XXS.** Refit its input
    projection on Bartowski IQ3_XXS hidden states (as a third-party DFlash2 drafter
    refit DFlash2's `fc` by ridge regression), or train it on Bartowski IQ3_XXS's own
    generations. E41: Bartowski IQ3_XXS's head predicts Bartowski IQ3_XXS as well as base's predicts
    base (prose 52-57% on both), so only training on prose can help; that drafter
    reports prose acceptance ~0.33 after a refit.
-6. **[spec] Block drafter (DFlash2 / DSpine) with the ds41 policy.** ds41's DSpark
+7. **[spec] Block drafter (DFlash2 / DSpine) with the ds41 policy.** ds41's DSpark
    on streamed `UD-IQ2_XXS` gives 1.22x chat, 1.64x code and long documents
    (E141), about what MTP gives Bartowski IQ3_XXS now. Needs a GGUF conversion, taps of
    layers 5, 14, 24, 33, 42, blocks of at most `kVerifyMax`, item 5 and
@@ -81,7 +87,7 @@ bandwidth; E48 fused mHC coefficients, +0.24%; E49 learned acceptance model, gre
 +1.2%; E50 per-drive read stats, tails share 0.566, greedy +2.5%; E51 blk.45
 experts resident and a ranked seed, greedy +4.8%, sampled +2.7%; E52 graph
 capture, nothing host-bound to capture; E53 prefill cache chunking, already
-right). Not done:
+right; E54 traces). Not done:
 device-side logits and draws (ds41 E12/E50/E88/E137), since host
 verification costs ~0.7 ms of a ~15 ms verify row here (E39).
 
