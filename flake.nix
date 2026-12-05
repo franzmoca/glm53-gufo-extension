@@ -1,6 +1,6 @@
 {
   description = "Pinned Gufo source-extension package for GLM-5.3 Flash";
-  inputs.gufo.url = "github:franzmoca/gufo/5e72071b486dfe18cf60d8f53c46fb52e70e79a5";
+  inputs.gufo.url = "github:franzmoca/gufo/c2bf0bd9d2eda94eacde726e175fbbdae6e09dbb";
   outputs = { self, gufo }: {
     packages.x86_64-linux.default = gufo.packages.x86_64-linux.default.override {
       extensions = [ self.outPath ];

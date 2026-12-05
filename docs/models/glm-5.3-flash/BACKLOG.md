@@ -53,13 +53,14 @@ One list across areas; the tag names the area.
     and ~2 us after shorter ones, whatever the grid size: ~1 ms of ~67 ms a
     token. Find what the dispatch waits on (end-of-kernel fence, clocks)
     before fusing anything.
-3. **[prefill] Real-prompt prefill leads (E54).** A 10K-token real prompt
-   prefills at 440 tok/s (E55): 13% of the pass is the GPU waiting on expert reads
-   with the drives ~30% busy (deeper prompt-pass prefetch); the MLA prefill
-   kernels spill 16-55 VGPRs (E55); the served pair is 16% slower than in isolation (20.9 vs 18.0 ms);
-   the FP32 router/indexer GEMMs take 6% (a split-FP16 WMMA form must keep
-   routes identical); dense FP16 runs 27-36 TFLOPS against a 53.5 WMMA peak,
-   level with ds41's.
+3. **[prefill] Real-prompt prefill leads (E54-E56).** A 10K-token real prompt
+   prefills at 474-477 tok/s (E56). Left: the misses the first slice does not
+   predict (0.5 s of read wait), the second pass re-reading what the first
+   evicted; the MLA prefill kernels spill 16-55 VGPRs (E55); the served
+   routed pair is 16% slower than in isolation (20.9 vs 18.0 ms); the FP32
+   router/indexer GEMMs take 6% (a split-FP16 WMMA form must keep routes
+   identical); dense FP16 runs 27-36 TFLOPS against a 53.5 WMMA peak, level
+   with ds41's.
 4. **[spec] Concurrent sessions.** One joint verification and one drafter pass
     for all sessions (ds41 E14, E27, E42: C4/C8 +20-60%). Only with
     `--sessions` above 1.

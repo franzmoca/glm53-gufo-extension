@@ -1874,3 +1874,41 @@ kernel-resource-usage`) finds scratch in two more places: the Q3_K expert
 GEMVs (160-240 bytes a lane; `blk.45` of `UD-Q3_K_XL` and `UD-Q2_K_XL`, not
 Bartowski IQ3_XXS) and the MLA prefill attention kernels (`MlaAttnWmmaKernel` 16 and
 `MlaAttnWmmaKernel2Q` 55 spilled VGPRs).
+
+## E56 — Prompt-pass prefetch staged in host memory
+
+E54's 13% of GPU idle in a prompt pass. Gufo fork `c2bf0bd9d`. A sliced
+pass predicts each streamed block's reads from its first slice's routes
+(E20), and the store adopts that prefetch job at the block's Prepare. With
+`GUFO_EXPERT_PREPARE_LOG=1` (new: one line per prompt-scale prepare and
+prediction) the 9,985-token prompt showed every job adopted but only 8-11 of
+its 150-290 read tasks done after the ~150 ms between prediction and
+Prepare, the rest read on demand while the GPU waited (2.33 s of eager read
+wait in the pass). Stack samples put all eight readers in
+`hipEventSynchronize` after their upload's `hipMemcpyAsync`: the upload of
+each read waits behind the prompt pass's long kernels, so every reader
+completes about one task per window. `HSA_ENABLE_SDMA=1` and high-priority
+upload streams changed nothing.
+
+Prompt-scale (wide) jobs now stage into pinned, coherent host memory
+(`hipHostMalloc`, same layout as the device prefetch stage) that the reader
+fills with a CPU `memcpy`, and the expert kernels read those rows in place;
+decode-scale jobs keep the device stage. The host stage (~1 GB) comes out of
+the cache's grant. `GUFO_EXPERT_HOST_STAGE=0` turns it off. Jobs now finish
+before their Prepare (e.g. 252/252 tasks), eager read wait 2.33 -> 0.50 s.
+
+| 9,985-token prompt then 256 tokens, fresh server per arm, ABBA | Device stage | Host stage |
+| --- | ---: | ---: |
+| Prefill | 436.0 / 434.9 tok/s | 476.2 / 476.7 tok/s (+9.4%) |
+| Decode after it | 25.14 / 25.01 tok/s | 24.88 / 24.96 tok/s (-0.6%) |
+| Experts cached at start | 10,196 | 10,109 |
+
+Replies identical in all four arms. The decode difference is within noise
+and matches the ~0.9% smaller cache; with decode jobs also in host memory
+(first try, no grant accounting) decode was 25.01 -> 24.79 (-0.9%), so
+decode jobs stay on the device. Kept. Release build: 473.5 tok/s, same
+reply.
+
+Still open in prompt passes: the misses the first slice does not predict
+(demand reads, the remaining 0.50 s), and the 1,791-token second pass
+re-reading what the first evicted.
