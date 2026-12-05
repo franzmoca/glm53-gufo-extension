@@ -1585,3 +1585,15 @@ by the new `tests/bf16_wave_test.cpp` host emulation of the kernel's fmaf
 order and shuffle reduction) moved the per-pass BF16 total 2,819 -> 2,875 us:
 reverted, the test kept. The multi-row growth of the small kernels (E45)
 stays as measured.
+
+## E48 — mHC coefficients fused into the pre-norm launch
+
+Backlog item "Fewer launches". `HcPreNormHalfKernel` now computes its token's
+mHC coefficients (`pre`, `post`, `comb`, through the same device function as
+`HcCoeffsKernel`) in thread 0 and shares `pre` through LDS: one launch less
+per mHC step, ~92 a token. `tests/hc_fused_test.cpp`: pre, post, comb, xn and
+the FP16 copy bit-identical to the two launches for 1, 3, 8 and 37 tokens.
+AR `gufo bench -p 512 -n 128`, ABBA: 14.905/14.913 vs 14.934/14.954 tok/s
+(+0.24%). Kept. The other ~1,170 launches a token run between the expert
+store's per-layer host syncs, where no HIP graph is captured; capturing the
+segments between syncs is the remaining lever (backlog).

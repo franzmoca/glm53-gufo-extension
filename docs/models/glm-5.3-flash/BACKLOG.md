@@ -38,10 +38,11 @@ Served MTP decode at 97-98% route hits waits 5-8 ms/token on SSD reads.
 
 One list across areas; the tag names the area.
 
-1. **[kernels] Fewer launches.** ~1,300 launches per token at ~2-3 µs gap each
-    (ds41 E101: 2-3.4% of a step). Fuse the mHC chain (`MatvecF32Wide`,
-    `HcCoeffs`, `HcPreNormHalf`, `HcPostNorm`) and the router + route, as
-    ds41 E141 (+0.3-1.6%).
+1. **[kernels] Graph-captured segments between store syncs.** ~1,170
+    launches a token at ~2-3 µs gap each (~4 ms of AR's 68 ms) run uncaptured
+    because the streamed path syncs with the expert store at each layer
+    (`use_graph_` is off with a store). Capture the kernels between two syncs
+    as graphs keyed by layer and row count. E48 removed 92 launches (+0.24%).
 2. **[spec] Learned acceptance head.** ds41 E11: greedy +13.07%, sampled -1.0%.
     Mostly for greedy use; E39's policy already calibrates acceptance by
     draft confidence.
@@ -68,7 +69,7 @@ drafts, draft width policy; E40 read concurrency, staged reads; E41 base vs
 Bartowski IQ3_XXS acceptance; E42 seed ranking, 13% slower and not kept; E43
 draft screening head; E44 eviction rules, no change; E45 verify
 width costs, no change; E46 longer streamed passes, not changed; E47 BF16 matvec already at
-bandwidth). Not done:
+bandwidth; E48 fused mHC coefficients, +0.24%). Not done:
 wider copy verification (E46: decode arithmetic and ~1 GiB of snapshots for
 copies over seven tokens);
 device-side logits and draws (ds41 E12/E50/E88/E137), since host

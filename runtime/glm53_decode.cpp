@@ -766,20 +766,23 @@ bool Decoder::HcPre(const DeviceTensor& fn, const DeviceTensor& scale,
                                    stream_) == 0) &&
       (flat_half ? MatvecHalf(fn, reinterpret_cast<const std::uint16_t*>(flat_),
                               flat_, mixes_)
-                 : Matvec(fn, flat_, mixes_)) &&
-      glm53_hc_coeffs(mixes_, F32(scale), F32(base), pre_, post_, comb_,
-                      c.hc_eps, c.hc_sinkhorn_iters, n_, stream_) == 0;
+                 : Matvec(fn, flat_, mixes_));
   if (!tap_) {
     const bool write_half = n_ > kVerifyMax;
     float* const xn_out = (write_half && !need_xn) ? nullptr : xn_;
-    ok = ok && glm53_hc_pre_norm_half(h_, pre_, F32(norm), xn_out,
-                                      write_half ? x_half_ : nullptr, dm, n_,
-                                      c.rms_eps, stream_) == 0;
+    ok = ok &&
+         glm53_hc_coeffs_pre_norm_half(
+             mixes_, F32(scale), F32(base), pre_, post_, comb_, c.hc_eps,
+             c.hc_sinkhorn_iters, h_, F32(norm), xn_out,
+             write_half ? x_half_ : nullptr, dm, n_, c.rms_eps, stream_) == 0;
     x_half_ready_ = ok && write_half;
     return ok;
   }
   x_half_ready_ = false;
-  ok = ok && glm53_hc_pre(h_, pre_, cur_, dm, n_, stream_) == 0;
+  ok = ok &&
+       glm53_hc_coeffs(mixes_, F32(scale), F32(base), pre_, post_, comb_,
+                       c.hc_eps, c.hc_sinkhorn_iters, n_, stream_) == 0 &&
+       glm53_hc_pre(h_, pre_, cur_, dm, n_, stream_) == 0;
   Emit(pre_name, il, cur_, dm);
   ok = ok &&
        glm53_rmsnorm(cur_, F32(norm), xn_, dm, n_, c.rms_eps, stream_) == 0;

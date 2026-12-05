@@ -46,6 +46,13 @@ int glm53_gemm_f32_narrow(const float* W, const void* x, float* out, uint32_t M,
 // Fused hc_pre + RMSNorm (and optional FP16 copy x_half when non-null):
 // computes cur = sum_s pre[s] * h[s], then xn = rmsnorm(cur, norm_w, eps),
 // and if x_half != nullptr also writes FP16(xn) to x_half.
+// glm53_hc_coeffs then glm53_hc_pre_norm_half in one launch (E48).
+int glm53_hc_coeffs_pre_norm_half(const float* mixes, const float* scale,
+                                  const float* base, float* pre, float* post,
+                                  float* comb, float hc_eps, uint32_t iters,
+                                  const float* h, const float* norm_w,
+                                  float* xn, uint16_t* x_half, uint32_t dim,
+                                  uint32_t n, float eps, hipStream_t stream);
 int glm53_hc_pre_norm_half(const float* h, const float* pre,
                            const float* norm_w, float* xn, uint16_t* x_half,
                            uint32_t dim, uint32_t n, float eps,

@@ -360,13 +360,12 @@ __device__ void CombNormRows(float* comb, float eps) {
 }
 
 // One thread per token.
-__global__ void HcCoeffsKernel(const float* mixes_all, const float* scale,
-                               const float* base, float* pre_all,
-                               float* post_all, float* comb_all, float eps,
-                               uint32_t iters, uint32_t n) {
-  const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= n)
-    return;
+// Token t's mHC coefficients (shared by HcCoeffsKernel and the fused
+// HcPreNormHalfKernel, so both produce the same bits).
+__device__ void HcCoeffsToken(uint32_t t, const float* mixes_all,
+                              const float* scale, const float* base,
+                              float* pre_all, float* post_all, float* comb_all,
+                              float eps, uint32_t iters) {
   const float* mixes = mixes_all + static_cast<size_t>(t) * kMixes;
   float* pre = pre_all + static_cast<size_t>(t) * kHc;
   float* post = post_all + static_cast<size_t>(t) * kHc;
@@ -402,6 +401,17 @@ __global__ void HcCoeffsKernel(const float* mixes_all, const float* scale,
   float* comb_out = comb_all + static_cast<size_t>(t) * kHc * kHc;
   for (int i = 0; i < kHc * kHc; ++i)
     comb_out[i] = comb[i];
+}
+
+__global__ void HcCoeffsKernel(const float* mixes_all, const float* scale,
+                               const float* base, float* pre_all,
+                               float* post_all, float* comb_all, float eps,
+                               uint32_t iters, uint32_t n) {
+  const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= n)
+    return;
+  HcCoeffsToken(t, mixes_all, scale, base, pre_all, post_all, comb_all, eps,
+                iters);
 }
 
 // blockIdx.y is the token.
@@ -1904,19 +1914,44 @@ unsigned Blocks(uint32_t count) {
 }
 
 // Fused hc_pre + RMSNorm + optional FP16 output in one block per token.
+// With `coeffs` set, thread 0 first computes the token's mHC coefficients
+// into pre/post/comb (E48: one launch less per mHC step).
+struct HcCoeffArgs {
+  const float* mixes;
+  const float* scale;
+  const float* base;
+  float* post;
+  float* comb;
+  float eps;
+  uint32_t iters;
+};
+
 __global__ void HcPreNormHalfKernel(const float* __restrict__ h,
-                                    const float* __restrict__ pre,
+                                    float* __restrict__ pre,
                                     const float* __restrict__ norm_w,
                                     float* __restrict__ xn,
                                     uint16_t* __restrict__ x_half, uint32_t dim,
-                                    float eps) {
+                                    float eps, HcCoeffArgs coeffs) {
   __shared__ float red[32];
+  __shared__ float s_pre[kHc];
   const size_t t = blockIdx.x;
   const float* ht = h + t * kHc * dim;
-  const float p0 = pre[t * kHc + 0];
-  const float p1 = pre[t * kHc + 1];
-  const float p2 = pre[t * kHc + 2];
-  const float p3 = pre[t * kHc + 3];
+  if (coeffs.mixes != nullptr) {
+    if (threadIdx.x == 0) {
+      HcCoeffsToken(static_cast<uint32_t>(t), coeffs.mixes, coeffs.scale,
+                    coeffs.base, pre, coeffs.post, coeffs.comb, coeffs.eps,
+                    coeffs.iters);
+      for (int i = 0; i < kHc; ++i)
+        s_pre[i] = pre[t * kHc + i];
+    }
+  } else if (threadIdx.x < kHc) {
+    s_pre[threadIdx.x] = pre[t * kHc + threadIdx.x];
+  }
+  __syncthreads();
+  const float p0 = s_pre[0];
+  const float p1 = s_pre[1];
+  const float p2 = s_pre[2];
+  const float p3 = s_pre[3];
   float* xnt = xn != nullptr ? xn + t * dim : nullptr;
   auto* xht = x_half != nullptr ? reinterpret_cast<_Float16*>(x_half + t * dim)
                                 : nullptr;
@@ -3263,8 +3298,22 @@ int glm53_hc_pre_norm_half(const float* h, const float* pre,
                            hipStream_t stream) {
   if (n == 0)
     return 0;
-  HcPreNormHalfKernel<<<n, kBlock, 0, stream>>>(h, pre, norm_w, xn, x_half, dim,
-                                                eps);
+  HcPreNormHalfKernel<<<n, kBlock, 0, stream>>>(
+      h, const_cast<float*>(pre), norm_w, xn, x_half, dim, eps, HcCoeffArgs{});
+  return LaunchStatus();
+}
+
+int glm53_hc_coeffs_pre_norm_half(const float* mixes, const float* scale,
+                                  const float* base, float* pre, float* post,
+                                  float* comb, float hc_eps, uint32_t iters,
+                                  const float* h, const float* norm_w,
+                                  float* xn, uint16_t* x_half, uint32_t dim,
+                                  uint32_t n, float eps, hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  HcPreNormHalfKernel<<<n, kBlock, 0, stream>>>(
+      h, pre, norm_w, xn, x_half, dim, eps,
+      HcCoeffArgs{mixes, scale, base, post, comb, hc_eps, iters});
   return LaunchStatus();
 }
 
