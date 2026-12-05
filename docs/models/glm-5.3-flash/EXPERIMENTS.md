@@ -1484,3 +1484,44 @@ Unverified suspicion: slot placement (the ranked seed spreads each layer's
 experts over the cache's chunks, the unranked one interleaves them). Not
 kept; no histogram is shipped or installed. Worth explaining before any
 other change of cache order or placement.
+
+## E43 — Draft screening head (2-bit head copy, exact top-128 rerank)
+
+Backlog item "Cheaper draft head", after ds41 E139. At scratch creation the
+Q8_0 output head (154,880 x 4,096, ~674 MB) is quantized on the GPU into a
+draft-only copy: per 64 weights an FP16 scale `max|w| / 3` and 2-bit codes
+for `(2c - 3) * s` (~178 MB, taken from the expert cache budget). An MTP
+draft step scores every row with it (`ScreenGemvKernel`, one wave32 a row),
+radix-selects the 128 largest scores in one block (`ScreenTopKernel`) and
+re-scores those rows exactly with the Q8_0 head (`ScreenRerankQ8Kernel`);
+128 (id, logit) pairs reach the host instead of the 620 KB row, and argmax,
+sampled and penalty-aware drafts all draw from them (the sampled drafts' q
+uses their 64 largest). `tests/screen_head_test.cpp` checks the screen
+scores against a host decode (4.8e-6 relative), the selection against the
+host top-128 and the re-scores against exact Q8_0 dots.
+`GLM53_DRAFT_SCREEN=0` drafts from the full head.
+
+FSSF (F full head, S screen), E39 defaults: greedy 22.22/22.36 vs
+23.17/23.24 (+4.2%), sampled 21.70/21.47 vs 22.30/22.36 (+3.6%); acceptance
+74.3% vs 74.1% over ~3,240 drafts; greedy replies identical, each
+configuration's sampled replies identical between its runs. A draft step
+falls from 5.4 to 3.55 ms (`GLM53_POLICY_TRACE`). Kept as the default.
+
+## E44 — Eviction rules on a served routing trace
+
+Backlog item "Eviction policy". `tools/expert_stream/evict_sim.py` on the
+evaluation corpus's `GLM53_EXPERT_TRACE` (E39 defaults, 103.5 GiB cache):
+
+| Rule | Decode misses | Simulated decode stall |
+| --- | ---: | ---: |
+| Old decayed score | 2.45% | 48.6 s |
+| LRU | 2.24% | 44.6 s |
+| Store's `classlru` (half-life 2048, prefill uses, clock 16, cap 256, recent 16) | 2.17% | 43.2 s |
+| half-life 512 / 8192 | 2.16% / 2.20% | 42.8 / 43.6 s |
+| no recent-rows bonus | 2.27% | 45.4 s |
+| use cap 4 | 2.16% | 42.9 s |
+| prefill routes not counted | 2.47% | 47.8 s |
+| Belady (offline optimum) | 0.75% | 15.3 s |
+
+The store's rule is within 0.6% of every online variant tried; the gap to
+Belady (as in ds41 E92) needs foresight no rule here has. No change.
