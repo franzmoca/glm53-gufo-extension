@@ -103,8 +103,19 @@ public:
                std::string* error);
 
   // Speculative decoding (MTP blk.45 + KDA verify/rollback).
+  /// Chooses a draft token from one MTP row of host logits; returns the
+  /// token and sets *confidence for the draft-length rule.
+  using DraftPicker =
+      std::function<std::int32_t(const float* logits, float* confidence)>;
+  /// After each draft, with its confidence: whether to draft another.
+  using DraftMore = std::function<bool(float confidence)>;
+  /// Drafts up to max_drafts tokens after `anchor`: the MTP argmax, or the
+  /// picker's choice from the host logits when `pick` is set. Stops early by
+  /// `more`, or else by GLM53_DRAFT_MIN_P on the cumulative confidence.
   bool DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
-                std::vector<std::int32_t>* out_drafts, std::string* error);
+                std::vector<std::int32_t>* out_drafts, std::string* error,
+                const DraftPicker* pick = nullptr,
+                const DraftMore* more = nullptr);
   bool VerifyTokens(const std::int32_t* tokens, std::size_t count,
                     std::string* error);
   [[nodiscard]] const float* PassLogits(std::uint32_t index) const;

@@ -87,6 +87,12 @@
       ],
       "role": "test"
     },
+    "glm53flash_mtp_sampling_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
     "glm53flash_expert_gemv_test": {
       "requires": [
         "testing",

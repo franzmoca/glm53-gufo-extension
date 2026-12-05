@@ -3,8 +3,10 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/host.hpp>
@@ -26,7 +28,9 @@
 #include "chat_template.hpp"
 #include "continuation_adapter.hpp"
 #include "runtime/glm53_decode.hpp"
+#include "runtime/glm53_draft_policy.hpp"
 #include "runtime/glm53_model.hpp"
+#include "runtime/glm53_mtp_sampling.hpp"
 #include "runtime/tokenizer.hpp"
 #include "text_contract.hpp"
 #include "vision/encoder.hpp"
@@ -53,6 +57,85 @@ std::uint32_t PrefillChunk(bool streamed, std::uint32_t max_context) {
 }
 constexpr std::size_t kBatchTransferStreams = 8;
 constexpr std::uint32_t kDefaultMtpDrafts = 2;
+
+// Sampled requests draw MTP proposals from the request's distribution
+// (GLM53_SAMPLED_DRAFTS=0 restores argmax drafts, which keep same-seed
+// replies identical to AR); GLM53_DRAFT_CANDIDATES bounds q's support.
+bool SampledDraftsEnabled() {
+  const char* env = std::getenv("GLM53_SAMPLED_DRAFTS");
+  return env == nullptr || std::string_view(env) != "0";
+}
+
+// MTP draft length from measured costs (runtime/glm53_draft_policy.hpp), up
+// to --mtp-drafts; GLM53_DRAFT_POLICY=0 restores the GLM53_DRAFT_MIN_P rule.
+bool DraftPolicyEnabled() {
+  const char* env = std::getenv("GLM53_DRAFT_POLICY");
+  return env == nullptr || std::string_view(env) != "0";
+}
+
+// GLM53_POLICY_COSTS="draft,v1,v2,..." (ms) replaces the policy's cost
+// table; GLM53_POLICY_ONLINE=1 learns it from wall time instead (seeded
+// sampled replies then depend on timing); GLM53_POLICY_TRACE=1 logs the
+// measured costs to stderr.
+struct PolicyEnv {
+  std::vector<double> costs;
+  bool online = false;
+  bool trace = false;
+};
+
+const PolicyEnv& PolicySettings() {
+  static const PolicyEnv env = [] {
+    PolicyEnv e;
+    if (const char* v = std::getenv("GLM53_POLICY_COSTS")) {
+      std::string_view rest(v);
+      while (!rest.empty()) {
+        const std::size_t comma = rest.find(',');
+        e.costs.push_back(
+            std::strtod(std::string(rest.substr(0, comma)).c_str(), nullptr));
+        rest = comma == std::string_view::npos ? std::string_view{}
+                                               : rest.substr(comma + 1);
+      }
+    }
+    const auto on = [](const char* name) {
+      const char* v = std::getenv(name);
+      return v != nullptr && std::string_view(v) == "1";
+    };
+    e.online = on("GLM53_POLICY_ONLINE");
+    e.trace = on("GLM53_POLICY_TRACE");
+    return e;
+  }();
+  return env;
+}
+
+void ObserveVerifyCost(DraftPolicy& policy, std::size_t rows, double ms) {
+  const PolicyEnv& env = PolicySettings();
+  if (env.trace)
+    std::fprintf(stderr, "glm53 policy verify %zu %.3f\n", rows, ms);
+  if (env.online)
+    policy.ObserveVerify(rows, ms);
+}
+
+void ObserveDraftCost(DraftPolicy& policy, std::size_t steps, double ms) {
+  const PolicyEnv& env = PolicySettings();
+  if (env.trace)
+    std::fprintf(stderr, "glm53 policy draft %zu %.3f\n", steps, ms);
+  if (env.online)
+    policy.ObserveDraftStep(ms / static_cast<double>(steps));
+}
+
+double MsSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
+std::size_t DraftCandidates() {
+  const char* env = std::getenv("GLM53_DRAFT_CANDIDATES");
+  const long long n = env != nullptr ? std::strtoll(env, nullptr, 10) : 0;
+  return n > 0 ? std::min<std::size_t>(static_cast<std::size_t>(n),
+                                       kMtpCandidates)
+               : kMtpCandidates;
+}
 // Host memory a streamed expert cache leaves free: the first prompt's
 // remaining buffers, prefill peaks and margin against swap.
 constexpr std::size_t kExpertHeadroomBytes = std::size_t{2} << 30;
@@ -163,9 +246,17 @@ public:
   [[nodiscard]] speculative::PromptLookup<std::int32_t>& lookup() {
     return lookup_;
   }
+  [[nodiscard]] DraftPolicy& policy() { return policy_; }
 
 private:
   speculative::PromptLookup<std::int32_t> lookup_;
+  DraftPolicy policy_ = [] {
+    DraftPolicy p;
+    const auto& costs = PolicySettings().costs;
+    if (!costs.empty())
+      p.SetCosts(costs[0], std::span(costs).subspan(1));
+    return p;
+  }();
   std::shared_ptr<const vision::Prompt> images_;
   std::vector<std::shared_ptr<const vision::Encoder::Embedding>> embeddings_;
   Decoder* session_{nullptr};
@@ -530,6 +621,13 @@ public:
          Decoder::kVerifyMax - 1});
 
     std::vector<std::int32_t> proposals;
+    // Sampled MTP drafts: proposals drawn from q, verified by p/q
+    // acceptance. Empty for argmax drafts and prompt-lookup copies, which
+    // verify by an exact target draw.
+    std::vector<MtpProposal> sampled_drafts;
+    const bool sampled = sample_drafts_ && work.config().uses_random_sampling();
+    std::vector<float> confidences;
+    std::vector<double> accepts;
     speculative::PromptLookup<std::int32_t>::Match copy{};
     if (!anchor.stop && room > 0 && use_mtp_) {
       copy = Copy(glm, static_cast<std::int32_t>(anchor.token), work, room,
@@ -538,9 +636,79 @@ public:
         std::string error;
         const std::uint32_t want = static_cast<std::uint32_t>(
             std::min<std::size_t>(mtp_drafts_, room));
-        if (!session.DraftMtp(static_cast<std::int32_t>(anchor.token), want,
-                              &proposals, &error)) {
+        bool drafted = false;
+        DraftPolicy& policy = glm.policy();
+        const Decoder::DraftMore more = [&](float confidence) {
+          confidences.push_back(confidence);
+          accepts.push_back(policy.Acceptance(confidence, sampled));
+          return policy.Continue(accepts, want);
+        };
+        const Decoder::DraftMore* more_ptr = draft_policy_ ? &more : nullptr;
+        const auto draft_start = std::chrono::steady_clock::now();
+        if (sampled) {
+          // An independent proposal stream seeded from the request's RNG;
+          // verification keeps its own draws after it.
+          std::uint64_t draft_rng =
+              sampling::NextRandom(work.mutable_rng_state());
+          sampling::SamplerState draft = work.WithoutConstraint();
+          draft.Accept(anchor.token);
+          const std::size_t vocab = model_->config().n_vocab;
+          const Decoder::DraftPicker pick = [&](const float* logits,
+                                                float* confidence) {
+            sampled_drafts.push_back(SampleMtpProposal(std::span(logits, vocab),
+                                                       draft_candidates_, draft,
+                                                       &draft_rng));
+            const MtpProposal& q = sampled_drafts.back();
+            draft.Accept(q.token);
+            *confidence = q.probability;
+            return static_cast<std::int32_t>(q.token);
+          };
+          drafted = session.DraftMtp(static_cast<std::int32_t>(anchor.token),
+                                     want, &proposals, &error, &pick, more_ptr);
+          sampled_drafts.resize(proposals.size());
+        } else if (!work.config().uses_random_sampling() &&
+                   !work.config().can_use_unmodified_argmax()) {
+          // Deterministic requests whose choice is not the raw argmax
+          // (penalties, grammar, reasoning budget, top_k 1): draft the
+          // request's own choice among the MTP candidates.
+          sampling::SamplerState draft = work;
+          draft.Accept(anchor.token);
+          const std::size_t vocab = model_->config().n_vocab;
+          const Decoder::DraftPicker pick = [&](const float* logits,
+                                                float* confidence) {
+            const std::span<const float> row(logits, vocab);
+            sampling::TokenId token = 0;
+            try {
+              token = PickMtpDraft(row, draft_candidates_, draft, confidence);
+            } catch (const std::exception&) {
+              // No candidate the grammar allows: propose the raw argmax.
+              const MtpCandidates c = TopMtpCandidates(row, 1);
+              token = c.ids[0];
+              *confidence = 0.0F;
+              draft = draft.WithoutConstraint();
+            }
+            draft.Accept(token);
+            return static_cast<std::int32_t>(token);
+          };
+          drafted = session.DraftMtp(static_cast<std::int32_t>(anchor.token),
+                                     want, &proposals, &error, &pick, more_ptr);
+        } else {
+          drafted =
+              session.DraftMtp(static_cast<std::int32_t>(anchor.token), want,
+                               &proposals, &error, nullptr, more_ptr);
+        }
+        if (!drafted) {
           throw std::runtime_error("GLM-5.3 Flash MTP draft failed: " + error);
+        }
+        if (!proposals.empty()) {
+          ObserveDraftCost(policy, proposals.size(), MsSince(draft_start));
+        }
+        if (draft_policy_ && !accepts.empty()) {
+          const std::size_t width = policy.Width(accepts);
+          proposals.resize(width);
+          confidences.resize(width);
+          if (!sampled_drafts.empty())
+            sampled_drafts.resize(width);
         }
       }
     }
@@ -553,7 +721,11 @@ public:
         const auto tok = static_cast<std::int32_t>(anchor.token);
         step.selections.push_back(std::move(anchor));
         std::string error;
-        if (!session.Step(tok, &error)) {
+        const auto step_start = std::chrono::steady_clock::now();
+        const bool stepped = session.Step(tok, &error);
+        if (stepped && use_mtp_)
+          ObserveVerifyCost(glm.policy(), 1, MsSince(step_start));
+        if (!stepped) {
           throw std::runtime_error("GLM-5.3 Flash decode failed: " + error);
         }
         glm.set_position(session.position());
@@ -573,19 +745,34 @@ public:
                          proposals.end());
 
     std::string error;
+    const auto verify_start = std::chrono::steady_clock::now();
     if (!session.VerifyTokens(verify_tokens.data(), verify_tokens.size(),
                               &error)) {
       throw std::runtime_error("GLM-5.3 Flash verify failed: " + error);
     }
 
     std::uint32_t kept = 1;
+    bool rejected = false;
     const std::size_t vocab = model_->config().n_vocab;
     for (std::uint32_t i = 0; i < proposals.size(); ++i) {
       const std::span<const float> logits(session.PassLogits(i), vocab);
-      const auto token = static_cast<std::int32_t>(work.Sample(logits));
-      if (token != proposals[i]) {
-        work.DeferSample(static_cast<sampling::TokenId>(token));
-        break;
+      std::int32_t token = 0;
+      if (!sampled_drafts.empty()) {
+        const MtpVerification v =
+            VerifyMtpProposal(logits, sampled_drafts[i], work);
+        token = static_cast<std::int32_t>(v.token);
+        if (!v.accepted) {
+          work.DeferSample(v.token);
+          rejected = true;
+          break;
+        }
+      } else {
+        token = static_cast<std::int32_t>(work.Sample(logits));
+        if (token != proposals[i]) {
+          work.DeferSample(static_cast<sampling::TokenId>(token));
+          rejected = true;
+          break;
+        }
       }
       auto logprobs =
           sampling::CollectLogprobs(logits, static_cast<TextRunnerToken>(token),
@@ -605,6 +792,11 @@ public:
 
     if (!session.Keep(kept, &error)) {
       throw std::runtime_error("GLM-5.3 Flash Keep failed: " + error);
+    }
+    DraftPolicy& policy = glm.policy();
+    ObserveVerifyCost(policy, verify_tokens.size(), MsSince(verify_start));
+    if (copy.length == 0 && !confidences.empty()) {
+      policy.ObserveOutcome(confidences, kept - 1, rejected, sampled);
     }
     glm.set_position(session.position());
     if (copy.length != 0) {
@@ -739,6 +931,9 @@ private:
   std::size_t sessions_;
   bool use_mtp_;
   std::uint32_t mtp_drafts_;
+  bool sample_drafts_ = SampledDraftsEnabled();
+  bool draft_policy_ = DraftPolicyEnabled();
+  std::size_t draft_candidates_ = DraftCandidates();
   std::size_t ram_share_bytes_;
   std::uint32_t chunk_;  // tokens per prompt pass
   std::int32_t eos_id_;

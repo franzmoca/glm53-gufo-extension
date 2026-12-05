@@ -1868,7 +1868,8 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
 
 bool Decoder::DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
                        std::vector<std::int32_t>* out_drafts,
-                       std::string* error) {
+                       std::string* error, const DraftPicker* pick,
+                       const DraftMore* more) {
   out_drafts->clear();
   mtp_drafted_step0_ = false;
   if (!mtp_enabled_ || pos_ == 0 || max_drafts == 0)
@@ -1884,18 +1885,33 @@ bool Decoder::DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
       break;
     float* h_next = (step & 1U) == 0 ? scratch_->mtp_h : scratch_->mtp_h + dm;
     const int need_prob =
-        (step + 1 < max_drafts && draft_min_p_ > 0.0F) ? 1 : 0;
+        more != nullptr || (step + 1 < max_drafts && draft_min_p_ > 0.0F) ? 1
+                                                                          : 0;
     std::int32_t best = 0;
     float prob = 1.0F;
-    if (!RunMtp(&tok, h_cur, mtp_pos, 1, /*compute_logits=*/true, h_next) ||
-        glm53_draft_argmax(logits_, c.n_vocab, need_prob, argmax_scratch_,
-                           argmax_idx_, argmax_prob_, stream_) != 0 ||
-        hipMemcpyAsync(&best, argmax_idx_, sizeof(best), hipMemcpyDeviceToHost,
-                       stream_) != hipSuccess ||
-        (need_prob &&
-         hipMemcpyAsync(&prob, argmax_prob_, sizeof(prob),
-                        hipMemcpyDeviceToHost, stream_) != hipSuccess) ||
-        hipStreamSynchronize(stream_) != hipSuccess) {
+    if (pick != nullptr) {
+      draft_logits_.resize(c.n_vocab);
+      if (!RunMtp(&tok, h_cur, mtp_pos, 1, /*compute_logits=*/true, h_next) ||
+          hipMemcpyAsync(draft_logits_.data(), logits_,
+                         c.n_vocab * sizeof(float), hipMemcpyDeviceToHost,
+                         stream_) != hipSuccess ||
+          hipStreamSynchronize(stream_) != hipSuccess) {
+        if (error)
+          *error = "glm53: MTP draft forward failed";
+        return false;
+      }
+      best = (*pick)(draft_logits_.data(), &prob);
+    } else if (!RunMtp(&tok, h_cur, mtp_pos, 1, /*compute_logits=*/true,
+                       h_next) ||
+               glm53_draft_argmax(logits_, c.n_vocab, need_prob,
+                                  argmax_scratch_, argmax_idx_, argmax_prob_,
+                                  stream_) != 0 ||
+               hipMemcpyAsync(&best, argmax_idx_, sizeof(best),
+                              hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+               (need_prob &&
+                hipMemcpyAsync(&prob, argmax_prob_, sizeof(prob),
+                               hipMemcpyDeviceToHost, stream_) != hipSuccess) ||
+               hipStreamSynchronize(stream_) != hipSuccess) {
       if (error)
         *error = "glm53: MTP draft forward failed";
       return false;
@@ -1906,7 +1922,10 @@ bool Decoder::DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
       mtp_drafted_pos0_ = mtp_pos;
     }
     out_drafts->push_back(best);
-    if (need_prob) {
+    if (more != nullptr) {
+      if (!(*more)(prob))
+        break;
+    } else if (need_prob) {
       cum_p *= prob;
       if (cum_p < draft_min_p_)
         break;

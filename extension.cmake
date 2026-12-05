@@ -215,6 +215,8 @@ endfunction()
 
 _glm53flash_test(chat_template "cpu;tokenization;tools"
   LINK_LIBRARIES gufo_glm53flash gufo_ext_core)
+_glm53flash_test(mtp_sampling "cpu;sampling;speculation"
+  LINK_LIBRARIES gufo_ext_core)
 _glm53flash_test(kda_chunk "hip;gpu;gfx1151"
   LINK_LIBRARIES gufo_glm53flash_hip gufo_ext_core gufo_ext_hip)
 _glm53flash_test(mla_wmma "hip;gpu;gfx1151"
