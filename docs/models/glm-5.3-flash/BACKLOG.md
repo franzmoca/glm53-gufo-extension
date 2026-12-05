@@ -45,34 +45,30 @@ One list across areas; the tag names the area.
 2. **[spec] Learned acceptance head.** ds41 E11: greedy +13.07%, sampled -1.0%.
     Mostly for greedy use; E39's policy already calibrates acceptance by
     draft confidence.
-3. **[kernels] `attn_v_b` BF16 matvec and multi-row small kernels.** 95 µs x
-    11 per token at ~177 GB/s, `attn_k_b` of the same size takes 56 µs; ~0.4
-    ms per token. In verify passes the BF16 wave matvecs (2.8 -> 6.4 ms a
-    pass), KDA decode (1.4 -> 3.2) and F32 wide matvecs (2.1 -> 3.8) grow
-    nearly linearly with rows (E45).
-4. **[spec] Concurrent sessions.** One joint verification and one drafter pass
+3. **[spec] Concurrent sessions.** One joint verification and one drafter pass
     for all sessions (ds41 E14, E27, E42: C4/C8 +20-60%). Only with
     `--sessions` above 1.
-5. **[prefill] Last-level-cache chunking.** Sweep large prefill projections in
+4. **[prefill] Last-level-cache chunking.** Sweep large prefill projections in
     chunks that stay in the 32 MiB MALL (ds41 E108, E109: fresh 15-24K
     prompts -1.1 to -2.1%).
-6. **[spec] Recalibrate or self-distill the MTP head for Bartowski IQ3_XXS.** Refit its input
+5. **[spec] Recalibrate or self-distill the MTP head for Bartowski IQ3_XXS.** Refit its input
    projection on Bartowski IQ3_XXS hidden states (as a third-party DFlash2 drafter
    refit DFlash2's `fc` by ridge regression), or train it on Bartowski IQ3_XXS's own
    generations. E41: Bartowski IQ3_XXS's head predicts Bartowski IQ3_XXS as well as base's predicts
    base (prose 52-57% on both), so only training on prose can help; that drafter
    reports prose acceptance ~0.33 after a refit.
-7. **[spec] Block drafter (DFlash2 / DSpine) with the ds41 policy.** ds41's DSpark
+6. **[spec] Block drafter (DFlash2 / DSpine) with the ds41 policy.** ds41's DSpark
    on streamed `UD-IQ2_XXS` gives 1.22x chat, 1.64x code and long documents
    (E141), about what MTP gives Bartowski IQ3_XXS now. Needs a GGUF conversion, taps of
-   layers 5, 14, 24, 33, 42, blocks of at most `kVerifyMax`, item 6 and
+   layers 5, 14, 24, 33, 42, blocks of at most `kVerifyMax`, item 5 and
    E39's width policy. Both drafter cards report weak prose acceptance.
 
 Done (E39 sampled drafts, penalty-aware
 drafts, draft width policy; E40 read concurrency, staged reads; E41 base vs
 Bartowski IQ3_XXS acceptance; E42 seed ranking, 13% slower and not kept; E43
 draft screening head; E44 eviction rules, no change; E45 verify
-width costs, no change; E46 longer streamed passes, not changed). Not done:
+width costs, no change; E46 longer streamed passes, not changed; E47 BF16 matvec already at
+bandwidth). Not done:
 wider copy verification (E46: decode arithmetic and ~1 GiB of snapshots for
 copies over seven tokens);
 device-side logits and draws (ds41 E12/E50/E88/E137), since host

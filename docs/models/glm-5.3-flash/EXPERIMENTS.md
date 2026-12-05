@@ -1574,3 +1574,14 @@ snapshots per layer (34 x 8 x 4 MiB, ~1.06 GiB of expert cache). The gain is
 limited to verbatim copies longer than seven tokens: at ~15 ms a verify row
 (E39), a fully accepted 16-row copy gives ~53 tok/s against ~43 for two 8-row
 passes.
+
+## E47 — BF16 wave matvec: already at bandwidth
+
+Backlog item "`attn_v_b` BF16 matvec". Its 95 us (~177 GB/s) predates E38's
+wave32 BF16 kernel: in an AR kernel trace (`gufo bench` tg64) the two
+64-group projections now take 71-74 us a call, ~236 GB/s for 16.8 MB. A
+variant that staged each block's shared x in LDS (keeping every bit, checked
+by the new `tests/bf16_wave_test.cpp` host emulation of the kernel's fmaf
+order and shuffle reduction) moved the per-pass BF16 total 2,819 -> 2,875 us:
+reverted, the test kept. The multi-row growth of the small kernels (E45)
+stays as measured.
