@@ -1764,4 +1764,6 @@ A graph only removes host submission, ~0.2 ms a token outside the store's
 waits (0.3%): not done. The 3-20 us gaps are on one stream (not side-stream
 event waits) and ~1 ms a token of them is a 6.7 us pause after each
 `gemv_kernel<8,8>` (Q8_0 dense GEMV, ~150 a token), against ~2 us after
-other kernels: a lead for the kernels, in the backlog.
+other kernels. By duration: kernels of 60 us or more are followed by
+6.6-8.1 us, shorter ones by ~2 us, whatever their grid: a lead for the
+kernels, in the backlog.

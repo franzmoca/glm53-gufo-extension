@@ -47,11 +47,12 @@ One list across areas; the tag names the area.
     while drafting (E45); a cheaper next-layer prediction (predicting every
     layer hid 1.3 ms of reads but cost 1.1 ms of router passes and 18% more
     bytes); part of E44's gap to Belady.
-2. **[kernels] 6.7 us pause after the Q8_0 dense GEMV.** E52's trace: the
-    GPU idles 6.7 us after each `gemv_kernel<8,8>` (~150 a token, ~1 ms of
-    ~67 ms) against ~2 us after other kernels, with the next kernel already
-    queued on the same stream. Find what the dispatch waits on (fences,
-    cache writeback, grid tail) before changing the kernel.
+2. **[kernels] Longer pause after long kernels.** E52's trace: with the next
+    kernel already queued on the same stream, the GPU idles 6.6-8.1 us after
+    kernels of 60 us or more (~200 a token: dense Q8_0 GEMVs, expert GEMVs)
+    and ~2 us after shorter ones, whatever the grid size: ~1 ms of ~67 ms a
+    token. Find what the dispatch waits on (end-of-kernel fence, clocks)
+    before fusing anything.
 3. **[spec] Concurrent sessions.** One joint verification and one drafter pass
     for all sessions (ds41 E14, E27, E42: C4/C8 +20-60%). Only with
     `--sessions` above 1.
