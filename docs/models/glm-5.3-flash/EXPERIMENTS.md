@@ -1554,3 +1554,23 @@ decode 1.4 -> 3.2 ms, F32 wide matvecs 2.1 -> 3.8 ms. The served excess over
 expert bytes is therefore mostly the store's reads for the extra rows' experts
 that miss, not GEMV width. No kernel change; the small kernels join the
 backlog's BF16 item.
+
+## E46 — Longer streamed prompt passes; wider copy verification not done
+
+Backlog item "Larger prompt passes when streamed" (ds41 E134 moved to
+4,096-row passes): streamed passes here are already 8,192 tokens in 2,048-row
+slices (E17). `GLM53_STREAMED_PASS=16384` against the default, `gufo bench -p
+16384 -n 16`, ABBA: prefill 502.3/503.5 vs 511.1/509.7 tok/s (+1.5%), the
+decode after it 13.51/13.56 vs 13.41/13.38 tok/s (-1.0%, the longer pass's
+scratch comes out of the expert cache). Not changed; the variable stays for
+experiments.
+
+Backlog item "Wider verification for prompt-lookup copies" (ds41 E15, 16
+rows): not done. Thirty kernel choices in the decoder key on `n <= kVerifyMax`
+so that verify rows run decode's arithmetic (E12); rows 9-16 would take the
+prompt kernels and greedy replies could change, unless every decode GEMV
+gains 16-column variants. KDA rollback would also need eight more state
+snapshots per layer (34 x 8 x 4 MiB, ~1.06 GiB of expert cache). The gain is
+limited to verbatim copies longer than seven tokens: at ~15 ms a verify row
+(E39), a fully accepted 16-row copy gives ~53 tok/s against ~43 for two 8-row
+passes.

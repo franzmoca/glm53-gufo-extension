@@ -51,9 +51,17 @@ constexpr std::uint32_t kPrefillChunk = 2048;
 // grows by the pass-wide rows only and the expert cache keeps its room.
 constexpr std::uint32_t kStreamedPrefillChunk = 8192;
 
+// GLM53_STREAMED_PASS overrides the streamed pass length (multiples of
+// 2,048) for experiments.
+std::uint32_t StreamedPass() {
+  const char* env = std::getenv("GLM53_STREAMED_PASS");
+  const long n = env != nullptr ? std::strtol(env, nullptr, 10) : 0;
+  return n >= 2048 && n % 2048 == 0 ? static_cast<std::uint32_t>(n)
+                                    : kStreamedPrefillChunk;
+}
+
 std::uint32_t PrefillChunk(bool streamed, std::uint32_t max_context) {
-  return streamed ? std::min(kStreamedPrefillChunk, max_context)
-                  : kPrefillChunk;
+  return streamed ? std::min(StreamedPass(), max_context) : kPrefillChunk;
 }
 constexpr std::size_t kBatchTransferStreams = 8;
 constexpr std::uint32_t kDefaultMtpDrafts = 4;
@@ -1012,7 +1020,7 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
   }
   // The store sizes its route buffers for the longest pass.
   load_options.max_batch_tokens =
-      PrefillChunk(load_options.stream_experts, kStreamedPrefillChunk);
+      PrefillChunk(load_options.stream_experts, StreamedPass());
   if (const auto* bytes = ext::FindOption<std::int64_t>(
           options.provider_options, "--expert-cache-bytes")) {
     if (*bytes <= 0 || !load_options.stream_experts) {
