@@ -47,13 +47,11 @@ One list across areas; the tag names the area.
     while drafting (E45); a cheaper next-layer prediction (predicting every
     layer hid 1.3 ms of reads but cost 1.1 ms of router passes and 18% more
     bytes); part of E44's gap to Belady.
-2. **[kernels] Graph-captured segments between store syncs.** ~1,170
-    launches a token run uncaptured because the streamed path syncs with the
-    expert store at each layer. A streamed AR kernel trace (67.1 ms a token)
-    has 1.7 ms of sub-3 us gaps and 1.8 ms of 3-20 us gaps besides 1.9 ms of
-    SSD stalls; E16's "graph makes no difference resident" was on a model no
-    longer on disk. To do: measure whether the 3-20 us gaps are host
-    submission after each sync before deciding.
+2. **[kernels] 6.7 us pause after the Q8_0 dense GEMV.** E52's trace: the
+    GPU idles 6.7 us after each `gemv_kernel<8,8>` (~150 a token, ~1 ms of
+    ~67 ms) against ~2 us after other kernels, with the next kernel already
+    queued on the same stream. Find what the dispatch waits on (fences,
+    cache writeback, grid tail) before changing the kernel.
 3. **[spec] Concurrent sessions.** One joint verification and one drafter pass
     for all sessions (ds41 E14, E27, E42: C4/C8 +20-60%). Only with
     `--sessions` above 1.
@@ -83,7 +81,8 @@ draft screening head; E44 eviction rules, no change; E45 verify
 width costs, no change; E46 longer streamed passes, not changed; E47 BF16 matvec already at
 bandwidth; E48 fused mHC coefficients, +0.24%; E49 learned acceptance model, greedy
 +1.2%; E50 per-drive read stats, tails share 0.566, greedy +2.5%; E51 blk.45
-experts resident and a ranked seed, greedy +4.8%, sampled +2.7%). Not done:
+experts resident and a ranked seed, greedy +4.8%, sampled +2.7%; E52 graph
+capture, nothing host-bound to capture). Not done:
 device-side logits and draws (ds41 E12/E50/E88/E137), since host
 verification costs ~0.7 ms of a ~15 ms verify row here (E39).
 

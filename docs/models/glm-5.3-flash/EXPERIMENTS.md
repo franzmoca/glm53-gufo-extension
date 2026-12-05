@@ -1744,3 +1744,24 @@ Our histogram is installed on this host (decode routes weigh 16, from the
 now skips histogram lines of blocks the store does not stream instead of
 rejecting the file. Against E50's default (blk.45 streamed, unranked):
 greedy +4.8%, sampled +2.7%.
+
+## E52 — Graph capture between store syncs: nothing to capture
+
+Backlog item "Graph-captured segments between store syncs". `rocprofv3
+--kernel-trace --hip-runtime-trace` of streamed AR `gufo bench -p 512 -n 64`
+(E51 defaults): each gap before a kernel is host-bound when the kernel's
+launch call returned after the previous kernel ended, otherwise the GPU had
+the work queued. Last 32 tokens:
+
+| Gap | Host-bound | GPU-side |
+| --- | ---: | ---: |
+| < 3 us | 0 | 1.55 ms a token (801) |
+| 3-20 us | 0.003 ms | 1.96 ms (279) |
+| 20-200 us | 0.22 ms | 0.01 ms |
+| > 200 us | 2.53 ms (store waits) | |
+
+A graph only removes host submission, ~0.2 ms a token outside the store's
+waits (0.3%): not done. The 3-20 us gaps are on one stream (not side-stream
+event waits) and ~1 ms a token of them is a 6.7 us pause after each
+`gemv_kernel<8,8>` (Q8_0 dense GEMV, ~150 a token), against ~2 us after
+other kernels: a lead for the kernels, in the backlog.
