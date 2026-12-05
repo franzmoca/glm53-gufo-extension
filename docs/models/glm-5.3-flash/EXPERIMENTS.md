@@ -1446,3 +1446,20 @@ decode waits ~5 ms a token on reads, so concurrency cannot move it much.
 Kept as an environment setting for this host's drives, not a default: the
 best count is the drive's, not the model's. Staging with tails is 1.4%
 slower: direct-to-slot reads stay.
+
+## E41 — MTP acceptance on base GLM-5.3 Flash and on Bartowski IQ3_XXS
+
+Backlog item "Base vs Bartowski IQ3_XXS MTP acceptance": E39's defaults, same corpus,
+base `UD-Q3_K_XL` (tails) against Bartowski `IQ3_XXS`. Accepted drafts over
+drafts verified:
+
+| Model | Greedy, all | Greedy, story + roleplay | Sampled, all | Sampled, story + roleplay |
+| --- | ---: | ---: | ---: | ---: |
+| Bartowski IQ3_XXS | 74.1% | 56.5% | 74.5% | 55.6% |
+| Base | 73.3% | 54.2% | 74.0% | 52.3% |
+
+Bartowski IQ3_XXS's `blk.45` predicts Bartowski IQ3_XXS as well as base's predicts base; prose drafts
+poorly on both. The head is not mismatched to the finetune, so refitting it
+to Bartowski IQ3_XXS's hidden states has no gap to close; only training it on more prose
+could raise prose acceptance. The Bartowski IQ3_XXS default run reproduced E39's replies
+(22.28 greedy, 21.72 sampled tok/s).
