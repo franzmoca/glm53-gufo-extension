@@ -1912,3 +1912,14 @@ reply.
 Still open in prompt passes: the misses the first slice does not predict
 (demand reads, the remaining 0.50 s), and the 1,791-token second pass
 re-reading what the first evicted.
+
+## E57 — Q3_K expert GEMV without scratch: no measurable change
+
+E55's scan: the Q3_K expert GEMVs (`blk.45` of `UD-Q3_K_XL` and
+`UD-Q2_K_XL`) used 160-240 bytes a lane of scratch, from `get_sc` indexing
+the scale bytes by the lane's task. Shifts of the packed scale words give the
+same integers: scratch 0 in all 24 instantiations. `UD-Q3_K_XL` streamed,
+696-token prompt then 256 tokens, MTP, fresh server per arm, ABBA: decode
+22.86 / 23.19 -> 22.75 / 23.43 tok/s, replies and draft acceptance (179 of
+213) identical. Kept: same results, no scratch; the kernel is a small share
+of a token.

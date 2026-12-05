@@ -950,16 +950,20 @@ struct Format<11> {
                                                    const Iq2Tab&) {
     Decoded r;
     const float d = HalfBits(a.d);
-    const auto* sb = reinterpret_cast<const uint8_t*>(a.sc);
     const auto* qb = reinterpret_cast<const uint8_t*>(a.qs);
     const auto* hb = reinterpret_cast<const uint8_t*>(a.hm);
     const int n = t >> 2;
     const int rr = t & 3;
     const int qshift = 2 * rr;
     const int hshift = 4 * n + rr;
+    // Shifts of the scale words: indexing their bytes by the lane's task
+    // made the compiler keep them in scratch memory.
+    const uint64_t sc01 = a.sc[0] | static_cast<uint64_t>(a.sc[1]) << 32;
     const auto get_sc = [&](int is) {
-      const int lo = (sb[is % 8] >> (4 * (is / 8))) & 0xF;
-      const int hi = ((sb[8 + (is % 4)] >> (2 * (is / 4))) & 3) << 4;
+      const int lo =
+          static_cast<int>(sc01 >> (8 * (is % 8) + 4 * (is / 8))) & 0xF;
+      const int hi =
+          static_cast<int>((a.sc[2] >> (8 * (is % 4) + 2 * (is / 4))) & 3) << 4;
       return d * static_cast<float>((lo | hi) - 32);
     };
     const float dl0 = get_sc(8 * n + 2 * rr);
