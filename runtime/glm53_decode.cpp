@@ -1202,7 +1202,13 @@ void Decoder::PredictNext(int il, bool misses_now) {
   if (!predict_ || il + 1 >= static_cast<int>(model_.config().n_layer))
     return;
   const bool small = n_ <= kSmallPredictTokens;
-  if (small ? !(misses_now && model_.expert_tails()) : !pass_missed_)
+  // GLM53_PREDICT_ALWAYS=1: small batches predict every layer (E50).
+  static const bool always = [] {
+    const char* v = std::getenv("GLM53_PREDICT_ALWAYS");
+    return v != nullptr && v[0] == '1';
+  }();
+  if (small ? !((misses_now || always) && model_.expert_tails())
+            : !pass_missed_)
     return;
   PredictLayer(il + 1);
 }

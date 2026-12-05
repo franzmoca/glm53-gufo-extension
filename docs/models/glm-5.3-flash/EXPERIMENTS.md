@@ -1638,3 +1638,52 @@ deterministic requests (greedy requests now draft through the candidate
 picker, which yields the argmax), sampled requests keep the bins;
 `GLM53_ACCEPT_MODEL=0` turns it off, `=all` applies it to sampled
 requests too. `tests/mtp_sampling_test.cpp` checks the model's direction.
+
+## E50 — Read path: per-drive measurement, tails share 0.566
+
+Backlog item "Read path". The fork's store (`0a1b6e8`) now logs per drive,
+each interval, the read rate while busy, the busy share of wall time, the
+reads in flight while busy and the read size, and the prefetched bytes no
+prepare used. Served mixed corpus, E49 defaults, decode intervals:
+
+| Drive | GB/s while busy | Busy | In flight | Read | MiB/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 990 PRO (GGUF heads) | 6.04 | 24.4% | 2.49 | 1.74 MiB | 42.4 |
+| KIOXIA (tails) | 4.63 | 31.4% | 3.15 | 1.74 MiB | 42.4 |
+
+Demand reads wait 7.1 ms a token (of ~43), the store's route wait is
+21 ms (the host waiting on the GPU, not idle). Three findings against the
+earlier picture: the model drive is not at E40's 4.91 GB/s cliff (2.5 reads
+in flight); the tails drive is the slower one and bounds each miss; dropped
+prefetch is 0.01 MiB a token, so prefetch wastes nothing. Both drives idle
+~70% of the time: the wait is misses on the critical path, not bandwidth.
+
+Tried and not kept:
+- **Predict every layer** (`GLM53_PREDICT_ALWAYS=1`; decode predicts the
+  next layer only after a layer that missed, E14/E16). Prefetched share 45%
+  -> 66%, read wait 7.05 -> 5.75 ms, but 18% more bytes and 1.1 ms more
+  route wait for the extra router passes: greedy 23.41 -> 23.04, sampled
+  22.63 -> 21.96 (one pair, stopped). The knob stays.
+- **One read for an expert's adjacent gate and up tails** (store change,
+  reverted): tails reads 1.74 -> 2.64 MiB, the KIOXIA's rate unchanged
+  (4.55 vs 4.63 GB/s), read wait unchanged, greedy 23.41 -> 23.11 (one
+  pair, stopped; replies identical).
+
+Kept: **tails repacked at head share 0.566** (`pack_expert_tails.py --head
+0.566`, 52.0 GiB, from 0.5), which balances the two drives' rates. ABBA,
+fresh server per arm, swapping the tails link:
+
+| Arm | Greedy | Sampled | Read wait (ms/token) |
+| --- | ---: | ---: | ---: |
+| A head 0.5 | 23.42, 23.48 | 22.78, 22.24 | 7.06, 7.10 |
+| B head 0.566 | 24.05, 24.03 | 22.68, 22.63 | 6.45, 6.44 |
+
+Greedy +2.5%, sampled +0.6% (A's runs differ by 2.4%, B lies between
+them); drives busy 27.1% and 25.2%; replies identical in all four arms,
+greedy and sampled. The corpus runs its sampled pass after the greedy one on
+the same prompts, so sampled finds their experts cached: it reads 54 MiB a
+token against 85 and waits 4.6 ms against 7.0, and the split saves it
+0.33 ms a token against 0.45 for greedy (under 1% expected). Read-path
+experiments should run the sampled pass cold. The
+share is this host's (drive rates), not the model's; the packer's default
+stays 0.5.

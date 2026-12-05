@@ -38,19 +38,15 @@ Served MTP decode at 97-98% route hits waits 5-8 ms/token on SSD reads.
 
 One list across areas; the tag names the area.
 
-1. **[streaming] Read path: drive concurrency, prefetch waste, verify
-    prefetch.** Served MTP decode waits ~5 ms a token on demand reads (11-12%
-    of a 43 ms token) at ~57 MiB read a token, 42% prefetched. The model
-    drive (990 PRO, `/mnt/data`) reads 7.1 GB/s with up to two reads in
-    flight or 16 MiB reads, but drops to 4.91 GB/s with more (E40's `fio`;
-    link, fragmentation, power and thermals ruled out), and the store keeps
-    up to 8 scattered ~1 MB head reads in flight. E40 tried only a global
-    reader count. To do, measured on Bartowski IQ3_XXS: per-drive reads in flight and
-    rate during decode, prefetch bytes dropped, a per-drive in-flight limit
-    on the model drive, larger contiguous expert reads, demand-first
-    ordering, prefetching the verify rows' experts while drafting (E45: the
-    extra rows' cost is mostly their missed experts), and part of E44's gap
-    to Belady (0.75% vs 2.17% misses) through better prediction.
+1. **[streaming] Read path, open points (E50).** Demand reads still wait
+    ~6.4 ms a token with both drives idle ~70% of the time: misses on the
+    critical path. Open: contiguous expert heads in a separate file on the
+    model drive (one ~4 MB gate+up read per miss; `fio` gave 7.13 GB/s for
+    16 MiB reads at depth 2 against ~6.1 now, but E50's merged tail reads
+    gained nothing on the KIOXIA); prefetching the verify rows' experts
+    while drafting (E45); a cheaper next-layer prediction (predicting every
+    layer hid 1.3 ms of reads but cost 1.1 ms of router passes and 18% more
+    bytes); part of E44's gap to Belady.
 2. **[streaming] Explain E42's ranked-seed slowdown.** A seed ranked from a
     routing histogram decoded 13-15% slower on every case with the same hit
     rate. A uniform loss of that size is a mechanism (slot placement is the
@@ -90,7 +86,7 @@ Bartowski IQ3_XXS acceptance; E42 seed ranking, 13% slower and not kept; E43
 draft screening head; E44 eviction rules, no change; E45 verify
 width costs, no change; E46 longer streamed passes, not changed; E47 BF16 matvec already at
 bandwidth; E48 fused mHC coefficients, +0.24%; E49 learned acceptance model, greedy
-+1.2%). Not done:
++1.2%; E50 per-drive read stats, tails share 0.566, greedy +2.5%). Not done:
 device-side logits and draws (ds41 E12/E50/E88/E137), since host
 verification costs ~0.7 ms of a ~15 ms verify row here (E39).
 
