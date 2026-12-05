@@ -36,6 +36,13 @@ int glm53_matvec_grouped_bf16(const void* W, const float* x, float* out,
                               uint32_t M, uint32_t K, uint32_t n,
                               uint32_t groups, hipStream_t stream);
 
+// Narrow-M (M <= 32, K % 16 == 0) exact FP32 GEMM (32x32x16 double-buffered
+// tile) for F32 weights (e.g. hc_*_fn, indexer.proj). When x_half != 0, x is
+// FP16 (uint16_t*) unpacked to FP32 on load.
+int glm53_gemm_f32_narrow(const float* W, const void* x, float* out, uint32_t M,
+                          uint32_t K, uint32_t n, int x_half,
+                          hipStream_t stream);
+
 // Fused hc_pre + RMSNorm (and optional FP16 copy x_half when non-null):
 // computes cur = sum_s pre[s] * h[s], then xn = rmsnorm(cur, norm_w, eps),
 // and if x_half != nullptr also writes FP16(xn) to x_half.

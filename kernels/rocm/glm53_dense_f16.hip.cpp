@@ -294,6 +294,45 @@ struct Q8K128 {
   }
 };
 
+/* BF16 (128 values, 256 bytes per block, 16-byte aligned uint4 loads). */
+struct BF16Lane {
+  uint4 q[4][2];  // [j][part]: 8 BF16 weights per half-wave
+};
+
+struct BF16 {
+  static constexpr int kBlockK = 128;
+  static constexpr int kStages = 2;
+  static constexpr int kBlockBytes = 128 * 2;
+  static constexpr bool kWide = true;
+  static constexpr bool kIsQ8_256 = false;
+  using Lane = BF16Lane;
+  static __device__ __forceinline__ Lane load(const uint8_t* b, int h) {
+    Lane q;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int part = 0; part < 2; ++part)
+        q.q[j][part] =
+            *reinterpret_cast<const uint4*>(b + 64 * j + 32 * part + 16 * h);
+    return q;
+  }
+  static __device__ __forceinline__ uint32_t affine(const Lane&, int) {
+    return 0;
+  }
+  static __device__ __forceinline__ void decode8(const Lane& q, int j, int part,
+                                                 uint32_t, uint32_t* out) {
+    const uint4 v = q.q[j][part];
+    const uint32_t pairs[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float f0 = __uint_as_float((pairs[i] & 0xffffu) << 16);
+      const float f1 = __uint_as_float(pairs[i] & 0xffff0000u);
+      out[i] = __builtin_bit_cast(uint32_t, half2_t{static_cast<_Float16>(f0),
+                                                    static_cast<_Float16>(f1)});
+    }
+  }
+};
+
 /* Lane L's word from lane L ^ 16. With fetch-inactive and bound-control set
  * the instruction does not keep its destination's old value (every lane is
  * active here anyway), so the compiler no longer copies or zeroes a
@@ -741,15 +780,17 @@ int dense_io(const DenseArgs& a, uint32_t io, const DenseChunks* order,
 int dense_run(int type, const DenseArgs& a, uint32_t io, hipStream_t stream,
               const DenseChunks* order = nullptr) {
   const bool m_ok = a.m2 ? (a.m % kRows == 0 && a.m2 % kRows == 0) : (a.m > 0);
-  const bool k_ok =
-      (type == 8) ? (a.k > 0 && a.k % 128 == 0) : (a.k > 0 && a.k % 256 == 0);
-  if ((type != 8 && type != 13 && type != 14) || !m_ok || !k_ok || a.n == 0 ||
-      a.groups == 0 || (a.m2 && a.groups != 1) ||
+  const bool k_ok = (type == 8 || type == 30) ? (a.k > 0 && a.k % 128 == 0)
+                                              : (a.k > 0 && a.k % 256 == 0);
+  if ((type != 8 && type != 13 && type != 14 && type != 30) || !m_ok || !k_ok ||
+      a.n == 0 || a.groups == 0 || (a.m2 && a.groups != 1) ||
       (io & ~(GLM53_DENSE_X_HALF | GLM53_DENSE_OUT_HALF)))
     return 1;
   if (type == 8)
     return (a.k % 256 == 0) ? dense_io<Q8>(a, io, order, stream)
                             : dense_io<Q8K128>(a, io, order, stream);
+  if (type == 30)
+    return dense_io<BF16>(a, io, order, stream);
   return type == 13 ? dense_io<Q5K>(a, io, order, stream)
                     : dense_io<Q6K>(a, io, order, stream);
 }

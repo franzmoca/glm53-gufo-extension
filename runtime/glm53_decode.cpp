@@ -465,10 +465,19 @@ void Decoder::Emit(const char* name, int layer, const float* p,
   tap_(name, layer, p, per_token * n_);
 }
 
-// Chunks of Q8_0, Q5_K and Q6_K with 256-aligned K run on the FP16 matrix
-// cores (FP16 activations, more precise than MMQ's 8-bit ones).
+// Chunks of Q8_0, Q5_K, Q6_K (K % 256 == 0) and BF16 (K % 128 == 0) run on the
+// FP16 matrix cores (FP16 activations, more precise than MMQ's 8-bit ones).
 static bool DenseF16(int type, std::uint32_t M, std::uint32_t K) {
-  return (type == 8 || type == 13 || type == 14) && M > 0 && K % 256 == 0;
+  return M > 0 && K > 0 &&
+         (((type == 8 || type == 13 || type == 14) && K % 256 == 0) ||
+          (type == kTypeBF16 && K % 128 == 0));
+}
+
+static bool HcFnAcceptsHalf(const DeviceTensor& fn) {
+  const auto M = static_cast<std::uint32_t>(fn.dims[1]);
+  const auto K = static_cast<std::uint32_t>(fn.dims[0]);
+  return DenseF16(fn.type, M, K) ||
+         (fn.type == kTypeF32 && M > 0 && M <= 32 && K % 16 == 0);
 }
 
 static bool DenseF16Pair(const DeviceTensor& a, const DeviceTensor& b,
@@ -494,8 +503,8 @@ bool Decoder::Matvec(const DeviceTensor& w, const float* x, float* y) {
   int status = 0;
   if (w.type == kTypeF32 || w.type == kTypeBF16 ||
       (w.type == kTypeQ8_0 && K % 256 != 0)) {
-    if (w.type == kTypeQ8_0 && n_ > kVerifyMax && K > 0 && K % 128 == 0 &&
-        M > 0) {
+    if ((w.type == kTypeQ8_0 || w.type == kTypeBF16) && n_ > kVerifyMax &&
+        K > 0 && K % 128 == 0 && M > 0) {
       status = glm53_dense_f16(w.type, w.ptr, x, y, M, n_, K, 1, 0, stream_);
     } else {
       status = glm53_matvec_small(w.type, w.ptr, x, y, M, K, n_, stream_);
@@ -525,6 +534,14 @@ bool Decoder::MatvecHalf(const DeviceTensor& w, const std::uint16_t* xh,
   if (n_ > kVerifyMax && DenseF16(w.type, M, K)) {
     const int status = glm53_dense_f16(w.type, w.ptr, xh, y, M, n_, K, 1,
                                        GLM53_DENSE_X_HALF, stream_);
+    if (status != 0)
+      failed_ = true;
+    return status == 0;
+  }
+  if (n_ > kVerifyMax && w.type == kTypeF32 && M > 0 && M <= 32 &&
+      K % 16 == 0) {
+    const int status =
+        glm53_gemm_f32_narrow(F32(w), xh, y, M, K, n_, 1, stream_);
     if (status != 0)
       failed_ = true;
     return status == 0;
@@ -666,10 +683,17 @@ bool Decoder::Grouped(const DeviceTensor& w, const float* x, float* y, int M,
   const int n = static_cast<int>(n_);
   int status = 0;
   if (w.type == kTypeBF16) {
-    status =
-        glm53_matvec_grouped_bf16(w.ptr, x, y, static_cast<std::uint32_t>(M),
-                                  static_cast<std::uint32_t>(K), n_,
-                                  static_cast<std::uint32_t>(groups), stream_);
+    if (n_ > kVerifyMax && K > 0 && K % 128 == 0 && M > 0) {
+      status =
+          glm53_dense_f16(w.type, w.ptr, x, y, static_cast<std::uint32_t>(M),
+                          n_, static_cast<std::uint32_t>(K),
+                          static_cast<std::uint32_t>(groups), 0, stream_);
+    } else {
+      status = glm53_matvec_grouped_bf16(
+          w.ptr, x, y, static_cast<std::uint32_t>(M),
+          static_cast<std::uint32_t>(K), n_, static_cast<std::uint32_t>(groups),
+          stream_);
+    }
   } else if (n_ <= kVerifyMax && GemvDenseType(w.type) && K % 256 == 0) {
     status = glm53_gemv(
         w.type, w.ptr, x, y, static_cast<std::uint32_t>(groups * M),
@@ -715,9 +739,7 @@ bool Decoder::HcPre(const DeviceTensor& fn, const DeviceTensor& scale,
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
   const bool flat_half =
-      flat_ready && n_ > kVerifyMax && !tap_ &&
-      DenseF16(fn.type, static_cast<std::uint32_t>(fn.dims[1]),
-               static_cast<std::uint32_t>(fn.dims[0]));
+      flat_ready && n_ > kVerifyMax && !tap_ && HcFnAcceptsHalf(fn);
   bool ok =
       (flat_ready || glm53_rmsnorm(h_, nullptr, flat_, kHc * dm, n_, c.rms_eps,
                                    stream_) == 0) &&
@@ -1389,10 +1411,7 @@ bool Decoder::RunTrunkDeviceX(std::uint32_t n, bool save_snaps) {
     const int li = static_cast<int>(il);
     const bool fuse = !tap_;
     const bool post_half_attn =
-        fuse && n_ > kVerifyMax &&
-        DenseF16(L.hc_ffn_fn.type,
-                 static_cast<std::uint32_t>(L.hc_ffn_fn.dims[1]),
-                 static_cast<std::uint32_t>(L.hc_ffn_fn.dims[0]));
+        fuse && n_ > kVerifyMax && HcFnAcceptsHalf(L.hc_ffn_fn);
     const auto is_f16 = [](const DeviceTensor& t) {
       return DenseF16(t.type, static_cast<std::uint32_t>(t.dims[1]),
                       static_cast<std::uint32_t>(t.dims[0]));
@@ -1416,11 +1435,7 @@ bool Decoder::RunTrunkDeviceX(std::uint32_t n, bool save_snaps) {
     const bool fuse_next = fuse && (il + 1 < c.n_layer);
     const bool post_half_ffn =
         fuse_next && n_ > kVerifyMax &&
-        DenseF16(model_.layers()[il + 1].hc_attn_fn.type,
-                 static_cast<std::uint32_t>(
-                     model_.layers()[il + 1].hc_attn_fn.dims[1]),
-                 static_cast<std::uint32_t>(
-                     model_.layers()[il + 1].hc_attn_fn.dims[0]));
+        HcFnAcceptsHalf(model_.layers()[il + 1].hc_attn_fn);
     const bool ffn_need_xn =
         !L.is_dense_ffn || !(is_f16(L.ffn_gate) && is_f16(L.ffn_up));
     ok = ok &&
@@ -1539,10 +1554,7 @@ bool Decoder::RunTrunkSliced(std::uint32_t n) {
     for (std::uint32_t off = 0; ok && off < n; off += slice_) {
       at(off, std::min(slice_, n - off));
       const bool post_half_attn =
-          n_ > kVerifyMax &&
-          DenseF16(L.hc_ffn_fn.type,
-                   static_cast<std::uint32_t>(L.hc_ffn_fn.dims[1]),
-                   static_cast<std::uint32_t>(L.hc_ffn_fn.dims[0]));
+          n_ > kVerifyMax && HcFnAcceptsHalf(L.hc_ffn_fn);
       const auto is_f16 = [](const DeviceTensor& t) {
         return DenseF16(t.type, static_cast<std::uint32_t>(t.dims[1]),
                         static_cast<std::uint32_t>(t.dims[0]));
@@ -1581,11 +1593,7 @@ bool Decoder::RunTrunkSliced(std::uint32_t n) {
       x_half_ready_ = n_ > kVerifyMax;
       const bool post_half_ffn =
           fuse_next && n_ > kVerifyMax &&
-          DenseF16(model_.layers()[il + 1].hc_attn_fn.type,
-                   static_cast<std::uint32_t>(
-                       model_.layers()[il + 1].hc_attn_fn.dims[1]),
-                   static_cast<std::uint32_t>(
-                       model_.layers()[il + 1].hc_attn_fn.dims[0]));
+          HcFnAcceptsHalf(model_.layers()[il + 1].hc_attn_fn);
       ok = Ffn(L, li, L.is_dense_ffn ? FfnPart::kAll : FfnPart::kExperts) &&
            (post_half_ffn ? glm53_hc_post_norm_half(
                                 out_, h_, post_, comb_, h_,

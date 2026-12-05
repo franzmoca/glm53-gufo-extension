@@ -2054,6 +2054,81 @@ __device__ __forceinline__ float4 UnpackBF16x4(uint2 v) {
 }
 
 template<int kN>
+__global__ void __launch_bounds__(256)
+    MatvecBF16WaveKernel(const uint16_t* __restrict__ w,
+                         const float* __restrict__ x, float* __restrict__ out,
+                         uint32_t m, uint32_t k, uint32_t n, uint32_t groups) {
+  const uint32_t lane = threadIdx.x & 31U;
+  const uint32_t r = blockIdx.x * 8U + (threadIdx.x >> 5);
+  const uint32_t g = blockIdx.y;
+  if (r >= m || g >= groups)
+    return;
+  const size_t x_stride = static_cast<size_t>(groups) * static_cast<size_t>(k);
+  const size_t y_stride = static_cast<size_t>(groups) * static_cast<size_t>(m);
+  const uint16_t* wr =
+      w + (static_cast<size_t>(g) * m + r) * static_cast<size_t>(k);
+  const float* xg = x + static_cast<size_t>(g) * static_cast<size_t>(k);
+  float* yg = out + static_cast<size_t>(g) * static_cast<size_t>(m);
+  float acc[kN] = {};
+  if ((k & 7U) == 0U) {
+    const uint32_t k8 = k >> 3;
+    const uint4* wr8 = reinterpret_cast<const uint4*>(wr);
+    for (uint32_t c = lane; c < k8; c += 32U) {
+      const uint4 v = wr8[c];
+      const float4 w0 = UnpackBF16x4(make_uint2(v.x, v.y));
+      const float4 w1 = UnpackBF16x4(make_uint2(v.z, v.w));
+#pragma unroll
+      for (int t = 0; t < kN; ++t) {
+        if (t >= static_cast<int>(n))
+          break;
+        const float4* xt = reinterpret_cast<const float4*>(
+            xg + static_cast<size_t>(t) * x_stride);
+        const float4 x0 = xt[2 * c];
+        const float4 x1 = xt[2 * c + 1];
+        acc[t] = fmaf(w0.x, x0.x, acc[t]);
+        acc[t] = fmaf(w0.y, x0.y, acc[t]);
+        acc[t] = fmaf(w0.z, x0.z, acc[t]);
+        acc[t] = fmaf(w0.w, x0.w, acc[t]);
+        acc[t] = fmaf(w1.x, x1.x, acc[t]);
+        acc[t] = fmaf(w1.y, x1.y, acc[t]);
+        acc[t] = fmaf(w1.z, x1.z, acc[t]);
+        acc[t] = fmaf(w1.w, x1.w, acc[t]);
+      }
+    }
+  } else {
+    const uint32_t k4 = k >> 2;
+    const uint2* wr4 = reinterpret_cast<const uint2*>(wr);
+    for (uint32_t c = lane; c < k4; c += 32U) {
+      const float4 w0 = UnpackBF16x4(wr4[c]);
+#pragma unroll
+      for (int t = 0; t < kN; ++t) {
+        if (t >= static_cast<int>(n))
+          break;
+        const float4 x0 = reinterpret_cast<const float4*>(
+            xg + static_cast<size_t>(t) * x_stride)[c];
+        acc[t] = fmaf(w0.x, x0.x, acc[t]);
+        acc[t] = fmaf(w0.y, x0.y, acc[t]);
+        acc[t] = fmaf(w0.z, x0.z, acc[t]);
+        acc[t] = fmaf(w0.w, x0.w, acc[t]);
+      }
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < kN; ++t) {
+    if (t >= static_cast<int>(n))
+      break;
+    float s = acc[t];
+    s += __shfl_xor(s, 16, 32);
+    s += __shfl_xor(s, 8, 32);
+    s += __shfl_xor(s, 4, 32);
+    s += __shfl_xor(s, 2, 32);
+    s += __shfl_xor(s, 1, 32);
+    if (lane == 0U)
+      yg[static_cast<size_t>(t) * y_stride + r] = s;
+  }
+}
+
+template<int kN>
 __global__ void MatvecBF16BatchKernel(const uint16_t* __restrict__ w,
                                       const float* __restrict__ x,
                                       float* __restrict__ out, uint32_t m,
@@ -2196,6 +2271,117 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+// Narrow-M (M <= 32, K % 16 == 0) exact FP32 GEMM: 32x32x16 double-buffered
+// LDS tile, 4x4 register micro-tile, 64 threads (2 waves) per WG.
+template<bool kXHalf>
+__global__ void __launch_bounds__(64)
+    GemmF32NarrowKernel(const float* __restrict__ w, const void* __restrict__ x,
+                        float* __restrict__ out, uint32_t m, uint32_t k,
+                        uint32_t n) {
+  constexpr int kBM = 32;
+  constexpr int kBN = 32;
+  constexpr int kBK = 16;
+  constexpr int kPad = 36;
+
+  __shared__ float sA[2][kBK][kPad];
+  __shared__ float sB[2][kBK][kPad];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ty = tid >> 3;  // 0..7
+  const int tx = tid & 7;   // 0..7
+  const uint32_t r0 = blockIdx.x * kBM;
+  const uint32_t t0 = blockIdx.y * kBN;
+  const int lr0 = (tid >> 2) * 2;  // 0, 2, ..., 30
+  const int lc = (tid & 3) << 2;   // 0, 4, 8, 12
+
+  auto load_x4 = [&](uint32_t gt, uint32_t k0) -> float4 {
+    if (gt >= n)
+      return make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    if constexpr (kXHalf) {
+      const auto* xh = static_cast<const _Float16*>(x) +
+                       static_cast<size_t>(gt) * k + k0 + lc;
+      const uint2 raw = *reinterpret_cast<const uint2*>(xh);
+      const _Float16* h = reinterpret_cast<const _Float16*>(&raw);
+      return make_float4(static_cast<float>(h[0]), static_cast<float>(h[1]),
+                         static_cast<float>(h[2]), static_cast<float>(h[3]));
+    } else {
+      return *reinterpret_cast<const float4*>(
+          static_cast<const float*>(x) + static_cast<size_t>(gt) * k + k0 + lc);
+    }
+  };
+
+  auto load_tile = [&](int buf, uint32_t k0) {
+#pragma unroll
+    for (int dr = 0; dr < 2; ++dr) {
+      const int lr = lr0 + dr;
+      const uint32_t gr = r0 + lr;
+      const float4 va = gr < m ? *reinterpret_cast<const float4*>(
+                                     w + static_cast<size_t>(gr) * k + k0 + lc)
+                               : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      sA[buf][lc + 0][lr] = va.x;
+      sA[buf][lc + 1][lr] = va.y;
+      sA[buf][lc + 2][lr] = va.z;
+      sA[buf][lc + 3][lr] = va.w;
+
+      const float4 vb = load_x4(t0 + lr, k0);
+      sB[buf][lc + 0][lr] = vb.x;
+      sB[buf][lc + 1][lr] = vb.y;
+      sB[buf][lc + 2][lr] = vb.z;
+      sB[buf][lc + 3][lr] = vb.w;
+    }
+  };
+
+  float acc[4][4] = {};
+  const uint32_t n_tiles = k / kBK;
+  int buf = 0;
+  load_tile(0, 0);
+  __syncthreads();
+
+  for (uint32_t kt = 0; kt < n_tiles; ++kt) {
+    const int cur = buf;
+    const int nxt = buf ^ 1;
+    if (kt + 1 < n_tiles)
+      load_tile(nxt, (kt + 1) * kBK);
+#pragma unroll
+    for (int kk = 0; kk < kBK; ++kk) {
+      const float4 a = *reinterpret_cast<const float4*>(&sA[cur][kk][ty * 4]);
+      const float4 b = *reinterpret_cast<const float4*>(&sB[cur][kk][tx * 4]);
+      acc[0][0] = fmaf(a.x, b.x, acc[0][0]);
+      acc[0][1] = fmaf(a.x, b.y, acc[0][1]);
+      acc[0][2] = fmaf(a.x, b.z, acc[0][2]);
+      acc[0][3] = fmaf(a.x, b.w, acc[0][3]);
+      acc[1][0] = fmaf(a.y, b.x, acc[1][0]);
+      acc[1][1] = fmaf(a.y, b.y, acc[1][1]);
+      acc[1][2] = fmaf(a.y, b.z, acc[1][2]);
+      acc[1][3] = fmaf(a.y, b.w, acc[1][3]);
+      acc[2][0] = fmaf(a.z, b.x, acc[2][0]);
+      acc[2][1] = fmaf(a.z, b.y, acc[2][1]);
+      acc[2][2] = fmaf(a.z, b.z, acc[2][2]);
+      acc[2][3] = fmaf(a.z, b.w, acc[2][3]);
+      acc[3][0] = fmaf(a.w, b.x, acc[3][0]);
+      acc[3][1] = fmaf(a.w, b.y, acc[3][1]);
+      acc[3][2] = fmaf(a.w, b.z, acc[3][2]);
+      acc[3][3] = fmaf(a.w, b.w, acc[3][3]);
+    }
+    buf = nxt;
+    if (kt + 1 < n_tiles)
+      __syncthreads();
+  }
+
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const uint32_t gt = t0 + tx * 4 + j;
+    if (gt < n) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint32_t gr = r0 + ty * 4 + i;
+        if (gr < m)
+          out[static_cast<size_t>(gt) * m + gr] = acc[i][j];
+      }
+    }
+  }
+}
+
 }  // namespace
 
 extern "C" {
@@ -2326,6 +2512,28 @@ int glm53_matvec_grouped_bf16(const void* W, const float* x, float* out,
     return 0;
   const auto* wb = static_cast<const uint16_t*>(W);
   if (n <= 16 && K % 4 == 0) {
+    if (static_cast<uint64_t>(M) * groups > 128U || K < 1024U) {
+      const dim3 grid((M + 7U) / 8U, groups);
+      if (n == 1)
+        MatvecBF16WaveKernel<1>
+            <<<grid, kBlock, 0, stream>>>(wb, x, out, M, K, 1, groups);
+      else if (n == 2)
+        MatvecBF16WaveKernel<2>
+            <<<grid, kBlock, 0, stream>>>(wb, x, out, M, K, 2, groups);
+      else if (n == 3)
+        MatvecBF16WaveKernel<3>
+            <<<grid, kBlock, 0, stream>>>(wb, x, out, M, K, 3, groups);
+      else if (n == 4)
+        MatvecBF16WaveKernel<4>
+            <<<grid, kBlock, 0, stream>>>(wb, x, out, M, K, 4, groups);
+      else if (n <= 8)
+        MatvecBF16WaveKernel<8>
+            <<<grid, kBlock, 0, stream>>>(wb, x, out, M, K, n, groups);
+      else
+        MatvecBF16WaveKernel<16>
+            <<<grid, kBlock, 0, stream>>>(wb, x, out, M, K, n, groups);
+      return LaunchStatus();
+    }
     const dim3 grid(M, groups);
     if (n == 1)
       MatvecBF16BatchKernel<1>
@@ -2353,6 +2561,21 @@ int glm53_matvec_grouped_bf16(const void* W, const float* x, float* out,
     return LaunchStatus();
   }
   return 1;
+}
+
+int glm53_gemm_f32_narrow(const float* W, const void* x, float* out, uint32_t M,
+                          uint32_t K, uint32_t n, int x_half,
+                          hipStream_t stream) {
+  if (n == 0 || M == 0)
+    return 0;
+  if (K % 16 != 0)
+    return 1;
+  const dim3 grid((M + 31U) / 32U, (n + 31U) / 32U);
+  if (x_half)
+    GemmF32NarrowKernel<true><<<grid, 64, 0, stream>>>(W, x, out, M, K, n);
+  else
+    GemmF32NarrowKernel<false><<<grid, 64, 0, stream>>>(W, x, out, M, K, n);
+  return LaunchStatus();
 }
 
 int glm53_matvec_small(int type, const void* W, const float* x, float* out,
@@ -2386,6 +2609,10 @@ int glm53_matvec_small(int type, const void* W, const float* x, float* out,
       MatvecF32WideBatchKernel<16>
           <<<M, kBlock, 0, stream>>>(wf, x, out, M, K, n);
     return LaunchStatus();
+  }
+  if (type == 0 && n > 16 && M <= 32 && K % 16 == 0) {
+    return glm53_gemm_f32_narrow(static_cast<const float*>(W), x, out, M, K, n,
+                                 0, stream);
   }
   if (type == 0 && n > 16 && K % 16 == 0) {
     const dim3 grid((M + 63U) / 64U, (n + 63U) / 64U);

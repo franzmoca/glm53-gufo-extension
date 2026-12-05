@@ -1309,3 +1309,45 @@ Verification (`Bartowski IQ3_XXS`, `--stream-experts` + 59.93 GiB
   in ~21 s; `gufo bench -p 2048 -n 128 -d 0`:
   - AR: `pp2048` **439.1 tok/s**, `tg128` **13.85 tok/s**
   - MTP: `pp2048` **416.8 tok/s**, `tg128` **41.74 tok/s** (3.01× over AR)
+
+## E38 — Wave32 BF16 decode, BF16 WMMA prefill, & narrow-M F32 `hc_*_fn` GEMM
+
+Targeted the three largest bottlenecks from a `rocprofv3` kernel trace of
+`Bartowski IQ3_XXS` (`--stream-experts`):
+
+1. **Wave32 BF16 matvec (`kernels/rocm/glm53_ops.hip.cpp`)**:
+   - Added `MatvecBF16WaveKernel<kN>` (1 wave32 per row, 8 rows per 256-thread
+     WG, vectorized `uint4` BF16 loads, warp-shuffle reduction with zero LDS or
+     barriers), dispatched when `M * groups > 128 || K < 1024` (covering
+     `attn_k_b`, `attn_v_b`, `ssm_f_b`, `ssm_g_b`, `indexer.attn_q_b`,
+     `attn_kv_a_mqa`; small-M wide-K layers keep 256 threads/row).
+   - Previously `MatvecBF16BatchKernel` took `256.5 ms` (`15.5%`) of `tg64` MTP.
+2. **BF16 WMMA prefill (`kernels/rocm/glm53_dense_f16.hip.cpp`,
+   `runtime/glm53_decode.cpp`)**:
+   - Added `BF16` (`type 30`, `kBlockK = 128`, 16-byte aligned `uint4` loads)
+     to `glm53_dense_f16` and `DenseF16`, moving 214 prefill calls (`attn_k_b`,
+     `attn_v_b`, `attn_kv_a_mqa`, `ssm_f_a/b`, `ssm_g_a/b`, `indexer.attn_k/q_b`;
+     previously `468.2 ms` on scalar `GemmBF16TiledKernel`) onto RDNA 3.5 WMMA
+     and enabling `HcPreNormHalfKernel` dead-`xn_` skipping on all 34 KDA layers.
+3. **Narrow-M exact FP32 GEMM + FP16 `flat_half` (`kernels/rocm/glm53_ops.{h,hip.cpp}`,
+   `runtime/glm53_decode.cpp`)**:
+   - Added `GemmF32NarrowKernel<kXHalf>` (`32×32×16` double-buffered LDS tile,
+     64 threads/WG, exact FP32 weights/accum) for `M <= 32, K % 16 == 0`
+     (`hc_attn_fn`, `hc_ffn_fn`, `indexer.proj`) and enabled `HcFnAcceptsHalf`
+     so `HcPostNormKernel<true>` writes FP16 `flat_half` for F32 `hc_*_fn`.
+
+Verification:
+- All 5 `glm53flash.*` unit tests pass; `git clang-format` clean.
+- 64-token greedy MTP output on `Bartowski IQ3_XXS` is
+  bit-identical to E38 AR.
+
+ABBA `gufo bench -p 2048 -n 128 -d 0` on `Bartowski IQ3_XXS`
+(`--stream-experts` + `.expert-tails`, 32K ctx, fresh process per arm,
+`accelerator-performance`):
+
+| Benchmark | E37 | E38 | Delta |
+| --- | ---: | ---: | ---: |
+| MTP `tg128` (tok/s) | 41.92 (`42.35, 41.49`) | **48.02** (`47.73, 48.30`) | **+14.54%** |
+| MTP `pp2048` (tok/s) | 422.30 (`430.52, 414.08`) | **458.07** (`459.49, 456.65`) | **+8.47%** |
+| AR `tg128` (tok/s) | 13.80 (`13.77, 13.83`) | **14.75** (`14.73, 14.77`) | **+6.88%** |
+| AR `pp2048` (tok/s) | 435.22 (`431.66, 438.78`) | **470.82** (`467.63, 474.00`) | **+8.18%** |
