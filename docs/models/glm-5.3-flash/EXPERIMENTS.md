@@ -1525,3 +1525,32 @@ evaluation corpus's `GLM53_EXPERT_TRACE` (E39 defaults, 103.5 GiB cache):
 
 The store's rule is within 0.6% of every online variant tried; the gap to
 Belady (as in ds41 E92) needs foresight no rule here has. No change.
+
+E43 addendum: with the screen a draft step costs 3.55 ms; giving the width
+policy that cost (`GLM53_POLICY_COSTS`, verify costs unchanged) kept greedy
+(23.24/23.24 vs 23.25/23.26) and lost sampled (22.71/22.36 vs 22.07/22.03,
+-1.7%), so the table keeps 5.4 ms, which drafts less deeply.
+
+## E45 — Where a verify row's cost goes
+
+Backlog item "Verify-width GEMVs". Served, a verify pass costs ~16-18 ms more
+per row (E39). From the evaluation trace, rows of one pass share experts:
+8.0 distinct routed experts per layer at 1 row, 13.5 at 2, 18.2 at 3, 23.8
+at 4, 44.6 at 8; at 12.1 MB an expert and 241 GB/s that is ~9.7 ms of expert
+bytes per extra row. `rocprofv3` kernel traces of `gufo bench` tg64 (AR,
+and MTP with 3 fixed drafts; prompt-lookup copies also make 8-row passes)
+put the rest outside the large kernels:
+
+| Kernel | 1 row | 4 rows | 8 rows |
+| --- | ---: | ---: | ---: |
+| Q8_0 dense GEMV (`gemv`/`split_gemv` 8,8) | 200.6 us | 210.5 us | 251.3 us |
+| IQ3_XXS gate/up experts | 305.5 us | 643.9 us | 895.8 us |
+
+Dense Q8_0 costs 1.05x at 4 rows and 1.25x at 8 (ds41 E133: 1.07x, 1.10x);
+the grouped expert GEMV grows slower than its distinct experts (2.1x the time
+for 3x the experts at 4 rows, 2.9x for 5.6x at 8). Small compute-bound
+kernels grow nearly linearly: per pass, BF16 wave matvecs 2.8 -> 6.4 ms, KDA
+decode 1.4 -> 3.2 ms, F32 wide matvecs 2.1 -> 3.8 ms. The served excess over
+expert bytes is therefore mostly the store's reads for the extra rows' experts
+that miss, not GEMV width. No kernel change; the small kernels join the
+backlog's BF16 item.
