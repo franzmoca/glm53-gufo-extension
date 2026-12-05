@@ -25,10 +25,10 @@ public:
   static constexpr std::size_t kBins = 10;
 
   DraftPolicy() {
-    // Priors from served Bartowski IQ3_XXS: ~68 ms per decode pass growing
-    // ~3% a row, ~4 ms per MTP draft step; acceptance equal to confidence.
-    for (std::size_t r = 1; r <= kMaxRows; ++r)
-      verify_ms_[r] = 68.0 * (1.0 + 0.03 * static_cast<double>(r - 1));
+    // Served Bartowski IQ3_XXS with streamed experts and tails
+    // (median ms, E39): every verify row routes to its own experts, so
+    // width costs ~15 ms a row. Acceptance starts equal to confidence.
+    verify_ms_ = {0.0, 69.2, 87.6, 103.3, 117.9, 134.2, 149.6, 165.0, 187.4};
     for (auto& mode : bins_) {
       for (std::size_t b = 0; b < kBins; ++b) {
         mode[b] = {(static_cast<double>(b) + 0.5) / kBins * kPrior, kPrior};
@@ -63,13 +63,26 @@ public:
     return (tokens + next_p) * now > tokens * later;
   }
 
-  /// The number of drafts (1..accept.size()) to verify.
-  [[nodiscard]] std::size_t Width(std::span<const double> accept) const {
+  /// Whether to draft at all this cycle: while one draft's expected tokens
+  /// per millisecond, at the recent first-draft acceptance, beat a plain
+  /// step's. Every kProbe-th cycle drafts anyway to keep that estimate
+  /// current; `cycle` counts the session's decode steps, so the choice
+  /// depends on the reply alone, never on timing.
+  [[nodiscard]] bool ShouldDraft(bool sampled, std::uint64_t cycle) const {
+    const double a = first_accept_[sampled ? 1 : 0];
+    return (1.0 + a) * verify_ms_[1] >= draft_ms_ + verify_ms_[2] ||
+           cycle % kProbe == 0;
+  }
+
+  /// The number of drafts (0..accept.size()) to verify; 0 runs a plain step.
+  /// With `allow_zero` unset, at least one.
+  [[nodiscard]] std::size_t Width(std::span<const double> accept,
+                                  bool allow_zero = false) const {
     const double sunk = static_cast<double>(accept.size()) * draft_ms_;
     double p = 1.0;
     double tokens = 1.0;
-    std::size_t best = 1;
-    double best_rate = 0.0;
+    std::size_t best = 0;
+    double best_rate = allow_zero ? 1.0 / (sunk + verify_ms_[1]) : 0.0;
     for (std::size_t w = 1; w <= accept.size() && w + 1 <= kMaxRows; ++w) {
       p *= accept[w - 1];
       tokens += p;
@@ -118,6 +131,10 @@ public:
     auto& mode = bins_[sampled ? 1 : 0];
     const std::size_t seen =
         std::min(confidence.size(), accepted + (rejected ? 1 : 0));
+    if (seen != 0) {
+      double& first = first_accept_[sampled ? 1 : 0];
+      first += kFirstRate * ((accepted != 0 ? 1.0 : 0.0) - first);
+    }
     for (std::size_t i = 0; i < seen; ++i) {
       Bin& b = mode[BinOf(confidence[i])];
       b.accepted = b.accepted * kDecay + (i < accepted ? 1.0 : 0.0);
@@ -138,6 +155,8 @@ private:
   static constexpr double kPrior = 4.0;  // pseudo-observations per bin
   static constexpr double kDecay = 0.995;
   static constexpr double kCostRate = 0.05;
+  static constexpr double kFirstRate = 0.1;
+  static constexpr std::uint64_t kProbe = 4;
 
   static std::size_t BinOf(float confidence) {
     const auto b = static_cast<std::ptrdiff_t>(confidence * kBins);
@@ -145,9 +164,10 @@ private:
         std::clamp<std::ptrdiff_t>(b, 0, kBins - 1));
   }
 
-  double draft_ms_ = 4.0;
+  double draft_ms_ = 5.4;
   std::array<double, kMaxRows + 1> verify_ms_{};
   std::array<std::array<Bin, kBins>, 2> bins_{};
+  std::array<double, 2> first_accept_{0.6, 0.6};
 };
 
 }  // namespace gufo::models::glm53

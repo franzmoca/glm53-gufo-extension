@@ -128,6 +128,9 @@ int main() {
       const std::vector<float> c = {0.95F};
       policy.ObserveOutcome(c, 0, true, false);
     }
+    Check(!policy.ShouldDraft(false, 1), "skip drafting after rejections");
+    Check(policy.ShouldDraft(false, 4), "probe every fourth cycle");
+    Check(policy.ShouldDraft(true, 1), "sampled drafts keep their estimate");
     Check(policy.Acceptance(0.95F, false) < 0.1,
           "acceptance calibrates to outcomes");
     Check(policy.Acceptance(0.95F, true) > 0.9,

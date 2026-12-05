@@ -56,7 +56,7 @@ std::uint32_t PrefillChunk(bool streamed, std::uint32_t max_context) {
                   : kPrefillChunk;
 }
 constexpr std::size_t kBatchTransferStreams = 8;
-constexpr std::uint32_t kDefaultMtpDrafts = 2;
+constexpr std::uint32_t kDefaultMtpDrafts = 4;
 
 // Sampled requests draw MTP proposals from the request's distribution
 // (GLM53_SAMPLED_DRAFTS=0 restores argmax drafts, which keep same-seed
@@ -76,11 +76,13 @@ bool DraftPolicyEnabled() {
 // GLM53_POLICY_COSTS="draft,v1,v2,..." (ms) replaces the policy's cost
 // table; GLM53_POLICY_ONLINE=1 learns it from wall time instead (seeded
 // sampled replies then depend on timing); GLM53_POLICY_TRACE=1 logs the
-// measured costs to stderr.
+// measured costs to stderr; GLM53_POLICY_SKIP=1 lets it skip drafting
+// (E39: it then drafted too rarely on prose).
 struct PolicyEnv {
   std::vector<double> costs;
   bool online = false;
   bool trace = false;
+  bool skip = false;
 };
 
 const PolicyEnv& PolicySettings() {
@@ -102,6 +104,7 @@ const PolicyEnv& PolicySettings() {
     };
     e.online = on("GLM53_POLICY_ONLINE");
     e.trace = on("GLM53_POLICY_TRACE");
+    e.skip = on("GLM53_POLICY_SKIP");
     return e;
   }();
   return env;
@@ -247,9 +250,12 @@ public:
     return lookup_;
   }
   [[nodiscard]] DraftPolicy& policy() { return policy_; }
+  /// Decode steps taken by this session (the policy's probe clock).
+  [[nodiscard]] std::uint64_t NextCycle() { return cycle_++; }
 
 private:
   speculative::PromptLookup<std::int32_t> lookup_;
+  std::uint64_t cycle_ = 0;
   DraftPolicy policy_ = [] {
     DraftPolicy p;
     const auto& costs = PolicySettings().costs;
@@ -632,7 +638,10 @@ public:
     if (!anchor.stop && room > 0 && use_mtp_) {
       copy = Copy(glm, static_cast<std::int32_t>(anchor.token), work, room,
                   &proposals);
-      if (proposals.empty() && mtp_drafts_ > 0 && session.mtp_enabled()) {
+      const std::uint64_t cycle = glm.NextCycle();
+      if (proposals.empty() && mtp_drafts_ > 0 && session.mtp_enabled() &&
+          (!draft_policy_ || !PolicySettings().skip ||
+           glm.policy().ShouldDraft(sampled, cycle))) {
         std::string error;
         const std::uint32_t want = static_cast<std::uint32_t>(
             std::min<std::size_t>(mtp_drafts_, room));
@@ -704,7 +713,8 @@ public:
           ObserveDraftCost(policy, proposals.size(), MsSince(draft_start));
         }
         if (draft_policy_ && !accepts.empty()) {
-          const std::size_t width = policy.Width(accepts);
+          const std::size_t width =
+              policy.Width(accepts, PolicySettings().skip);
           proposals.resize(width);
           confidences.resize(width);
           if (!sampled_drafts.empty())
@@ -749,6 +759,10 @@ public:
     if (!session.VerifyTokens(verify_tokens.data(), verify_tokens.size(),
                               &error)) {
       throw std::runtime_error("GLM-5.3 Flash verify failed: " + error);
+    }
+    if (PolicySettings().trace) {
+      std::fprintf(stderr, "glm53 policy pass %zu %.3f\n", verify_tokens.size(),
+                   MsSince(verify_start));
     }
 
     std::uint32_t kept = 1;

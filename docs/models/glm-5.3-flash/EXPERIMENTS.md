@@ -1351,3 +1351,98 @@ ABBA `gufo bench -p 2048 -n 128 -d 0` on `Bartowski IQ3_XXS`
 | MTP `pp2048` (tok/s) | 422.30 (`430.52, 414.08`) | **458.07** (`459.49, 456.65`) | **+8.47%** |
 | AR `tg128` (tok/s) | 13.80 (`13.77, 13.83`) | **14.75** (`14.73, 14.77`) | **+6.88%** |
 | AR `pp2048` (tok/s) | 435.22 (`431.66, 438.78`) | **470.82** (`467.63, 474.00`) | **+8.18%** |
+
+## E39 — Sampled MTP drafts (p/q), penalty-aware drafts, draft width from measured costs
+
+Served mixed corpus of BACKLOG.md (nine cases, 256 tokens, greedy and
+`temperature 1.0`, `min_p 0.05`, seed 1234), streamed
+`Bartowski IQ3_XXS` with tails, a fresh server per arm,
+aggregate tok/s.
+
+**Sampled drafts with p/q acceptance** (backlog item 1,
+`runtime/glm53_mtp_sampling.hpp`, after Gufo's Qwen3.8 Flash-Next
+`mtp_sampling.hpp`). A sampled request draws each MTP draft from q, the
+request's sampling transform (penalties, temperature, top-k/p, min-p) of the
+MTP head's 64 largest logits, with an independent proposal stream seeded
+from the request RNG. Verification accepts with `u * q(d) < p(d)` and on
+rejection draws from `max(p - q, 0)`; p is the full-row distribution AR
+draws from. Emitted tokens keep p's distribution, but a seed no longer
+reproduces AR's sampled reply, only the same configuration's
+(`tests/mtp_sampling_test.cpp`: emitted-token total variation against p
+0.001-0.011 over 200K draws, four sampler configurations, three draft
+distributions, 8 and 64 candidates). Draws stay on the host: the verify loop
+spends ~0.7 ms a row there against ~15 ms a row of GPU pass (below), so moving
+them to the device (item 9) is worth little here and is not done.
+`GLM53_SAMPLED_DRAFTS=0` restores argmax drafts.
+
+ABCCBA, 2 drafts, `GLM53_DRAFT_MIN_P` 0.7 rule (A argmax, B p/q):
+
+| Arm | Greedy | Sampled |
+| --- | ---: | ---: |
+| A argmax | 21.56, 21.59 | 20.40, 20.36 |
+| B p/q | 21.58, 21.60 | 21.52, 21.53 |
+
+Sampled +5.6% (story 15.8 -> 17.5, explain 20.3 -> 23.8 tok/s); greedy
+replies identical to AR in every arm, B's sampled replies identical between
+its runs. Kept as the default.
+
+**Penalty-aware deterministic drafts** (item 5). Greedy requests whose choice
+is not the raw argmax (repetition/frequency/presence penalties, grammar,
+reasoning budget, `top_k 1`) draft the request's own choice among the 64
+candidates, grammar included, instead of `glm53_draft_argmax`. Sampled
+requests get penalties through q. Replies unchanged by construction; the
+corpus has no penalized case, so no timing.
+
+**Draft width from measured costs** (item 2,
+`runtime/glm53_draft_policy.hpp`). Per session, acceptance is calibrated by
+draft confidence (argmax: the head's top probability; sampled: q of the
+draw), and after each draft step the policy drafts another only while that
+raises the cycle's expected tokens per millisecond, then verifies the best
+prefix. Costs measured with `GLM53_POLICY_TRACE=1` (median ms, cap 6):
+
+| Verify rows | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| GPU pass | | 86.3 | 101.2 | 115.3 | 130.8 | 146.4 | 160.5 | 185.5 |
+| Pass + host verify + keep | 69.2 | 87.6 | 103.3 | 117.9 | 134.2 | 149.6 | 165.0 | 187.4 |
+
+A draft step costs 5.4 ms. Each verify row routes to its own experts, so width
+costs ~15 ms a row (+27% for the first draft); one draft pays only above ~35%
+acceptance. A first version learned the costs online; its widths then
+depended on timing and seeded sampled replies no longer replayed, so the
+table is fixed (`GLM53_POLICY_COSTS` overrides, `GLM53_POLICY_ONLINE=1`
+learns). With a zero-draft gate (skip drafting while the recent first-draft
+acceptance is below break-even, probing every fourth step) BDDB gave greedy
+21.53/21.59 (B) vs 21.52/21.51, sampled 21.60/21.47 vs 19.09/19.10: the gate
+drafted 48 times in story's 256 tokens and cut story and explain by a
+quarter, while math (+12%), summarize (+9%) and code (+4%) gained from the
+width choice. The gate is off by default (`GLM53_POLICY_SKIP=1`).
+
+Without the gate, policy with cap 4 (E) against B (2 drafts, `min_p` 0.7),
+BEEB: greedy 21.54/21.62 vs 22.35/22.32 (+3.6%), sampled 21.59/21.39 vs
+21.55/21.51 (unchanged). Greedy replies identical to AR, E's sampled replies
+identical between runs. Kept: the policy is the default and `--mtp-drafts`
+now defaults to 4 (the cap).
+
+## E40 — Expert-store read concurrency and staged reads with tails
+
+Backlog items 3 and 4, on E39's default (policy, cap 4), same corpus and
+host. Two knobs in the Gufo fork's store (`f6d18a1`):
+`GUFO_EXPERT_READ_WORKERS` (readers, 1-8, default 8) and
+`GUFO_EXPERT_STAGE_TAILS=1` (stage the first demand rows with tails attached
+instead of reading them straight into their cache slots; ds41 E120 found
+staging faster). Order W8 W4 S S W4 W8; replies identical in every arm.
+
+| Arm | Greedy | Sampled | Read wait (ms/token) | Seed |
+| --- | ---: | ---: | ---: | ---: |
+| 8 readers | 22.34, 22.38 | 21.54, 21.57 | 4.89 | 26.6, 22.9 s |
+| 4 readers | 22.39, 22.51 | 21.63, 21.66 | 5.47 | 22.7, 20.8 s |
+| staged, 8 readers | 22.06, 22.06 | 21.32, 21.34 | 4.88 | |
+
+Four readers (about two in flight on the 990 PRO, where `fio` showed random
+reads capped at 4.91 GB/s from depth 4) read 9% fewer bytes a token (fewer
+speculative prefetch reads finish) and decode +0.4%, inside the noise; the
+seed is ~12% faster, also noisy (the 8-reader seeds differ by 4 s). Warm
+decode waits ~5 ms a token on reads, so concurrency cannot move it much.
+Kept as an environment setting for this host's drives, not a default: the
+best count is the drive's, not the model's. Staging with tails is 1.4%
+slower: direct-to-slot reads stay.
