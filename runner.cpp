@@ -3,7 +3,9 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -116,6 +118,60 @@ const PolicyEnv& PolicySettings() {
     return e;
   }();
   return env;
+}
+
+// GLM53_ACCEPT_TRACE=1 logs, for every verified MTP draft, features a learned
+// acceptance model could use and the outcome (E49):
+// "glm53 accept cycle sampled depth confidence p1 p2 entropy main_pmax
+// main_entropy accepted". Greedy requests then draft through the candidate
+// picker (the same argmax token).
+// Deterministic requests' width policy takes acceptances from the learned
+// feature model instead of the session's confidence bins (E49: greedy +1.2%,
+// sampled -1.0%). GLM53_ACCEPT_MODEL=0 turns it off, =all also applies it to
+// sampled requests.
+enum class AcceptModel { kOff, kDeterministic, kAll };
+
+AcceptModel AcceptModelSetting() {
+  static const AcceptModel mode = [] {
+    const char* v = std::getenv("GLM53_ACCEPT_MODEL");
+    if (v == nullptr)
+      return AcceptModel::kDeterministic;
+    const std::string_view s(v);
+    return s == "0"     ? AcceptModel::kOff
+           : s == "all" ? AcceptModel::kAll
+                        : AcceptModel::kDeterministic;
+  }();
+  return mode;
+}
+
+bool AcceptTraceEnabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("GLM53_ACCEPT_TRACE");
+    return v != nullptr && std::string_view(v) == "1";
+  }();
+  return on;
+}
+
+// Top-two probabilities and entropy (nats) of a softmax over `n` logits.
+std::array<float, 3> SoftmaxFeatures(const float* logits, std::size_t n) {
+  float top = -INFINITY;
+  for (std::size_t i = 0; i < n; ++i)
+    top = std::max(top, logits[i]);
+  double total = 0.0, weighted = 0.0, p1 = 0.0, p2 = 0.0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const double z = static_cast<double>(logits[i]) - top;
+    const double e = std::exp(z);
+    total += e;
+    weighted += e * z;
+    if (e > p1) {
+      p2 = p1;
+      p1 = e;
+    } else if (e > p2) {
+      p2 = e;
+    }
+  }
+  return {static_cast<float>(p1 / total), static_cast<float>(p2 / total),
+          static_cast<float>(std::log(total) - weighted / total)};
 }
 
 void ObserveVerifyCost(DraftPolicy& policy, std::size_t rows, double ms) {
@@ -642,11 +698,26 @@ public:
     const bool sampled = sample_drafts_ && work.config().uses_random_sampling();
     std::vector<float> confidences;
     std::vector<double> accepts;
+    const bool atrace = AcceptTraceEnabled();
+    const AcceptModel model_mode = AcceptModelSetting();
+    const bool learned =
+        draft_policy_ && (model_mode == AcceptModel::kAll ||
+                          (model_mode == AcceptModel::kDeterministic &&
+                           !work.config().uses_random_sampling()));
+    const bool features = atrace || learned;
+    std::vector<std::array<float, 3>> head_features;
+    std::array<float, 3> main_features{};
+    std::uint64_t trace_cycle = 0;
     speculative::PromptLookup<std::int32_t>::Match copy{};
     if (!anchor.stop && room > 0 && use_mtp_) {
       copy = Copy(glm, static_cast<std::int32_t>(anchor.token), work, room,
                   &proposals);
       const std::uint64_t cycle = glm.NextCycle();
+      trace_cycle = cycle;
+      if (atrace) {
+        const auto& last = session.LastLogits();
+        main_features = SoftmaxFeatures(last.data(), last.size());
+      }
       if (proposals.empty() && mtp_drafts_ > 0 && session.mtp_enabled() &&
           (!draft_policy_ || !PolicySettings().skip ||
            glm.policy().ShouldDraft(sampled, cycle))) {
@@ -657,7 +728,13 @@ public:
         DraftPolicy& policy = glm.policy();
         const Decoder::DraftMore more = [&](float confidence) {
           confidences.push_back(confidence);
-          accepts.push_back(policy.Acceptance(confidence, sampled));
+          if (learned && head_features.size() == confidences.size()) {
+            const auto& h = head_features.back();
+            accepts.push_back(DraftPolicy::LearnedAcceptance(
+                confidence, h[0], h[1], h[2], accepts.size(), sampled));
+          } else {
+            accepts.push_back(policy.Acceptance(confidence, sampled));
+          }
           return policy.Continue(accepts, want);
         };
         const Decoder::DraftMore* more_ptr = draft_policy_ ? &more : nullptr;
@@ -669,17 +746,20 @@ public:
               sampling::NextRandom(work.mutable_rng_state());
           sampling::SamplerState draft = work.WithoutConstraint();
           draft.Accept(anchor.token);
-          const Decoder::DraftPicker pick =
-              [&](const std::int32_t* ids, const float* logits,
-                  std::size_t count, float* confidence) {
-                sampled_drafts.push_back(SampleMtpProposal(
-                    SortMtpCandidates(ids, logits, count, draft_candidates_),
-                    draft, &draft_rng));
-                const MtpProposal& q = sampled_drafts.back();
-                draft.Accept(q.token);
-                *confidence = q.probability;
-                return static_cast<std::int32_t>(q.token);
-              };
+          const Decoder::DraftPicker pick = [&](const std::int32_t* ids,
+                                                const float* logits,
+                                                std::size_t count,
+                                                float* confidence) {
+            const MtpCandidates c =
+                SortMtpCandidates(ids, logits, count, draft_candidates_);
+            if (features)
+              head_features.push_back(SoftmaxFeatures(c.values.data(), c.size));
+            sampled_drafts.push_back(SampleMtpProposal(c, draft, &draft_rng));
+            const MtpProposal& q = sampled_drafts.back();
+            draft.Accept(q.token);
+            *confidence = q.probability;
+            return static_cast<std::int32_t>(q.token);
+          };
           drafted = session.DraftMtp(static_cast<std::int32_t>(anchor.token),
                                      want, &proposals, &error, &pick, more_ptr);
           sampled_drafts.resize(proposals.size());
@@ -695,6 +775,9 @@ public:
                   std::size_t count, float* confidence) {
                 const MtpCandidates c =
                     SortMtpCandidates(ids, logits, count, draft_candidates_);
+                if (features)
+                  head_features.push_back(
+                      SoftmaxFeatures(c.values.data(), c.size));
                 sampling::TokenId token = 0;
                 try {
                   token = PickMtpDraft(c, draft, confidence);
@@ -707,6 +790,19 @@ public:
                 draft.Accept(token);
                 return static_cast<std::int32_t>(token);
               };
+          drafted = session.DraftMtp(static_cast<std::int32_t>(anchor.token),
+                                     want, &proposals, &error, &pick, more_ptr);
+        } else if (features) {
+          const Decoder::DraftPicker pick = [&](const std::int32_t* ids,
+                                                const float* logits,
+                                                std::size_t count,
+                                                float* confidence) {
+            const MtpCandidates c =
+                SortMtpCandidates(ids, logits, count, draft_candidates_);
+            head_features.push_back(SoftmaxFeatures(c.values.data(), c.size));
+            *confidence = head_features.back()[0];
+            return static_cast<std::int32_t>(c.ids[0]);
+          };
           drafted = session.DraftMtp(static_cast<std::int32_t>(anchor.token),
                                      want, &proposals, &error, &pick, more_ptr);
         } else {
@@ -819,6 +915,20 @@ public:
     ObserveVerifyCost(policy, verify_tokens.size(), MsSince(verify_start));
     if (copy.length == 0 && !confidences.empty()) {
       policy.ObserveOutcome(confidences, kept - 1, rejected, sampled);
+    }
+    if (atrace && copy.length == 0) {
+      const std::size_t seen = std::min<std::size_t>(
+          kept - 1 + (rejected ? 1 : 0),
+          std::min(confidences.size(), head_features.size()));
+      for (std::size_t i = 0; i < seen; ++i) {
+        const auto& h = head_features[i];
+        std::fprintf(stderr,
+                     "glm53 accept %llu %d %zu %.5f %.5f %.5f %.4f %.5f %.4f "
+                     "%d\n",
+                     static_cast<unsigned long long>(trace_cycle),
+                     sampled ? 1 : 0, i, confidences[i], h[0], h[1], h[2],
+                     main_features[0], main_features[2], i < kept - 1 ? 1 : 0);
+      }
     }
     glm.set_position(session.position());
     if (copy.length != 0) {

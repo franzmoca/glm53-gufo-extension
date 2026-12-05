@@ -136,6 +136,20 @@ int main() {
     Check(policy.Acceptance(0.95F, true) > 0.9,
           "sampled and argmax drafts calibrate apart");
   }
+  // The learned acceptance model (E49): a probability that rises with the
+  // head's confidence and falls with depth.
+  {
+    using glm::DraftPolicy;
+    const double sure =
+        DraftPolicy::LearnedAcceptance(0.95F, 0.95F, 0.02F, 0.3F, 0, false);
+    const double unsure =
+        DraftPolicy::LearnedAcceptance(0.3F, 0.3F, 0.25F, 2.5F, 0, false);
+    const double deep =
+        DraftPolicy::LearnedAcceptance(0.95F, 0.95F, 0.02F, 0.3F, 3, false);
+    Check(sure > 0.85 && sure < 1.0, "confident drafts are likely accepted");
+    Check(unsure > 0.0 && unsure < 0.5, "unsure drafts are likely rejected");
+    Check(deep < sure, "deeper drafts are accepted less");
+  }
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);
     return 1;

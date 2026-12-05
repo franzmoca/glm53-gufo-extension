@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -41,6 +42,33 @@ public:
   [[nodiscard]] double Acceptance(float confidence, bool sampled) const {
     const Bin& b = bins_[sampled ? 1 : 0][BinOf(confidence)];
     return b.accepted / b.weight;
+  }
+
+  /// Acceptance from a logistic model of the draft's features (E49), fitted
+  /// offline on served Bartowski IQ3_XXS traces (`GLM53_ACCEPT_TRACE`) of a corpus
+  /// disjoint from the evaluation one: the drawn token's confidence, the
+  /// head's top two probabilities and entropy over its candidates, and the
+  /// draft's depth in the cycle. Unlike the confidence bins it sees depth
+  /// (deeper drafts of equal confidence are accepted less) and, for sampled
+  /// drafts, the head's own certainty rather than q of the draw.
+  [[nodiscard]] static double LearnedAcceptance(float confidence, float p1,
+                                                float p2, float entropy,
+                                                std::size_t depth,
+                                                bool sampled) {
+    static constexpr std::array<std::array<double, 6>, 2> kWeights = {{
+        {0.156, 0.435, 0.435, 0.220, -0.151, -1.080},
+        {0.160, 0.069, 1.029, 0.514, 0.295, -1.188},
+    }};
+    const auto logit = [](double p) {
+      p = std::clamp(p, 1e-4, 1.0 - 1e-4);
+      return std::log(p / (1.0 - p));
+    };
+    const auto& w = kWeights[sampled ? 1 : 0];
+    const double z =
+        w[0] + w[1] * logit(confidence) + w[2] * logit(p1) +
+        w[3] * logit(static_cast<double>(p2) + 1e-4) + w[4] * entropy +
+        w[5] * static_cast<double>(std::min<std::size_t>(depth, 4)) / 4.0;
+    return 1.0 / (1.0 + std::exp(-z));
   }
 
   /// Called after drafting `accept.size()` tokens whose calibrated

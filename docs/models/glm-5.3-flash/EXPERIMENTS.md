@@ -1597,3 +1597,44 @@ AR `gufo bench -p 512 -n 128`, ABBA: 14.905/14.913 vs 14.934/14.954 tok/s
 (+0.24%). Kept. The other ~1,170 launches a token run between the expert
 store's per-layer host syncs, where no HIP graph is captured; capturing the
 segments between syncs is the remaining lever (backlog).
+
+## E49 — Learned acceptance model for the draft width policy
+
+Backlog item "Learned acceptance head" (ds41 E11). GLM's MTP head ships no
+acceptance head, so the model is fitted here. `GLM53_ACCEPT_TRACE=1` logs,
+for each verified draft, its confidence (E39's policy feature), the head's
+top two probabilities and entropy over its candidates, its depth in the
+cycle, the target's top probability and entropy at the anchor, and whether
+it was accepted. Served Bartowski IQ3_XXS traces, E39 defaults: the 18-case corpus of
+E42 (6,963 drafts) to fit, the 9-case evaluation corpus (3,021) to test.
+Logistic regression (`DraftPolicy::LearnedAcceptance`) on confidence, top
+two probabilities, entropy and depth; the anchor's features and a running
+acceptance average added nothing on the test set and are not used.
+
+| Test set | AUC, confidence | AUC, E39 bins | AUC, model | Log loss, bins | Log loss, model |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Greedy (1,473 drafts) | 0.882 | 0.833 | 0.889 | 0.359 | 0.319 |
+| Sampled (1,548 drafts) | 0.817 | 0.779 | 0.874 | 0.393 | 0.333 |
+
+Depth is what the bins miss: greedy drafts of confidence 0.6-0.8 are
+accepted 62% at depth 0, 52% at 1, 49% at 2 and 36% beyond; sampled drafts
+of q 0.2-0.4 48%, 33%, 10%. For sampled drafts the head's own top
+probability predicts better than q of the draw.
+
+Served, E43 defaults against the model for both modes (`GLM53_ACCEPT_MODEL`),
+ABBA:
+
+| Arm | Greedy | Sampled |
+| --- | ---: | ---: |
+| A bins | 23.11, 23.30 | 22.53, 22.30 |
+| B model | 23.50, 23.46 | 22.19, 22.19 |
+
+Greedy +1.2% (both B runs above both A runs; replies identical to AR,
+1,463 drafts verified against 1,572 for 1,146 vs 1,160 accepted: fewer
+wasted rows). Sampled -1.0%, the same as ds41 E11; its replies change with
+the widths, and on the one case whose reply is the same in both (JSON) B
+is slower (26.46/26.94 vs 27.33/27.34). The model is the default for
+deterministic requests (greedy requests now draft through the candidate
+picker, which yields the argmax), sampled requests keep the bins;
+`GLM53_ACCEPT_MODEL=0` turns it off, `=all` applies it to sampled
+requests too. `tests/mtp_sampling_test.cpp` checks the model's direction.
