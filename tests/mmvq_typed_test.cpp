@@ -40,6 +40,7 @@ const TypeCase kTypes[] = {
     {"Q6_K", 14, 210, 256, gufo::quant::DequantizeQ6_K, 208, -1},
     {"IQ2_XS", 17, 74, 256, gufo::quant::DequantizeIQ2_XS, 0, -1},
     {"IQ3_XXS", 18, 98, 256, gufo::quant::DequantizeIQ3_XXS, 0, -1},
+    {"IQ3_S", 21, 110, 256, gufo::quant::DequantizeIQ3_S, 0, -1},
     {"IQ4_XS", 23, 136, 256, gufo::quant::DequantizeIQ4_XS, 0, -1},
 };
 

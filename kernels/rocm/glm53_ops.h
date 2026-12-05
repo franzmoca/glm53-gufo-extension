@@ -24,11 +24,17 @@ int glm53_rmsnorm(const float* x, const float* w, float* out, uint32_t dim,
 int glm53_layernorm(const float* x, const float* w, const float* b, float* out,
                     uint32_t dim, uint32_t rows, float eps, hipStream_t stream);
 
-// out [n][M] = x [n][K] W[M, K]^T for F32 (type 0) or Q8_0 (type 8) weights
-// with K a multiple of 32: the small projections mmvq/MMQ do not take.
+// out [n][M] = x [n][K] W[M, K]^T for F32 (type 0), Q8_0 (type 8), or BF16
+// (type 30) weights: the small projections mmvq/MMQ do not take.
 // n > 1 takes a tiled kernel (a different summation order than n == 1).
 int glm53_matvec_small(int type, const void* W, const float* x, float* out,
                        uint32_t M, uint32_t K, uint32_t n, hipStream_t stream);
+
+// Grouped BF16 matvec/GEMM: `groups` independent [M, K] BF16 weights over
+// x [n][groups][K] -> out [n][groups][M].
+int glm53_matvec_grouped_bf16(const void* W, const float* x, float* out,
+                              uint32_t M, uint32_t K, uint32_t n,
+                              uint32_t groups, hipStream_t stream);
 
 // Fused hc_pre + RMSNorm (and optional FP16 copy x_half when non-null):
 // computes cur = sum_s pre[s] * h[s], then xn = rmsnorm(cur, norm_w, eps),

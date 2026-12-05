@@ -1272,3 +1272,40 @@ Verification:
 - Measured session + scratch delta on resident `UD-Q2_K_XL` (MTP, 32K ctx):
   **-363 MiB** vs E35 (**-1,724 MiB / -1.68 GiB** combined E35 + E36 at 32K
   context; up to **~8.2 GiB** at 256K context).
+
+## E37 — Bartowski IQ3_XXS fine-tune support (BF16 grouped, IQ3_S, Q4_0, mixed gate/up)
+
+Enabled full AR and MTP serving for GLM-5.3-Flash finetune GGUFs with mixed
+quant layouts (verified on `Bartowski IQ3_XXS`, 129.3 GiB):
+
+1. **BF16 grouped matvec & GEMM (`kernels/rocm/glm53_ops.{h,hip.cpp}`,
+   `runtime/glm53_decode.cpp`)**:
+   - Generalized `MatvecBF16BatchKernel<kN>` and `GemmBF16TiledKernel` across
+     `groups` (`glm53_matvec_grouped_bf16`) and routed `kTypeBF16` in
+     `Decoder::Grouped` for BF16 `attn_k_b` / `attn_v_b` MLA projections.
+2. **Native `IQ3_S` (`type 21`) & `Q4_0` (`type 2`) expert kernels
+   (`kernels/rocm/glm53_expert_gemv.hip.cpp`,
+   `kernels/rocm/glm53_routed_f16.{h,hip.cpp}`, `kernels/rocm/mmq/glm53_mmq.hip.cpp`,
+   `extension.cmake`, `tests/expert_gemv_test.cpp`, `tests/mmvq_typed_test.cpp`)**:
+   - Added `Format<21>` (`IQ3_S`, 110 B/block, `iq3s_grid[512]`) to both
+     `glm53_gemv_experts` and `glm53_routed_f16`, and `Format<2>` (`Q4_0`,
+     144 B per 256-element tile) to `glm53_gemv_experts` for streamed MTP
+     `blk.45` routed experts.
+   - Instantiated `Q4_0` and `IQ3_S` in `gufo_glm53flash_mmq`.
+   - Verified `IQ3_S` in `glm53flash.expert_gemv` and `glm53flash.mmvq_typed`
+     against CPU `DequantizeIQ3_S` (`routed f16 pair` `1.24e-3`, `single`
+     `3.48e-4`).
+3. **Mixed gate/up expert quant types (`runtime/glm53_decode.cpp`)**:
+   - Added unfused gate + up + `glm53_swiglu` paths in both `RoutedF16` and
+     `ExpertGemv` when `ffn_gate_exps.type != ffn_up_exps.type` (e.g.
+     `IQ3_XXS` gate + `IQ4_XS` up in `blk.3..10`), keeping `combine_w =
+     weights_`.
+
+Verification (`Bartowski IQ3_XXS`, `--stream-experts` + 59.93 GiB
+`.expert-tails`, 32K ctx, `accelerator-performance`):
+- All 5 `glm53flash.*` unit tests pass; `git clang-format` clean.
+- 64-token greedy MTP output is bit-identical to AR.
+- Expert cache caches ~10,660–10,812 experts (~103.5–104.8 GiB, ~87% hit rate)
+  in ~21 s; `gufo bench -p 2048 -n 128 -d 0`:
+  - AR: `pp2048` **439.1 tok/s**, `tg128` **13.85 tok/s**
+  - MTP: `pp2048` **416.8 tok/s**, `tg128` **41.74 tok/s** (3.01× over AR)

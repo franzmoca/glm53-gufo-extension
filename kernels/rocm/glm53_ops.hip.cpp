@@ -2057,14 +2057,19 @@ template<int kN>
 __global__ void MatvecBF16BatchKernel(const uint16_t* __restrict__ w,
                                       const float* __restrict__ x,
                                       float* __restrict__ out, uint32_t m,
-                                      uint32_t k, uint32_t n) {
+                                      uint32_t k, uint32_t n, uint32_t groups) {
   __shared__ float red[32];
   const uint32_t r = blockIdx.x;
-  if (r >= m)
+  const uint32_t g = blockIdx.y;
+  if (r >= m || g >= groups)
     return;
   const uint32_t k4 = k >> 2;
+  const size_t x_stride = static_cast<size_t>(groups) * static_cast<size_t>(k);
+  const size_t y_stride = static_cast<size_t>(groups) * static_cast<size_t>(m);
   const uint2* wr = reinterpret_cast<const uint2*>(
-      w + static_cast<size_t>(r) * static_cast<size_t>(k));
+      w + (static_cast<size_t>(g) * m + r) * static_cast<size_t>(k));
+  const float* xg = x + static_cast<size_t>(g) * static_cast<size_t>(k);
+  float* yg = out + static_cast<size_t>(g) * static_cast<size_t>(m);
   float acc[kN] = {};
   for (uint32_t c = threadIdx.x; c < k4; c += blockDim.x) {
     const float4 wv = UnpackBF16x4(wr[c]);
@@ -2072,8 +2077,8 @@ __global__ void MatvecBF16BatchKernel(const uint16_t* __restrict__ w,
     for (int t = 0; t < kN; ++t) {
       if (t >= static_cast<int>(n))
         break;
-      const float4 xv =
-          reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * k)[c];
+      const float4 xv = reinterpret_cast<const float4*>(
+          xg + static_cast<size_t>(t) * x_stride)[c];
       acc[t] = fmaf(wv.x, xv.x, acc[t]);
       acc[t] = fmaf(wv.y, xv.y, acc[t]);
       acc[t] = fmaf(wv.z, xv.z, acc[t]);
@@ -2086,7 +2091,7 @@ __global__ void MatvecBF16BatchKernel(const uint16_t* __restrict__ w,
       break;
     const float sum = BlockSum(acc[t], red);
     if (threadIdx.x == 0)
-      out[static_cast<size_t>(t) * m + r] = sum;
+      yg[static_cast<size_t>(t) * y_stride + r] = sum;
     __syncthreads();
   }
 }
@@ -2096,7 +2101,7 @@ __global__ void MatvecBF16BatchKernel(const uint16_t* __restrict__ w,
 __global__ void __launch_bounds__(256)
     GemmBF16TiledKernel(const uint16_t* __restrict__ w,
                         const float* __restrict__ x, float* __restrict__ out,
-                        uint32_t m, uint32_t k, uint32_t n) {
+                        uint32_t m, uint32_t k, uint32_t n, uint32_t groups) {
   constexpr int kBM = 64;
   constexpr int kBN = 64;
   constexpr int kBK = 16;
@@ -2110,13 +2115,19 @@ __global__ void __launch_bounds__(256)
   const int tx = tid & 15;
   const uint32_t r0 = blockIdx.x * kBM;
   const uint32_t t0 = blockIdx.y * kBN;
+  const uint32_t g = blockIdx.z;
+  const size_t x_stride = static_cast<size_t>(groups) * static_cast<size_t>(k);
+  const size_t y_stride = static_cast<size_t>(groups) * static_cast<size_t>(m);
+  const uint16_t* wg = w + static_cast<size_t>(g) * m * k;
+  const float* xg = x + static_cast<size_t>(g) * k;
+  float* yg = out + static_cast<size_t>(g) * m;
   const int lr = tid >> 2;
   const int lc = (tid & 3) << 2;
 
   auto load_tile = [&](int buf, uint32_t k0) {
     const uint32_t gr = r0 + lr;
     const float4 va = gr < m ? UnpackBF16x4(*reinterpret_cast<const uint2*>(
-                                   w + static_cast<size_t>(gr) * k + k0 + lc))
+                                   wg + static_cast<size_t>(gr) * k + k0 + lc))
                              : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
     sA[buf][lc + 0][lr] = va.x;
     sA[buf][lc + 1][lr] = va.y;
@@ -2124,9 +2135,10 @@ __global__ void __launch_bounds__(256)
     sA[buf][lc + 3][lr] = va.w;
 
     const uint32_t gt = t0 + lr;
-    const float4 vb = gt < n ? *reinterpret_cast<const float4*>(
-                                   x + static_cast<size_t>(gt) * k + k0 + lc)
-                             : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    const float4 vb =
+        gt < n ? *reinterpret_cast<const float4*>(
+                     xg + static_cast<size_t>(gt) * x_stride + k0 + lc)
+               : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
     sB[buf][lc + 0][lr] = vb.x;
     sB[buf][lc + 1][lr] = vb.y;
     sB[buf][lc + 2][lr] = vb.z;
@@ -2178,7 +2190,7 @@ __global__ void __launch_bounds__(256)
       for (int i = 0; i < 4; ++i) {
         const uint32_t gr = r0 + ty * 4 + i;
         if (gr < m)
-          out[static_cast<size_t>(gt) * m + gr] = acc[i][j];
+          yg[static_cast<size_t>(gt) * y_stride + gr] = acc[i][j];
       }
     }
   }
@@ -2307,6 +2319,42 @@ __global__ void __launch_bounds__(256)
   }
 }
 
+int glm53_matvec_grouped_bf16(const void* W, const float* x, float* out,
+                              uint32_t M, uint32_t K, uint32_t n,
+                              uint32_t groups, hipStream_t stream) {
+  if (n == 0 || groups == 0 || M == 0)
+    return 0;
+  const auto* wb = static_cast<const uint16_t*>(W);
+  if (n <= 16 && K % 4 == 0) {
+    const dim3 grid(M, groups);
+    if (n == 1)
+      MatvecBF16BatchKernel<1>
+          <<<grid, kBlock, 0, stream>>>(wb, x, out, M, K, 1, groups);
+    else if (n == 2)
+      MatvecBF16BatchKernel<2>
+          <<<grid, kBlock, 0, stream>>>(wb, x, out, M, K, 2, groups);
+    else if (n == 3)
+      MatvecBF16BatchKernel<3>
+          <<<grid, kBlock, 0, stream>>>(wb, x, out, M, K, 3, groups);
+    else if (n == 4)
+      MatvecBF16BatchKernel<4>
+          <<<grid, kBlock, 0, stream>>>(wb, x, out, M, K, 4, groups);
+    else if (n <= 8)
+      MatvecBF16BatchKernel<8>
+          <<<grid, kBlock, 0, stream>>>(wb, x, out, M, K, n, groups);
+    else
+      MatvecBF16BatchKernel<16>
+          <<<grid, kBlock, 0, stream>>>(wb, x, out, M, K, n, groups);
+    return LaunchStatus();
+  }
+  if (n > 16 && K % 16 == 0) {
+    const dim3 grid((M + 63U) / 64U, (n + 63U) / 64U, groups);
+    GemmBF16TiledKernel<<<grid, 256, 0, stream>>>(wb, x, out, M, K, n, groups);
+    return LaunchStatus();
+  }
+  return 1;
+}
+
 int glm53_matvec_small(int type, const void* W, const float* x, float* out,
                        uint32_t M, uint32_t K, uint32_t n, hipStream_t stream) {
   const int wave = WaveSize();
@@ -2314,27 +2362,8 @@ int glm53_matvec_small(int type, const void* W, const float* x, float* out,
   const unsigned row_blocks = (M + rows_per_block - 1) / rows_per_block;
   if (n == 0)
     return 0;
-  if (type == 30 && n <= 16 && K % 4 == 0) {
-    const auto* wb = static_cast<const uint16_t*>(W);
-    if (n == 1)
-      MatvecBF16BatchKernel<1><<<M, kBlock, 0, stream>>>(wb, x, out, M, K, 1);
-    else if (n == 2)
-      MatvecBF16BatchKernel<2><<<M, kBlock, 0, stream>>>(wb, x, out, M, K, 2);
-    else if (n == 3)
-      MatvecBF16BatchKernel<3><<<M, kBlock, 0, stream>>>(wb, x, out, M, K, 3);
-    else if (n == 4)
-      MatvecBF16BatchKernel<4><<<M, kBlock, 0, stream>>>(wb, x, out, M, K, 4);
-    else if (n <= 8)
-      MatvecBF16BatchKernel<8><<<M, kBlock, 0, stream>>>(wb, x, out, M, K, n);
-    else
-      MatvecBF16BatchKernel<16><<<M, kBlock, 0, stream>>>(wb, x, out, M, K, n);
-    return LaunchStatus();
-  }
-  if (type == 30 && n > 16 && K % 16 == 0) {
-    const dim3 grid((M + 63U) / 64U, (n + 63U) / 64U);
-    GemmBF16TiledKernel<<<grid, 256, 0, stream>>>(
-        static_cast<const uint16_t*>(W), x, out, M, K, n);
-    return LaunchStatus();
+  if (type == 30) {
+    return glm53_matvec_grouped_bf16(W, x, out, M, K, n, 1, stream);
   }
   if (type == 0 && n <= 16 && K >= 1024 && K % 4 == 0) {
     const auto* wf = static_cast<const float*>(W);

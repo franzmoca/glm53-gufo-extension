@@ -362,6 +362,64 @@ struct Format<18> {
   }
 };
 
+/* IQ3_S (110 bytes): d, qs[64], qh[8], signs[32], scales[4]. Each 32-element
+ * sub-block ib uses 8 qs bytes, 1 qh byte (high bit of each 9-bit iq3s_grid
+ * index), 4 raw sign bytes, and a 4-bit scale (1 + 2 * sc). */
+template<>
+struct Format<21> {
+  static constexpr int kBytes = 110, kWords = 28;
+  static constexpr bool kAligned = false;
+  static constexpr bool kShareActivations = true;
+  struct Tables {
+    uint2 grid[512];
+    uint2 signs[256];
+  };
+  static __device__ void fill(Tables& t, int tid) {
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+      const int idx = tid + pass * 256;
+      const uint32_t g = iq3s_grid[idx];
+      t.grid[idx] = make_uint2(pack_half2(static_cast<float>(g & 0xffu),
+                                          static_cast<float>((g >> 8) & 0xffu)),
+                               pack_half2(static_cast<float>((g >> 16) & 0xffu),
+                                          static_cast<float>(g >> 24)));
+    }
+    uint32_t w[2] = {0, 0};
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+      w[j / 4] |= ((uint32_t)(tid >> j) & 1u) << (8 * (j % 4) + 7);
+    t.signs[tid] = make_uint2(w[0], w[1]);
+  }
+  struct Sub {
+    uint32_t q[2], signs, qh;
+    uint32_t scale;  // half2 (s, s)
+  };
+  static __device__ __forceinline__ Sub sub(const Raw<kWords>& b, int ib) {
+    const uint32_t qh = (b.w[(66 + ib) / 4] >> (8 * ((66 + ib) % 4))) & 0xffu;
+    const uint32_t signs =
+        __builtin_amdgcn_alignbyte(b.w[19 + ib], b.w[18 + ib], 2);
+    const uint32_t sc_byte =
+        (b.w[(106 + ib / 2) / 4] >> (8 * ((106 + ib / 2) % 4))) & 0xffu;
+    const uint32_t sc = (sc_byte >> (4 * (ib & 1))) & 0x0fu;
+    const float scale = half_bits(b.w[0]) * static_cast<float>(1u + 2u * sc);
+    return {{__builtin_amdgcn_alignbyte(b.w[2 * ib + 1], b.w[2 * ib], 2),
+             __builtin_amdgcn_alignbyte(b.w[2 * ib + 2], b.w[2 * ib + 1], 2)},
+            signs,
+            qh,
+            pack_half2(scale, scale)};
+  }
+  static __device__ __forceinline__ void decode(const Sub& s, int l,
+                                                const Tables& t,
+                                                uint32_t* out) {
+    const uint32_t q = s.q[l / 2] >> (16 * (l % 2));
+    const uint32_t lo = (q & 0xffu) | ((s.qh << (8 - 2 * l)) & 0x100u);
+    const uint32_t hi = ((q >> 8) & 0xffu) | ((s.qh << (7 - 2 * l)) & 0x100u);
+    const uint2 g0 = t.grid[lo], g1 = t.grid[hi];
+    Format<16>::apply(make_uint4(g0.x, g0.y, g1.x, g1.y),
+                      t.signs[(s.signs >> (8 * l)) & 0xffu], s.scale, out);
+  }
+};
+
 /* Q2_K (84 bytes, word aligned): scales[16], qs[64], d, dmin. Sub-block ib
  * (half ib / 4 of the block, bit pair ib % 4 of its 32 code bytes) has two
  * 16-value scale bytes: weight = d (sc & 15) q - dmin (sc >> 4). Group l
@@ -839,6 +897,10 @@ extern "C" int glm53_routed_f16(int type, const void* w, const void* w_up, uint6
   case 18:
     launch_routed<18>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds, tiles, n_tiles, route_w, limit, y, y_half,
                       m, k, stream);
+    break;
+  case 21:
+    launch_routed<21>(a, b, ta, tb, expert_bytes, x, x_div, rows, bounds, tiles,
+                      n_tiles, route_w, limit, y, y_half, m, k, stream);
     break;
   /* Down projections only (Q2_K and IQ4_XS). */
   case 10:

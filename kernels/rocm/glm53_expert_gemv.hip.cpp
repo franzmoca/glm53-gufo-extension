@@ -609,6 +609,153 @@ struct Format<18> {
   }
 };
 
+/* IQ3_S (110 bytes): d, qs[64], qh[8], signs[32], scales[4]. Each 32-element
+ * sub-block t uses 8 bytes of qs, 1 byte of qh (high bit of each 9-bit
+ * iq3s_grid index), 4 bytes of raw signs, and a 4-bit scale (1 + 2 * sc). */
+template<>
+struct Format<21> {
+  static constexpr int kBlockBytes = 110;
+  static constexpr bool kIq1Grid = false;
+  static constexpr int kIq2Words = 512;
+  static constexpr bool kXReg = true;
+  struct Raw {
+    uint32_t d, q0, q1, signs, qh, sc;
+  };
+  static __device__ __forceinline__ Raw Load(const uint8_t* b, int t) {
+    Raw r{};
+    __builtin_memcpy(&r.d, b, 2);
+    uint64_t v;
+    __builtin_memcpy(&v, b + 2 + 8 * t, 8);
+    r.q0 = static_cast<uint32_t>(v);
+    r.q1 = static_cast<uint32_t>(v >> 32);
+    r.qh = b[66 + t];
+    __builtin_memcpy(&r.signs, b + 74 + 4 * t, 4);
+    r.sc = (b[106 + (t >> 1)] >> (4 * (t & 1))) & 0x0Fu;
+    return r;
+  }
+  struct Decoded {
+    float w[32];
+  };
+  static __device__ __forceinline__ Decoded Decode(const Raw& a, int,
+                                                   const uint32_t*,
+                                                   const Iq2Tab& tab) {
+    Decoded r;
+    const float scale = HalfBits(a.d) * static_cast<float>(1u + 2u * a.sc);
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+      const uint32_t q = l < 2 ? a.q0 : a.q1;
+      const uint32_t lo =
+          ((q >> (16 * (l & 1))) & 0xFFu) | ((a.qh << (8 - 2 * l)) & 0x100u);
+      const uint32_t hi = ((q >> (16 * (l & 1) + 8)) & 0xFFu) |
+                          ((a.qh << (7 - 2 * l)) & 0x100u);
+      Iq2Group(tab.words[lo], tab.words[hi], (a.signs >> (8 * l)) & 0xFFu,
+               scale, r.w + 8 * l);
+    }
+    return r;
+  }
+  static __device__ __forceinline__ float AccDecoded(float acc,
+                                                     const Decoded& r, int,
+                                                     const float* x) {
+    return acc + Accumulate<32>(0.0f, r.w, x);
+  }
+  template<bool kReg>
+  static __device__ __forceinline__ float AccT(float acc, const Raw& a, int,
+                                               const float* x,
+                                               const float (&xr)[32],
+                                               const uint32_t* g,
+                                               const Iq2Tab& tab) {
+    const Decoded r = Decode(a, 0, g, tab);
+    if constexpr (kReg)
+      return acc + AccumulateR(0.0f, r.w, xr);
+    return acc + Accumulate<32>(0.0f, r.w, x);
+  }
+  static __device__ __forceinline__ float Acc(float acc, const Raw& a, int t,
+                                              const float* x, const uint32_t* g,
+                                              const Iq2Tab& tab) {
+    float xr[32] = {};
+    return AccT<false>(acc, a, t, x, xr, g, tab);
+  }
+  static __device__ __forceinline__ float AccR(float acc, const Raw& a, int t,
+                                               const float (&xr)[32],
+                                               const uint32_t* g,
+                                               const Iq2Tab& tab) {
+    return AccT<true>(acc, a, t, nullptr, xr, g, tab);
+  }
+};
+
+/* Q4_0 (18 bytes per 32 elements = 144 bytes per 256-element tile): each
+ * 32-element sub-block t holds its own FP16 scale d and 16 nibble bytes (low
+ * nibbles -> elements 0..15, high nibbles -> elements 16..31, bias -8). */
+template<>
+struct Format<2> {
+  static constexpr int kBlockBytes = 144;
+  static constexpr bool kIq1Grid = false;
+  static constexpr int kIq2Words = 0;
+  static constexpr bool kXReg = true;
+  struct Raw {
+    uint32_t d, q0, q1, q2, q3;
+  };
+  static __device__ __forceinline__ Raw Load(const uint8_t* b, int t) {
+    const uint8_t* blk = b + 18 * t;
+    Raw r{};
+    __builtin_memcpy(&r.d, blk, 2);
+    __builtin_memcpy(&r.q0, blk + 2, 4);
+    __builtin_memcpy(&r.q1, blk + 6, 4);
+    __builtin_memcpy(&r.q2, blk + 10, 4);
+    __builtin_memcpy(&r.q3, blk + 14, 4);
+    return r;
+  }
+  struct Decoded {
+    float w[32];
+  };
+  static __device__ __forceinline__ Decoded Decode(const Raw& a, int,
+                                                   const uint32_t*,
+                                                   const Iq2Tab&) {
+    Decoded r;
+    const float d = HalfBits(a.d);
+    const uint32_t qs[4] = {a.q0, a.q1, a.q2, a.q3};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t v = qs[i];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const uint32_t byte = (v >> (8 * j)) & 0xFFu;
+        r.w[4 * i + j] = (static_cast<float>(byte & 0x0Fu) - 8.0f) * d;
+        r.w[16 + 4 * i + j] = (static_cast<float>(byte >> 4) - 8.0f) * d;
+      }
+    }
+    return r;
+  }
+  static __device__ __forceinline__ float AccDecoded(float acc,
+                                                     const Decoded& r, int,
+                                                     const float* x) {
+    return acc + Accumulate<32>(0.0f, r.w, x);
+  }
+  template<bool kReg>
+  static __device__ __forceinline__ float AccT(float acc, const Raw& a, int,
+                                               const float* x,
+                                               const float (&xr)[32],
+                                               const uint32_t* g,
+                                               const Iq2Tab& tab) {
+    const Decoded r = Decode(a, 0, g, tab);
+    if constexpr (kReg)
+      return acc + AccumulateR(0.0f, r.w, xr);
+    return acc + Accumulate<32>(0.0f, r.w, x);
+  }
+  static __device__ __forceinline__ float Acc(float acc, const Raw& a, int t,
+                                              const float* x, const uint32_t* g,
+                                              const Iq2Tab& tab) {
+    float xr[32] = {};
+    return AccT<false>(acc, a, t, x, xr, g, tab);
+  }
+  static __device__ __forceinline__ float AccR(float acc, const Raw& a, int t,
+                                               const float (&xr)[32],
+                                               const uint32_t* g,
+                                               const Iq2Tab& tab) {
+    return AccT<true>(acc, a, t, nullptr, xr, g, tab);
+  }
+};
+
 /* Q4_K (144 bytes, 16-byte aligned blocks): the dense GEMV's task split
  * (DecodeQ45K/DotQ45K), one header and one 16-byte payload load per task.
  * The task's 32 values live in two 16-value slices 32 apart, so the fused
@@ -938,6 +1085,9 @@ template <int kType>
 __device__ __forceinline__ void StageIq2(uint32_t* words, uint8_t* signs) {
   if constexpr (kType == 18) {
     for (uint32_t i = threadIdx.x; i < 256; i += blockDim.x) words[i] = iq3xxs_grid[i];
+  } else if constexpr (kType == 21) {
+    for (uint32_t i = threadIdx.x; i < 512; i += blockDim.x)
+      words[i] = iq3s_grid[i];
   } else {
     for (uint32_t i = threadIdx.x; i < Format<kType>::kIq2Words / 2; i += blockDim.x) {
       const uint64_t g = Iq2GridTable<kType>()[i];
@@ -1678,41 +1828,60 @@ int dispatch(int type, const void* w, const void* w_up, const void* const* w_tab
   if (!ids || slots == 0 || slots_per_x == 0 || m == 0 || k % 256 != 0) return 1;
   /* Blocks loaded ahead: 2 measured best for every format but IQ1_M. */
   switch (type) {
-  case 10:
-    return launch<10, 1>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
-                         slots_per_x, y, m, k, zero_dropped, stream);
-  case 11:
-    return launch<11, 1>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
-                         slots_per_x, y, m, k, zero_dropped, stream);
-  case 12:
-    return launch<12, 1>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
-                         slots_per_x, y, m, k, zero_dropped, stream);
-  case 19:
-    return launch<19, 2>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
-                         slots_per_x, y, m, k, zero_dropped, stream);
-  case 29:
-    return launch<29, 1>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
-                         slots_per_x, y, m, k, zero_dropped, stream);
-  case 16:
-    return launch<16, 2>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
-                         slots_per_x, y, m, k, zero_dropped, stream);
-  case 17:
-    return launch<17, 2>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
-                         slots_per_x, y, m, k, zero_dropped, stream);
-  case 22:
-    return launch<22, 2>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
-                         slots_per_x, y, m, k, zero_dropped, stream);
-  case 18:
-    return launch<18, 2>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
-                         slots_per_x, y, m, k, zero_dropped, stream);
-  case 14:
-    return launch<14, 1>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
-                         slots_per_x, y, m, k, zero_dropped, stream);
-  case 23:
-    return launch<23, 2>(w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, ids, slots, x, x_slot,
-                         slots_per_x, y, m, k, zero_dropped, stream);
-  default:
-    return 1;
+    case 2:
+      return launch<2, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                          expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                          m, k, zero_dropped, stream);
+    case 10:
+      return launch<10, 1>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped, stream);
+    case 11:
+      return launch<11, 1>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped, stream);
+    case 12:
+      return launch<12, 1>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped, stream);
+    case 19:
+      return launch<19, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped, stream);
+    case 29:
+      return launch<29, 1>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped, stream);
+    case 16:
+      return launch<16, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped, stream);
+    case 17:
+      return launch<17, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped, stream);
+    case 22:
+      return launch<22, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped, stream);
+    case 18:
+      return launch<18, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped, stream);
+    case 21:
+      return launch<21, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped, stream);
+    case 14:
+      return launch<14, 1>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped, stream);
+    case 23:
+      return launch<23, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                           m, k, zero_dropped, stream);
+    default:
+      return 1;
   }
 }
 
@@ -1765,59 +1934,72 @@ extern "C" int glm53_gemv_experts_grouped(int type, const void* w, const void* w
   }
   const int32_t min_cols = peel_single ? 2 : 1;
   switch (type) {
-  case 10:
-    return dispatch_group<10, 1>(w, w_up, w_table, w_up_table, route_w, limit,
-                                 expert_bytes, plan, slots, cols, x, x_slot,
-                                 slots_per_x, y, m, k, zero_dropped, min_cols,
-                                 stream);
-  case 11:
-    return dispatch_group<11, 1>(w, w_up, w_table, w_up_table, route_w, limit,
-                                 expert_bytes, plan, slots, cols, x, x_slot,
-                                 slots_per_x, y, m, k, zero_dropped, min_cols,
-                                 stream);
-  case 12:
-    return dispatch_group<12, 1>(w, w_up, w_table, w_up_table, route_w, limit,
-                                 expert_bytes, plan, slots, cols, x, x_slot,
-                                 slots_per_x, y, m, k, zero_dropped, min_cols,
-                                 stream);
-  case 19:
-    return dispatch_group<19, 2, 9>(
-        w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, plan, slots,
-        cols, x, x_slot, slots_per_x, y, m, k, zero_dropped, min_cols, stream);
-  case 29:
-    return dispatch_group<29, 1, 9>(
-        w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, plan, slots,
-        cols, x, x_slot, slots_per_x, y, m, k, zero_dropped, min_cols, stream);
-  case 16:
-    return dispatch_group<16, 2, 9, 1>(
-        w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, plan, slots,
-        cols, x, x_slot, slots_per_x, y, m, k, zero_dropped, min_cols, stream);
-  case 17:
-    return dispatch_group<17, 2>(w, w_up, w_table, w_up_table, route_w, limit,
-                                 expert_bytes, plan, slots, cols, x, x_slot,
-                                 slots_per_x, y, m, k, zero_dropped, min_cols,
-                                 stream);
-  case 22:
-    return dispatch_group<22, 2>(w, w_up, w_table, w_up_table, route_w, limit,
-                                 expert_bytes, plan, slots, cols, x, x_slot,
-                                 slots_per_x, y, m, k, zero_dropped, min_cols,
-                                 stream);
-  case 18:
-    return dispatch_group<18, 2>(w, w_up, w_table, w_up_table, route_w, limit,
-                                 expert_bytes, plan, slots, cols, x, x_slot,
-                                 slots_per_x, y, m, k, zero_dropped, min_cols,
-                                 stream);
-  case 14:
-    return dispatch_group<14, 1>(w, w_up, w_table, w_up_table, route_w, limit,
-                                 expert_bytes, plan, slots, cols, x, x_slot,
-                                 slots_per_x, y, m, k, zero_dropped, min_cols,
-                                 stream);
-  case 23:
-    return dispatch_group<23, 2>(w, w_up, w_table, w_up_table, route_w, limit,
-                                 expert_bytes, plan, slots, cols, x, x_slot,
-                                 slots_per_x, y, m, k, zero_dropped, min_cols,
-                                 stream);
-  default:
-    return 1;
+    case 2:
+      return dispatch_group<2, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                                  expert_bytes, plan, slots, cols, x, x_slot,
+                                  slots_per_x, y, m, k, zero_dropped, min_cols,
+                                  stream);
+    case 10:
+      return dispatch_group<10, 1>(w, w_up, w_table, w_up_table, route_w, limit,
+                                   expert_bytes, plan, slots, cols, x, x_slot,
+                                   slots_per_x, y, m, k, zero_dropped, min_cols,
+                                   stream);
+    case 11:
+      return dispatch_group<11, 1>(w, w_up, w_table, w_up_table, route_w, limit,
+                                   expert_bytes, plan, slots, cols, x, x_slot,
+                                   slots_per_x, y, m, k, zero_dropped, min_cols,
+                                   stream);
+    case 12:
+      return dispatch_group<12, 1>(w, w_up, w_table, w_up_table, route_w, limit,
+                                   expert_bytes, plan, slots, cols, x, x_slot,
+                                   slots_per_x, y, m, k, zero_dropped, min_cols,
+                                   stream);
+    case 19:
+      return dispatch_group<19, 2, 9>(w, w_up, w_table, w_up_table, route_w,
+                                      limit, expert_bytes, plan, slots, cols, x,
+                                      x_slot, slots_per_x, y, m, k,
+                                      zero_dropped, min_cols, stream);
+    case 29:
+      return dispatch_group<29, 1, 9>(w, w_up, w_table, w_up_table, route_w,
+                                      limit, expert_bytes, plan, slots, cols, x,
+                                      x_slot, slots_per_x, y, m, k,
+                                      zero_dropped, min_cols, stream);
+    case 16:
+      return dispatch_group<16, 2, 9, 1>(w, w_up, w_table, w_up_table, route_w,
+                                         limit, expert_bytes, plan, slots, cols,
+                                         x, x_slot, slots_per_x, y, m, k,
+                                         zero_dropped, min_cols, stream);
+    case 17:
+      return dispatch_group<17, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                                   expert_bytes, plan, slots, cols, x, x_slot,
+                                   slots_per_x, y, m, k, zero_dropped, min_cols,
+                                   stream);
+    case 22:
+      return dispatch_group<22, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                                   expert_bytes, plan, slots, cols, x, x_slot,
+                                   slots_per_x, y, m, k, zero_dropped, min_cols,
+                                   stream);
+    case 18:
+      return dispatch_group<18, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                                   expert_bytes, plan, slots, cols, x, x_slot,
+                                   slots_per_x, y, m, k, zero_dropped, min_cols,
+                                   stream);
+    case 21:
+      return dispatch_group<21, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                                   expert_bytes, plan, slots, cols, x, x_slot,
+                                   slots_per_x, y, m, k, zero_dropped, min_cols,
+                                   stream);
+    case 14:
+      return dispatch_group<14, 1>(w, w_up, w_table, w_up_table, route_w, limit,
+                                   expert_bytes, plan, slots, cols, x, x_slot,
+                                   slots_per_x, y, m, k, zero_dropped, min_cols,
+                                   stream);
+    case 23:
+      return dispatch_group<23, 2>(w, w_up, w_table, w_up_table, route_w, limit,
+                                   expert_bytes, plan, slots, cols, x, x_slot,
+                                   slots_per_x, y, m, k, zero_dropped, min_cols,
+                                   stream);
+    default:
+      return 1;
   }
 }

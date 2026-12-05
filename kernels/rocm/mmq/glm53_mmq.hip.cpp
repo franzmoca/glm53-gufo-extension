@@ -1663,21 +1663,22 @@ int glm53_mmq_dense_vec_impl(
 // the type at run time; the template parameter only selects the activation
 // quantization layout, which is the canonical Q8_1 for every type here.
 #define GLM53_MMQ_TYPED_CASES(X) \
-  X(GGML_TYPE_Q8_0)             \
-  X(GGML_TYPE_Q5_K)             \
-  X(GGML_TYPE_Q6_K)             \
-  X(GGML_TYPE_IQ1_S)            \
-  X(GGML_TYPE_IQ1_M)            \
-  X(GGML_TYPE_IQ2_XXS)          \
-  X(GGML_TYPE_IQ2_XS)           \
-  X(GGML_TYPE_IQ2_S)            \
-  X(GGML_TYPE_IQ3_XXS)          \
-  X(GGML_TYPE_IQ3_S)            \
-  X(GGML_TYPE_IQ4_NL)           \
-  X(GGML_TYPE_Q2_K)             \
-  X(GGML_TYPE_Q3_K)             \
-  X(GGML_TYPE_Q4_K)             \
-  X(GGML_TYPE_IQ4_XS)           \
+  X(GGML_TYPE_Q4_0)              \
+  X(GGML_TYPE_Q8_0)              \
+  X(GGML_TYPE_Q5_K)              \
+  X(GGML_TYPE_Q6_K)              \
+  X(GGML_TYPE_IQ1_S)             \
+  X(GGML_TYPE_IQ1_M)             \
+  X(GGML_TYPE_IQ2_XXS)           \
+  X(GGML_TYPE_IQ2_XS)            \
+  X(GGML_TYPE_IQ2_S)             \
+  X(GGML_TYPE_IQ3_XXS)           \
+  X(GGML_TYPE_IQ3_S)             \
+  X(GGML_TYPE_IQ4_NL)            \
+  X(GGML_TYPE_Q2_K)              \
+  X(GGML_TYPE_Q3_K)              \
+  X(GGML_TYPE_Q4_K)              \
+  X(GGML_TYPE_IQ4_XS)            \
   X(GGML_TYPE_MXFP4)
 
 extern "C" int glm53_mmq_dense_vec_typed(int type, const void* W, const float* X,
@@ -1732,18 +1733,20 @@ extern "C" int glm53_mmq_moe_vec_typed(int type, const void* W, const float* X,
 // V4.1 Flash batched GEMMs on the mmq tiles of each weight type. The tiles
 // for types outside the V4 set are instantiated in glm53_mmq_v41_types.hip.cpp.
 #define GLM53_MMQ_BATCH_CASES(X) \
-  X(GGML_TYPE_Q8_0)             \
-  X(GGML_TYPE_Q5_K)             \
-  X(GGML_TYPE_Q6_K)             \
-  X(GGML_TYPE_IQ1_S)            \
-  X(GGML_TYPE_IQ1_M)            \
-  X(GGML_TYPE_IQ2_XXS)          \
-  X(GGML_TYPE_IQ2_XS)           \
-  X(GGML_TYPE_IQ2_S)            \
-  X(GGML_TYPE_Q2_K)             \
-  X(GGML_TYPE_Q3_K)             \
-  X(GGML_TYPE_Q4_K)             \
-  X(GGML_TYPE_IQ3_XXS)          \
+  X(GGML_TYPE_Q4_0)              \
+  X(GGML_TYPE_Q8_0)              \
+  X(GGML_TYPE_Q5_K)              \
+  X(GGML_TYPE_Q6_K)              \
+  X(GGML_TYPE_IQ1_S)             \
+  X(GGML_TYPE_IQ1_M)             \
+  X(GGML_TYPE_IQ2_XXS)           \
+  X(GGML_TYPE_IQ2_XS)            \
+  X(GGML_TYPE_IQ2_S)             \
+  X(GGML_TYPE_Q2_K)              \
+  X(GGML_TYPE_Q3_K)              \
+  X(GGML_TYPE_Q4_K)              \
+  X(GGML_TYPE_IQ3_XXS)           \
+  X(GGML_TYPE_IQ3_S)             \
   X(GGML_TYPE_IQ4_XS)
 
 extern "C" int glm53_mmq_dense_typed(int type, const void* W, const float* X,

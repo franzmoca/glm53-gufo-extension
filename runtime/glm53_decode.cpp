@@ -482,9 +482,9 @@ static bool GemvDenseType(int type) {
 }
 
 static bool GemvExpertType(int type) {
-  return type == 10 || type == 11 || type == 12 || type == 14 || type == 16 ||
-         type == 17 || type == 18 || type == 19 || type == 22 || type == 23 ||
-         type == 29;
+  return type == 2 || type == 10 || type == 11 || type == 12 || type == 14 ||
+         type == 16 || type == 17 || type == 18 || type == 19 || type == 21 ||
+         type == 22 || type == 23 || type == 29;
 }
 
 // y [n_][M] = x [n_][K] W^T.
@@ -562,11 +562,13 @@ bool Decoder::BoundRoutedGrid() {
   return true;
 }
 
-// Whether a chunk's routed gate/up pair runs on the FP16 matrix cores.
+// Whether a chunk's routed gate/up projections run on the FP16 matrix cores.
 bool Decoder::RoutedF16Pair(const LayerWeights& L) const {
-  return L.ffn_gate_exps.type == L.ffn_up_exps.type &&
-         glm53_routed_f16_pair_type(L.ffn_gate_exps.type) &&
-         model_.config().d_model % 256 == 0;
+  return model_.config().d_model % 256 == 0 &&
+         ((L.ffn_gate_exps.type == L.ffn_up_exps.type &&
+           glm53_routed_f16_pair_type(L.ffn_gate_exps.type)) ||
+          (glm53_routed_f16_single_type(L.ffn_gate_exps.type) &&
+           glm53_routed_f16_single_type(L.ffn_up_exps.type)));
 }
 
 // A layer's routed expert bases: the resident tensors, or with `tables` the
@@ -603,7 +605,10 @@ bool Decoder::RoutedF16(const LayerWeights& L, const void* const* tables) {
   const std::uint32_t slots = n_ * k;
   const std::uint32_t cap = slots / 64 + c.n_expert;
   const std::uint64_t gate_bytes = L.ffn_gate_exps.bytes / c.n_expert;
+  const std::uint64_t up_bytes = L.ffn_up_exps.bytes / c.n_expert;
   const std::uint64_t down_bytes = L.ffn_down_exps.bytes / c.n_expert;
+  const bool fused_pair = L.ffn_gate_exps.type == L.ffn_up_exps.type &&
+                          glm53_routed_f16_pair_type(L.ffn_gate_exps.type);
   const bool down_f16 =
       glm53_routed_f16_single_type(L.ffn_down_exps.type) && fe % 256 == 0;
   if (tables != nullptr && !down_f16) {
@@ -611,14 +616,31 @@ bool Decoder::RoutedF16(const LayerWeights& L, const void* const* tables) {
     return false;
   }
   const ExpertWeights e = Experts(L, tables);
-  bool ok =
-      glm53_routed_plan_device(ids_, slots, c.n_expert, plan_rows_,
-                               plan_bounds_, plan_tiles_, stream_) == 0 &&
-      glm53_routed_f16(
-          L.ffn_gate_exps.type, e.gate, e.up, gate_bytes, x_half_, k,
-          plan_rows_, plan_bounds_, plan_tiles_, cap, weights_, L.clamp_exp,
-          down_f16 ? static_cast<void*>(mid_half_) : static_cast<void*>(act_),
-          down_f16 ? 1 : 0, fe, dm, e.gate_table, e.up_table, stream_) == 0;
+  bool ok = glm53_routed_plan_device(ids_, slots, c.n_expert, plan_rows_,
+                                     plan_bounds_, plan_tiles_, stream_) == 0;
+  if (fused_pair) {
+    ok =
+        ok &&
+        glm53_routed_f16(
+            L.ffn_gate_exps.type, e.gate, e.up, gate_bytes, x_half_, k,
+            plan_rows_, plan_bounds_, plan_tiles_, cap, weights_, L.clamp_exp,
+            down_f16 ? static_cast<void*>(mid_half_) : static_cast<void*>(act_),
+            down_f16 ? 1 : 0, fe, dm, e.gate_table, e.up_table, stream_) == 0;
+  } else {
+    ok = ok &&
+         glm53_routed_f16(L.ffn_gate_exps.type, e.gate, nullptr, gate_bytes,
+                          x_half_, k, plan_rows_, plan_bounds_, plan_tiles_,
+                          cap, nullptr, 0.0F, gate_, 0, fe, dm, e.gate_table,
+                          nullptr, stream_) == 0 &&
+         glm53_routed_f16(L.ffn_up_exps.type, e.up, nullptr, up_bytes, x_half_,
+                          k, plan_rows_, plan_bounds_, plan_tiles_, cap,
+                          nullptr, 0.0F, up_, 0, fe, dm, e.up_table, nullptr,
+                          stream_) == 0 &&
+         (down_f16 ? glm53_swiglu_half(gate_, up_, mid_half_, slots * fe,
+                                       L.clamp_exp, stream_) == 0
+                   : glm53_swiglu(gate_, up_, act_, slots * fe, L.clamp_exp,
+                                  stream_) == 0);
+  }
   if (tables != nullptr) {
     if (auto* store = model_.expert_store())
       ok = store->WaitDeferred(stream_) && ok;
@@ -643,7 +665,12 @@ bool Decoder::Grouped(const DeviceTensor& w, const float* x, float* y, int M,
                       int K, int groups) {
   const int n = static_cast<int>(n_);
   int status = 0;
-  if (n_ <= kVerifyMax && GemvDenseType(w.type) && K % 256 == 0) {
+  if (w.type == kTypeBF16) {
+    status =
+        glm53_matvec_grouped_bf16(w.ptr, x, y, static_cast<std::uint32_t>(M),
+                                  static_cast<std::uint32_t>(K), n_,
+                                  static_cast<std::uint32_t>(groups), stream_);
+  } else if (n_ <= kVerifyMax && GemvDenseType(w.type) && K % 256 == 0) {
     status = glm53_gemv(
         w.type, w.ptr, x, y, static_cast<std::uint32_t>(groups * M),
         static_cast<std::uint32_t>(K), static_cast<std::uint32_t>(M), 0, n_,
@@ -999,7 +1026,9 @@ bool Decoder::ExpertGemv(const LayerWeights& L, const void* const* tables,
   const std::uint32_t k = c.n_expert_used;
   const std::uint32_t slots = n_ * k;
   const std::uint64_t gate_bytes = L.ffn_gate_exps.bytes / c.n_expert;
+  const std::uint64_t up_bytes = L.ffn_up_exps.bytes / c.n_expert;
   const std::uint64_t down_bytes = L.ffn_down_exps.bytes / c.n_expert;
+  const bool fused_pair = L.ffn_gate_exps.type == L.ffn_up_exps.type;
   const bool down_gemv =
       GemvExpertType(L.ffn_down_exps.type) && c.d_ff_exp % 256 == 0;
   if (!down_gemv && tables != nullptr)
@@ -1008,11 +1037,24 @@ bool Decoder::ExpertGemv(const LayerWeights& L, const void* const* tables,
   const int fe = static_cast<int>(c.d_ff_exp);
   const int idm = static_cast<int>(dm);
   if (n_ == 1) {
-    if (glm53_gemv_experts_swiglu(
-            L.ffn_gate_exps.type, e.gate, e.up, gate_bytes, ids, slots, xn_, dm,
-            k, weights_, L.clamp_exp, act_, c.d_ff_exp, dm, e.gate_table,
-            e.up_table, zero_dropped, stream_) != 0) {
-      return false;
+    if (fused_pair) {
+      if (glm53_gemv_experts_swiglu(
+              L.ffn_gate_exps.type, e.gate, e.up, gate_bytes, ids, slots, xn_,
+              dm, k, weights_, L.clamp_exp, act_, c.d_ff_exp, dm, e.gate_table,
+              e.up_table, zero_dropped, stream_) != 0) {
+        return false;
+      }
+    } else {
+      if (glm53_gemv_experts(L.ffn_gate_exps.type, e.gate, gate_bytes, ids,
+                             slots, xn_, dm, k, gate_, c.d_ff_exp, dm,
+                             e.gate_table, zero_dropped, stream_) != 0 ||
+          glm53_gemv_experts(L.ffn_up_exps.type, e.up, up_bytes, ids, slots,
+                             xn_, dm, k, up_, c.d_ff_exp, dm, e.up_table,
+                             zero_dropped, stream_) != 0 ||
+          glm53_swiglu(gate_, up_, act_, slots * c.d_ff_exp, L.clamp_exp,
+                       stream_) != 0) {
+        return false;
+      }
     }
     if (wait_down) {
       if (auto* store = model_.expert_store();
@@ -1027,12 +1069,28 @@ bool Decoder::ExpertGemv(const LayerWeights& L, const void* const* tables,
     return Routed(L.ffn_down_exps, act_, ids, y_, idm, fe,
                   static_cast<int>(slots), 1);
   }
-  if (glm53_expert_plan(ids, slots, expert_plan_, stream_) != 0 ||
-      glm53_gemv_experts_grouped(
-          L.ffn_gate_exps.type, e.gate, e.up, weights_, L.clamp_exp, gate_bytes,
-          expert_plan_, slots, n_, xn_, dm, k, act_, c.d_ff_exp, dm,
-          e.gate_table, e.up_table, zero_dropped, stream_) != 0) {
+  if (glm53_expert_plan(ids, slots, expert_plan_, stream_) != 0)
     return false;
+  if (fused_pair) {
+    if (glm53_gemv_experts_grouped(
+            L.ffn_gate_exps.type, e.gate, e.up, weights_, L.clamp_exp,
+            gate_bytes, expert_plan_, slots, n_, xn_, dm, k, act_, c.d_ff_exp,
+            dm, e.gate_table, e.up_table, zero_dropped, stream_) != 0) {
+      return false;
+    }
+  } else {
+    if (glm53_gemv_experts_grouped(
+            L.ffn_gate_exps.type, e.gate, nullptr, nullptr, 0.0F, gate_bytes,
+            expert_plan_, slots, n_, xn_, dm, k, gate_, c.d_ff_exp, dm,
+            e.gate_table, nullptr, zero_dropped, stream_) != 0 ||
+        glm53_gemv_experts_grouped(L.ffn_up_exps.type, e.up, nullptr, nullptr,
+                                   0.0F, up_bytes, expert_plan_, slots, n_, xn_,
+                                   dm, k, up_, c.d_ff_exp, dm, e.up_table,
+                                   nullptr, zero_dropped, stream_) != 0 ||
+        glm53_swiglu(gate_, up_, act_, slots * c.d_ff_exp, L.clamp_exp,
+                     stream_) != 0) {
+      return false;
+    }
   }
   if (wait_down) {
     if (auto* store = model_.expert_store();
@@ -1199,9 +1257,8 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
   }
   const bool down_gemv =
       GemvExpertType(L.ffn_down_exps.type) && c.d_ff_exp % 256 == 0;
-  const bool gemv = n_ <= kVerifyMax &&
-                    L.ffn_gate_exps.type == L.ffn_up_exps.type &&
-                    GemvExpertType(L.ffn_gate_exps.type) && dm % 256 == 0 &&
+  const bool gemv = n_ <= kVerifyMax && GemvExpertType(L.ffn_gate_exps.type) &&
+                    GemvExpertType(L.ffn_up_exps.type) && dm % 256 == 0 &&
                     n_ * k <= GLM53_EXPERT_PLAN_SLOTS;
   // A streamed layer's experts: the store reads the routed misses into its
   // cache and returns the layer's per-piece tables, ordered on stream_.
@@ -1241,15 +1298,18 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
     tables = tables_store;
   }
   // The y_ rows' weights for the combine: fused gate/up kernels apply them.
+  const bool fused_pair = L.ffn_gate_exps.type == L.ffn_up_exps.type;
   const float* combine_w = weights_;
   if (ok && n_ > kVerifyMax && RoutedF16Pair(L)) {
     ok = RoutedF16(L, tables);
-    combine_w = ones_;
+    if (fused_pair && glm53_routed_f16_pair_type(L.ffn_gate_exps.type))
+      combine_w = ones_;
   } else if (ok && gemv) {
     ok = work.miss_ids != nullptr
              ? ExpertGemv(L, tables, work.miss_ids, 0, tables != nullptr)
              : ExpertGemv(L, tables, ids_, 1, tables != nullptr);
-    combine_w = ones_;
+    if (fused_pair)
+      combine_w = ones_;
   } else {
     // MMQ reads resident experts only.
     ok = ok && tables == nullptr && (n_ <= kVerifyMax || BoundRoutedGrid()) &&
