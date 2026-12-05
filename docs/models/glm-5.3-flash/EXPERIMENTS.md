@@ -1819,3 +1819,39 @@ Decode (E52's AR trace, same defaults): the Q8_0 and BF16 GEMVs read
 220-236 GB/s against the 241 GB/s ceiling; what remains is the expert read
 wait (~4.5 ms a token with MTP, backlog item 1) and the pause after long
 kernels (~1 ms a token, item 2).
+
+Ceilings, measured with a standalone microbenchmark (`hipcc`, the
+extension's dense and routed kernel sources, random weights): a WMMA-only
+FP16 loop sustains 53.5 TFLOPS at 8-16 waves per CU (41.4 at 4); reads
+reach 240 GB/s; hipBLAS `GemmEx` FP16 runs 5.1 TFLOPS at 4096^3 and 8192^3
+(no tuned gfx1151 solution in this build), so it is no reference. Dense
+kernel at 2,048 tokens, FP16 x:
+
+| Shape | Type | m x k | TFLOPS |
+| --- | --- | --- | ---: |
+| KDA q/k/v | Q8_0 | 8,192 x 4,096 | 35.7 |
+| KDA out | Q8_0 | 4,096 x 8,192 | 34.4 |
+| MLA q_b | Q8_0 | 16,384 x 1,536 | 35.0 |
+| MLA out | Q6_K | 4,096 x 16,384 | 30.0 |
+| MLA q_a | Q8_0 | 1,536 x 4,096 | 28.4 |
+| Shared gate/up | Q8_0 | 2,048 x 4,096 | 27.4 |
+| Shared down | Q8_0 | 4,096 x 2,048 | 30.4 |
+| Dense FFN gate / up / down | Q6_K / Q8_0 | 12,288 x 4,096 | 32.2 / 34.4 / 34.5 |
+| KDA f_b / g_b | BF16 | 8,192 x 128 | 11.8 |
+
+Routed kernel, 2,048 tokens, 288 experts, uniform routes against the 42
+layers' routes of a real slice (339 against 420 tiles on average):
+
+| Projection | Uniform | Real |
+| --- | ---: | ---: |
+| IQ3_XXS gate/up pair | 33.1 | 30.5 |
+| IQ3_XXS down | 31.6 | 28.7 |
+| IQ3_S down | 28.3 | 25.6 |
+| IQ4_XS down, or up alone | 19.3 | 16.6 |
+
+So the dense and IQ3 routed kernels run at 55-67% of the WMMA peak, level
+with ds41's (PREFILL.md: routed 20-24, dense 28-36 TFLOPS served, "~35
+routed / ~40 dense" as its realistic targets). IQ4_XS (13 down and 8 up
+projections) is the outlier at 1.8x IQ3_XXS's time: ~0.15 s a 2,048-token
+slice, ~0.7 s (3%) of the 10K-token prompt. In the served trace the IQ3_XXS
+pair took 20.9 ms against 18.0 here.

@@ -55,10 +55,12 @@ One list across areas; the tag names the area.
     before fusing anything.
 3. **[prefill] Real-prompt prefill leads (E54).** A 10K-token real prompt
    prefills at 427 tok/s: 13% of the pass is the GPU waiting on expert reads
-   with the drives ~30% busy (deeper prompt-pass prefetch); the IQ4_XS down
-   projection runs at ~16 TFLOPS against ~25 for IQ3_XXS (~0.6 s of 23.7);
+   with the drives ~30% busy (deeper prompt-pass prefetch); the IQ4_XS routed
+   projections run at 16.6 TFLOPS against 28.7-30.5 for IQ3_XXS (~0.7 s);
+   the served pair is 16% slower than in isolation (20.9 vs 18.0 ms);
    the FP32 router/indexer GEMMs take 6% (a split-FP16 WMMA form must keep
-   routes identical); dense FP16 is 27% and has no per-shape roofline yet.
+   routes identical); dense FP16 runs 27-36 TFLOPS against a 53.5 WMMA peak,
+   level with ds41's.
 4. **[spec] Concurrent sessions.** One joint verification and one drafter pass
     for all sessions (ds41 E14, E27, E42: C4/C8 +20-60%). Only with
     `--sessions` above 1.
