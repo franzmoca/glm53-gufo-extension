@@ -1910,10 +1910,63 @@ __global__ void HcPreNormHalfKernel(const float* __restrict__ h,
   const float p1 = pre[t * kHc + 1];
   const float p2 = pre[t * kHc + 2];
   const float p3 = pre[t * kHc + 3];
-  float* xnt = xn + t * dim;
+  float* xnt = xn != nullptr ? xn + t * dim : nullptr;
   auto* xht = x_half != nullptr ? reinterpret_cast<_Float16*>(x_half + t * dim)
                                 : nullptr;
   float ss = 0.0F;
+  constexpr int kMaxVec = 4;
+  if ((dim & 3U) == 0U && (dim >> 2) <= kMaxVec * blockDim.x) {
+    const uint32_t dim4 = dim >> 2;
+    const float4* ht4 = reinterpret_cast<const float4*>(ht);
+    float4 reg[kMaxVec];
+#pragma unroll
+    for (int k = 0; k < kMaxVec; ++k) {
+      const uint32_t i4 = threadIdx.x + k * blockDim.x;
+      if (i4 >= dim4)
+        break;
+      const float4 h0 = ht4[i4];
+      const float4 h1 = ht4[dim4 + i4];
+      const float4 h2 = ht4[2 * dim4 + i4];
+      const float4 h3 = ht4[3 * dim4 + i4];
+      float4 v;
+      v.x = p0 * h0.x + p1 * h1.x + p2 * h2.x + p3 * h3.x;
+      v.y = p0 * h0.y + p1 * h1.y + p2 * h2.y + p3 * h3.y;
+      v.z = p0 * h0.z + p1 * h1.z + p2 * h2.z + p3 * h3.z;
+      v.w = p0 * h0.w + p1 * h1.w + p2 * h2.w + p3 * h3.w;
+      reg[k] = v;
+      ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    ss = BlockSum(ss, red);
+    const float inv = 1.0F / sqrtf(ss / static_cast<float>(dim) + eps);
+    const float4* nw4 = reinterpret_cast<const float4*>(norm_w);
+    float4* xnt4 = reinterpret_cast<float4*>(xnt);
+    uint2* xht4 = reinterpret_cast<uint2*>(xht);
+#pragma unroll
+    for (int k = 0; k < kMaxVec; ++k) {
+      const uint32_t i4 = threadIdx.x + k * blockDim.x;
+      if (i4 >= dim4)
+        break;
+      const float4 w = nw4[i4];
+      const float4 v = make_float4(reg[k].x * inv * w.x, reg[k].y * inv * w.y,
+                                   reg[k].z * inv * w.z, reg[k].w * inv * w.w);
+      if (xnt4 != nullptr)
+        xnt4[i4] = v;
+      if (xht4 != nullptr) {
+        const uint16_t h0 =
+            __builtin_bit_cast(uint16_t, static_cast<_Float16>(v.x));
+        const uint16_t h1 =
+            __builtin_bit_cast(uint16_t, static_cast<_Float16>(v.y));
+        const uint16_t h2 =
+            __builtin_bit_cast(uint16_t, static_cast<_Float16>(v.z));
+        const uint16_t h3 =
+            __builtin_bit_cast(uint16_t, static_cast<_Float16>(v.w));
+        xht4[i4] = make_uint2(
+            static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16),
+            static_cast<uint32_t>(h2) | (static_cast<uint32_t>(h3) << 16));
+      }
+    }
+    return;
+  }
   constexpr int kMaxUnroll = 16;
   if (dim <= kMaxUnroll * blockDim.x) {
     float reg[kMaxUnroll];
@@ -1933,7 +1986,8 @@ __global__ void HcPreNormHalfKernel(const float* __restrict__ h,
       if (i >= dim)
         break;
       const float v = reg[k] * inv * norm_w[i];
-      xnt[i] = v;
+      if (xnt != nullptr)
+        xnt[i] = v;
       if (xht != nullptr)
         xht[i] = static_cast<_Float16>(v);
     }

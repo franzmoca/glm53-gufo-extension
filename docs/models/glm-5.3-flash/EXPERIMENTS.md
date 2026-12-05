@@ -1116,3 +1116,53 @@ headroom, fresh process per arm, `accelerator-performance`):
 On the 128-token real-prompt MTP run, steady-state route hits rose from 94.0%
 to 94.6%, reads dropped from 267.5 to 242.5 MiB/tok (-9.3%), and host wait
 dropped from 49.39 to 46.52 ms/tok (-2.9 ms/tok).
+
+## E33 — Prefill roofline wins: small-M Q8 tiling, Q8 K=128 WMMA, float4 mHC pre-norm, KDA intra occupancy
+
+Kernel traces (`rocprofv3` with `GLM53_NO_GRAPH=1`) on resident `UD-Q2_K_XL`
+(`pp2048` 559 tok/s, AR `tg32` 84% of 241 GB/s hardware ceiling) identified
+four concrete prefill bottlenecks and one MTP `Q5_K` VGPR cliff:
+
+1. **Small-M `dense_f16<Q8>` tiling (`kernels/rocm/glm53_dense_f16.hip.cpp`)**:
+   - Narrow `Q8_0` projections (`hc_*_fn` `M=24`, `indexer` `M=32..128`,
+     `ssm_beta` `M=64`, `ssm_f_a`/`ssm_g_a` `M=128`) launched only 16
+     workgroups on 40 CUs at `256×128` tiling (188.1 ms total).
+   - Added `dense_f16_small_q8_kernel` (`64×32` tile, 4 waves, 64–128
+     workgroups, inactive waves skip weight load/WMMA while participating in
+     LDS staging), cutting those 213 calls from 188.1 → 139.6 ms (-48.5 ms).
+2. **`Q8_0` `K=128` WMMA with coalesced LDS epilogue (`glm53_dense_f16.hip.cpp`,
+   `runtime/glm53_decode.cpp`)**:
+   - Added `Q8K128` (`kBlockK=128`, 2 stages) so `ssm_f_b`/`ssm_g_b` (`K=128`)
+     run on WMMA instead of scalar `GemmSmallKernel<true>`, with a wave-local
+     LDS transpose epilogue over the dead `act` buffer so `M=8192` output
+     writes are coalesced.
+3. **`HcPreNormHalfKernel` `float4` + skip dead `xn_` (`glm53_ops.hip.cpp`,
+   `runtime/glm53_decode.{hpp,cpp}`)**:
+   - Vectorized `HcPreNormHalfKernel` loads/stores to `float4`/`uint2` and
+     passed `xn = nullptr` in prefill when all downstream attention/dense-FFN
+     projections consume `x_half_` via `DenseF16`, cutting `HcPreNormHalf` from
+     99.0 → 68.7 ms (-30.3 ms).
+   - Reverted a `float4` variant of `HcPostNormKernel` after ABBA showed higher
+     VGPR pressure regressed MTP `tg128` (-0.96%) for only -1.7 ms on `pp2048`.
+4. **`KdaIntraWmmaKernel` <32 KiB LDS & 8-wave Phase 3 (`glm53_kda_wmma.hip.cpp`)**:
+   - Replaced `__shared__ float sG[64][129]` (33 KiB) with `sGref[128]` (512 B)
+     reading L1-cached `gk_log2`, dropping LDS from 60.0 → 30.2 KiB (2 WGs/CU),
+     and split Phase 3 `Aqk`/`Akk` WMMA across all 8 waves instead of 2,
+     cutting `KdaIntraWmmaKernel` from 303.3 → 291.5 ms (-11.8 ms).
+5. **Reverted**: half-splitting `Q5_K`/`Q4_K` in `split_gemv_kernel` dropped
+   VGPRs from 74 → 62 (below the 64-VGPR cliff) but regressed MTP `tg128` from
+   62.75 → 61.50 tok/s (-2.0%) due to doubling the `x` loop passes; reverted.
+
+Verification:
+- All 5 `glm53flash.*` unit tests pass; `git clang-format` clean.
+- Greedy 64-token MTP output is bit-identical to baseline AR.
+
+ABBA `gufo bench -p 2048 -n 128 -d 0` on resident `UD-Q2_K_XL` (fresh process
+per arm, `accelerator-performance`):
+
+| Benchmark | Baseline | E33 | Delta |
+| --- | ---: | ---: | ---: |
+| AR `pp2048` (tok/s) | 559.19 (`559.52, 558.85`) | **578.83** (`579.64, 578.03`) | **+3.51%** |
+| MTP `pp2048` (tok/s) | 559.81 (`560.13, 559.49`) | **577.48** (`577.13, 577.84`) | **+3.16%** |
+| AR `tg128` (tok/s) | 19.89 (`19.89, 19.89`) | **20.07** (`20.06, 20.07`) | **+0.90%** |
+| MTP `tg128` (tok/s) | 62.75 (`62.76, 62.74`) | 62.35 (`62.36, 62.35`) | -0.63% |

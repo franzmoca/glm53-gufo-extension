@@ -474,7 +474,12 @@ bool Decoder::Matvec(const DeviceTensor& w, const float* x, float* y) {
   const auto M = static_cast<std::uint32_t>(w.dims[1]);
   int status = 0;
   if (w.type == kTypeF32 || (w.type == kTypeQ8_0 && K % 256 != 0)) {
-    status = glm53_matvec_small(w.type, w.ptr, x, y, M, K, n_, stream_);
+    if (w.type == kTypeQ8_0 && n_ > kVerifyMax && K > 0 && K % 128 == 0 &&
+        M > 0) {
+      status = glm53_dense_f16(w.type, w.ptr, x, y, M, n_, K, 1, 0, stream_);
+    } else {
+      status = glm53_matvec_small(w.type, w.ptr, x, y, M, K, n_, stream_);
+    }
   } else if (n_ <= kVerifyMax && GemvDenseType(w.type) && K % 256 == 0) {
     status = glm53_gemv(w.type, w.ptr, x, y, M, K, 0, 0, n_, K, M, stream_);
   } else if (n_ <= kVerifyMax) {
@@ -659,7 +664,7 @@ bool Decoder::Routed(const DeviceTensor& w, const float* x,
 bool Decoder::HcPre(const DeviceTensor& fn, const DeviceTensor& scale,
                     const DeviceTensor& base, const DeviceTensor& norm, int il,
                     const char* pre_name, const char* norm_name,
-                    bool flat_ready) {
+                    bool flat_ready, bool need_xn) {
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
   const bool flat_half =
@@ -676,7 +681,8 @@ bool Decoder::HcPre(const DeviceTensor& fn, const DeviceTensor& scale,
                       c.hc_eps, c.hc_sinkhorn_iters, n_, stream_) == 0;
   if (!tap_) {
     const bool write_half = n_ > kVerifyMax;
-    ok = ok && glm53_hc_pre_norm_half(h_, pre_, F32(norm), xn_,
+    float* const xn_out = (write_half && !need_xn) ? nullptr : xn_;
+    ok = ok && glm53_hc_pre_norm_half(h_, pre_, F32(norm), xn_out,
                                       write_half ? x_half_ : nullptr, dm, n_,
                                       c.rms_eps, stream_) == 0;
     x_half_ready_ = ok && write_half;
@@ -1298,8 +1304,16 @@ bool Decoder::RunTrunkDeviceX(std::uint32_t n, bool save_snaps) {
         DenseF16(L.hc_ffn_fn.type,
                  static_cast<std::uint32_t>(L.hc_ffn_fn.dims[1]),
                  static_cast<std::uint32_t>(L.hc_ffn_fn.dims[0]));
+    const auto is_f16 = [](const DeviceTensor& t) {
+      return DenseF16(t.type, static_cast<std::uint32_t>(t.dims[1]),
+                      static_cast<std::uint32_t>(t.dims[0]));
+    };
+    const bool attn_need_xn =
+        L.is_mla ||
+        !(is_f16(L.ssm_f_a) && is_f16(L.ssm_beta) && is_f16(L.ssm_g_a) &&
+          is_f16(L.attn_q) && is_f16(L.attn_k) && is_f16(L.attn_v));
     ok = HcPre(L.hc_attn_fn, L.hc_attn_scale, L.hc_attn_base, L.attn_norm, li,
-               "hc_attn_pre", "attn_norm", flat_ready) &&
+               "hc_attn_pre", "attn_norm", flat_ready, attn_need_xn) &&
          (L.is_mla ? Mla(L, slot_[il], li) : Kda(L, slot_[il], li)) &&
          (post_half_attn
               ? glm53_hc_post_norm_half(out_, h_, post_, comb_, h_,
@@ -1318,9 +1332,11 @@ bool Decoder::RunTrunkDeviceX(std::uint32_t n, bool save_snaps) {
                      model_.layers()[il + 1].hc_attn_fn.dims[1]),
                  static_cast<std::uint32_t>(
                      model_.layers()[il + 1].hc_attn_fn.dims[0]));
+    const bool ffn_need_xn =
+        !L.is_dense_ffn || !(is_f16(L.ffn_gate) && is_f16(L.ffn_up));
     ok = ok &&
          HcPre(L.hc_ffn_fn, L.hc_ffn_scale, L.hc_ffn_base, L.ffn_norm, li,
-               "hc_ffn_pre", "ffn_norm", fuse) &&
+               "hc_ffn_pre", "ffn_norm", fuse, ffn_need_xn) &&
          Ffn(L, li) &&
          (post_half_ffn
               ? glm53_hc_post_norm_half(out_, h_, post_, comb_, h_,
@@ -1438,8 +1454,18 @@ bool Decoder::RunTrunkSliced(std::uint32_t n) {
           DenseF16(L.hc_ffn_fn.type,
                    static_cast<std::uint32_t>(L.hc_ffn_fn.dims[1]),
                    static_cast<std::uint32_t>(L.hc_ffn_fn.dims[0]));
+      const auto is_f16 = [](const DeviceTensor& t) {
+        return DenseF16(t.type, static_cast<std::uint32_t>(t.dims[1]),
+                        static_cast<std::uint32_t>(t.dims[0]));
+      };
+      const bool attn_need_xn =
+          L.is_mla ||
+          !(is_f16(L.ssm_f_a) && is_f16(L.ssm_beta) && is_f16(L.ssm_g_a) &&
+            is_f16(L.attn_q) && is_f16(L.attn_k) && is_f16(L.attn_v));
+      const bool ffn_need_xn =
+          !L.is_dense_ffn || !(is_f16(L.ffn_gate) && is_f16(L.ffn_up));
       ok = HcPre(L.hc_attn_fn, L.hc_attn_scale, L.hc_attn_base, L.attn_norm, li,
-                 "hc_attn_pre", "attn_norm", flat_ready) &&
+                 "hc_attn_pre", "attn_norm", flat_ready, attn_need_xn) &&
            (L.is_mla ? Mla(L, slot_[il], li) : Kda(L, slot_[il], li)) &&
            (post_half_attn
                 ? glm53_hc_post_norm_half(
@@ -1449,7 +1475,7 @@ bool Decoder::RunTrunkSliced(std::uint32_t n) {
                 : glm53_hc_post_norm(out_, h_, post_, comb_, h_, flat_, dm, n_,
                                      c.rms_eps, stream_) == 0) &&
            HcPre(L.hc_ffn_fn, L.hc_ffn_scale, L.hc_ffn_base, L.ffn_norm, li,
-                 "hc_ffn_pre", "ffn_norm", true) &&
+                 "hc_ffn_pre", "ffn_norm", true, ffn_need_xn) &&
            (L.is_dense_ffn || Ffn(L, li, FfnPart::kRoute));
       // The first slice's routes predict the pass's reads of the block
       // (instead of routing it on the previous block's FFN input): prefill

@@ -113,8 +113,11 @@ __device__ __forceinline__ void q5_decode8(const Q5Lane& q, int j, int part, uin
 /* The weight formats: a lane's bytes of a super-block, the per-sub-block
  * scale word, and eight weights of part `part` of sub-block j as four half2. */
 struct Q5K {
+  static constexpr int kBlockK = 256;
+  static constexpr int kStages = 4;
   static constexpr int kBlockBytes = 176;  // d, dmin, scales[12], qh[32], qs[128]
   static constexpr bool kWide = false;
+  static constexpr bool kIsQ8_256 = false;
   using Lane = Q5Lane;
   static __device__ __forceinline__ Lane load(const uint8_t* b, int h) { return load_q5(b, h); }
   static __device__ __forceinline__ uint32_t affine(const Lane& q, int j) { return q5_affine(q.head, j); }
@@ -137,8 +140,11 @@ struct Q6Lane {
 };
 
 struct Q6K {
+  static constexpr int kBlockK = 256;
+  static constexpr int kStages = 4;
   static constexpr int kBlockBytes = 210;  // ql[128], qh[64], scales[16], d
   static constexpr bool kWide = true;
+  static constexpr bool kIsQ8_256 = false;
   using Lane = Q6Lane;
   static __device__ __forceinline__ Lane load(const uint8_t* b, int h) {
     Lane q;
@@ -197,8 +203,11 @@ struct Q8Lane {
 };
 
 struct Q8 {
+  static constexpr int kBlockK = 256;
+  static constexpr int kStages = 4;
   static constexpr int kBlockBytes = 8 * 34;
   static constexpr bool kWide = true;
+  static constexpr bool kIsQ8_256 = true;
   using Lane = Q8Lane;
   static __device__ __forceinline__ Lane load(const uint8_t* b, int h) {
     Lane q;
@@ -233,6 +242,58 @@ struct Q8 {
   }
 };
 
+/* Four Q8_0 blocks (128 values, 136 bytes) for K % 128 == 0 projections
+ * such as KDA ssm_f_b / ssm_g_b (K = 128). */
+struct Q8K128Lane {
+  uint2 qs[4][2];
+  uint32_t d[2];
+};
+
+struct Q8K128 {
+  static constexpr int kBlockK = 128;
+  static constexpr int kStages = 2;
+  static constexpr int kBlockBytes = 4 * 34;
+  static constexpr bool kWide = true;
+  static constexpr bool kIsQ8_256 = false;
+  using Lane = Q8K128Lane;
+  static __device__ __forceinline__ Lane load(const uint8_t* b, int h) {
+    Lane q;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int part = 0; part < 2; ++part)
+        q.qs[j][part] =
+            *reinterpret_cast<const uint2*>(b + 34 * j + 2 + 16 * part + 8 * h);
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+      q.d[i] = *reinterpret_cast<const uint16_t*>(b + 68 * i) |
+               (uint32_t)*reinterpret_cast<const uint16_t*>(b + 68 * i + 34)
+                   << 16;
+    return q;
+  }
+  static __device__ __forceinline__ uint32_t affine(const Lane& q, int j) {
+    const uint32_t d = (q.d[j / 2] >> (16 * (j % 2))) & 0xffffu;
+    return d | d << 16;
+  }
+  static __device__ __forceinline__ void decode8(const Lane& q, int j, int part,
+                                                 uint32_t affine,
+                                                 uint32_t* out) {
+    const uint32_t b0 = q.qs[j][part].x ^ 0x80808080u,
+                   b1 = q.qs[j][part].y ^ 0x80808080u;
+    const half2_t scale = __builtin_bit_cast(half2_t, affine);
+    const half2_t magic = {static_cast<_Float16>(-1152.0f),
+                           static_cast<_Float16>(-1152.0f)};
+    const uint32_t p[4] = {__builtin_amdgcn_perm(b0, kHalfMagic, 0x01050004u),
+                           __builtin_amdgcn_perm(b0, kHalfMagic, 0x03070206u),
+                           __builtin_amdgcn_perm(b1, kHalfMagic, 0x01050004u),
+                           __builtin_amdgcn_perm(b1, kHalfMagic, 0x03070206u)};
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      out[i] = __builtin_bit_cast(
+          uint32_t, (__builtin_bit_cast(half2_t, p[i]) + magic) * scale);
+  }
+};
+
 /* Lane L's word from lane L ^ 16. With fetch-inactive and bound-control set
  * the instruction does not keep its destination's old value (every lane is
  * active here anyway), so the compiler no longer copies or zeroes a
@@ -263,7 +324,7 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(const uint8_t* __re
                                                              uint32_t chunk_rows, uint32_t chunk_tiles) {
   __shared__ __attribute__((aligned(16))) _Float16 act[2][kTile * kPitch];
   const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
-  const uint64_t row_bytes = (uint64_t)k / 256 * F::kBlockBytes;
+  const uint64_t row_bytes = (uint64_t)k / F::kBlockK * F::kBlockBytes;
   /* Workgroups run in index order: group, then chunks of chunk_tiles token
    * tiles, chunks of chunk_rows row blocks, tiles, row blocks. */
   const uint32_t per_group = row_blocks * tiles;
@@ -338,7 +399,7 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(const uint8_t* __re
 #pragma unroll
   for (int t = 0; t < 8; ++t) acc[t] = float8{};
 
-  const uint32_t blocks = k / 256;
+  const uint32_t blocks = k / F::kBlockK;
   typename F::Lane next = F::load(wr, h);
 #pragma unroll
   for (int a = 0; a < kAhead; ++a)
@@ -347,8 +408,8 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(const uint8_t* __re
     const typename F::Lane q = next;
     if (sb + 1 < blocks) next = F::load(wr + (uint64_t)(sb + 1) * F::kBlockBytes, h);
 #pragma unroll
-    for (int stage = 0; stage < 4; ++stage) {
-      const uint32_t k0 = sb * 256 + stage * kStageK;
+    for (int stage = 0; stage < F::kStages; ++stage) {
+      const uint32_t k0 = sb * F::kBlockK + stage * kStageK;
       store(ring[stage % kAhead]);
       lds_barrier();
       if (k0 + kAhead * kStageK < k) fetch(ring[stage % kAhead], k0 + kAhead * kStageK);
@@ -392,6 +453,38 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(const uint8_t* __re
    * in the batch (E114). */
   const uint64_t out_stride = (uint64_t)groups * m;
   const uint32_t row0 = row - lane % 16;
+  if constexpr (F::kBlockK == 128) {
+    /* For narrow-K matrices (K=128, M=8192), the output write dominates:
+     * transpose each wave's 16x16 tile through the now-dead `act` LDS so
+     * global writes are coalesced across adjacent rows. */
+    lds_barrier();
+    float* const tile_lds = reinterpret_cast<float*>(act) + wave * (16 * 17);
+    if (row0 < m) {
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        if (t >= live)
+          continue;
+        const int tok_in_tile = lane % 16;
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+          tile_lds[tok_in_tile * 17 + (2 * e + h)] = finite_or_zero(acc[t][e]);
+        __builtin_amdgcn_wave_barrier();
+        const uint32_t r = row0 + (lane % 16);
+        if (r < m) {
+#pragma unroll
+          for (int tk = 0; tk < 8; ++tk) {
+            const int tok = 2 * tk + h;
+            const uint32_t token = t0 + t * 16 + tok;
+            if (kFull || token < n)
+              out[token * out_stride + (uint64_t)z * m + r] =
+                  (Y)tile_lds[tok * 17 + (lane % 16)];
+          }
+        }
+        __builtin_amdgcn_wave_barrier();
+      }
+    }
+    return;
+  }
   if (row0 < m) {
 #pragma unroll
     for (int t = 0; t < 8; ++t) {
@@ -403,6 +496,139 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(const uint8_t* __re
         const uint32_t r = row0 + 2 * e + h;
         if (r < m)
           out[token * out_stride + (uint64_t)z * m + r] = (Y)finite_or_zero(acc[t][e]);
+      }
+    }
+  }
+}
+
+/* Small-M Q8_0 tile (64 rows x 32 tokens, 4 waves = 128 threads) so narrow
+ * projections (hc_*_fn M=24, indexer M=32..128, ssm_beta M=64, ssm_f_a/g_a
+ * M=128) fill all 40 CUs instead of launching 16 workgroups. */
+constexpr int kRowsS = 64;
+constexpr int kTileS = 32;
+constexpr int kThreadsS = 128;
+
+template<bool kFull, typename X, typename Y>
+__global__ __launch_bounds__(kThreadsS) void dense_f16_small_q8_kernel(
+    const uint8_t* __restrict__ w, const X* __restrict__ x, Y* __restrict__ out,
+    uint32_t m, uint32_t n, uint32_t k, uint32_t tile0, uint32_t row_blocks) {
+  __shared__ __attribute__((aligned(16))) _Float16 act[2][kTileS * kPitch];
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
+  const uint64_t row_bytes = (uint64_t)k / Q8::kBlockK * Q8::kBlockBytes;
+  const uint32_t tile = blockIdx.x / row_blocks;
+  const uint32_t block = blockIdx.x % row_blocks;
+  const uint32_t row0 = block * kRowsS + wave * 16;
+  const bool active = row0 < m;
+  const uint32_t row = row0 + lane % 16;
+  const uint32_t safe_row = row < m ? row : 0;
+  const uint8_t* wr = w + (uint64_t)safe_row * row_bytes;
+  const uint32_t t0 = (tile0 + tile) * kTileS;
+  const uint32_t rows16 = (n - t0 + 15) / 16;
+  const int live = (int)(rows16 < 2 ? rows16 : 2);
+
+  constexpr int kPer = kStageK * kTileS / kThreadsS;  // 16
+  constexpr int kVec = kPer * sizeof(X) / 16;
+  constexpr int kAhead = sizeof(X) == 2 ? 2 : 1;
+  const uint32_t st = tid % kTileS, sh = tid / kTileS;
+  const X* xs =
+      kFull || t0 + st < n ? x + (uint64_t)(t0 + st) * k + kPer * sh : nullptr;
+  _Float16* as0 = act[0] + st * kPitch + kPer * sh;
+  _Float16* as1 = act[1] + st * kPitch + kPer * sh;
+  u32x4 ring[kAhead][kVec];
+  const auto fetch = [&](u32x4(&slot)[kVec], uint32_t k0) {
+    if (kFull || xs) {
+#pragma unroll
+      for (int c = 0; c < kVec; ++c)
+        slot[c] = reinterpret_cast<const u32x4*>(xs + k0)[c];
+    }
+  };
+  int g = 0;
+  const auto store = [&](const u32x4(&slot)[kVec]) {
+    if (kFull || xs) {
+      _Float16* as = (g & 1) ? as1 : as0;
+#pragma unroll
+      for (int c = 0; c < kPer / 8; ++c) {
+        if constexpr (sizeof(X) == 2) {
+          *reinterpret_cast<u32x4*>(as + 8 * c) = slot[c];
+        } else {
+          const float4 a = __builtin_bit_cast(float4, slot[2 * c]),
+                       b = __builtin_bit_cast(float4, slot[2 * c + 1]);
+          *reinterpret_cast<half8*>(as + 8 * c) =
+              half8{(_Float16)a.x, (_Float16)a.y, (_Float16)a.z, (_Float16)a.w,
+                    (_Float16)b.x, (_Float16)b.y, (_Float16)b.z, (_Float16)b.w};
+        }
+      }
+    }
+  };
+
+  float8 acc[2] = {float8{}, float8{}};
+  const uint32_t blocks = k / Q8::kBlockK;
+  Q8::Lane next{};
+  if (active)
+    next = Q8::load(wr, h);
+#pragma unroll
+  for (int a = 0; a < kAhead; ++a)
+    if (a * kStageK < k)
+      fetch(ring[a], a * kStageK);
+  for (uint32_t sb = 0; sb < blocks; ++sb) {
+    const Q8::Lane q = next;
+    if (active && sb + 1 < blocks)
+      next = Q8::load(wr + (uint64_t)(sb + 1) * Q8::kBlockBytes, h);
+#pragma unroll
+    for (int stage = 0; stage < Q8::kStages; ++stage) {
+      const uint32_t k0 = sb * Q8::kBlockK + stage * kStageK;
+      store(ring[stage % kAhead]);
+      lds_barrier();
+      if (k0 + kAhead * kStageK < k)
+        fetch(ring[stage % kAhead], k0 + kAhead * kStageK);
+      if (active) {
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj) {
+          const int j = stage * 2 + jj;
+          const uint32_t affine = Q8::affine(q, j);
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            uint32_t words[8];
+            Q8::decode8(q, j, e, affine, words);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+              words[4 + i] = other_half(words[i]);
+            const half16 b = __builtin_bit_cast(half16, words);
+            const int kk = jj * 32 + e * 16;
+            const auto frag = [&](int t) {
+              const uint4 own = *reinterpret_cast<const uint4*>(
+                  act[g & 1] + (t * 16 + lane % 16) * kPitch + kk + 8 * h);
+              uint32_t v[8] = {own.x, own.y, own.z, own.w};
+#pragma unroll
+              for (int i = 0; i < 4; ++i)
+                v[4 + i] = other_half(v[i]);
+              return __builtin_bit_cast(half16, v);
+            };
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+              if (t < live)
+                acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(b, frag(t),
+                                                                    acc[t]);
+          }
+        }
+      }
+      ++g;
+    }
+  }
+
+  if (active) {
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+      if (t >= live)
+        continue;
+      const uint32_t token = t0 + t * 16 + lane % 16;
+      if (!kFull && token >= n)
+        continue;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const uint32_t r = row0 + 2 * e + h;
+        if (r < m)
+          out[(uint64_t)token * m + r] = (Y)finite_or_zero(acc[t][e]);
       }
     }
   }
@@ -462,8 +688,24 @@ int dense_launch(const DenseArgs& a, const DenseChunks* order,
   const uint32_t full = a.n / kTile;
   const uint32_t blocks =
       a.m2 ? (a.m + a.m2) / kRows : (a.m + kRows - 1) / kRows;
+  if constexpr (F::kIsQ8_256) {
+    if (order == nullptr && a.m2 == 0 && a.groups == 1 && a.m <= kRows &&
+        blocks * full < 40 && a.n >= kTileS) {
+      const uint32_t full_s = a.n / kTileS;
+      const uint32_t blocks_s = (a.m + kRowsS - 1) / kRowsS;
+      if (full_s)
+        dense_f16_small_q8_kernel<true, X, Y>
+            <<<dim3(blocks_s * full_s), kThreadsS, 0, stream>>>(
+                a.w, xt, yt, a.m, a.n, a.k, 0, blocks_s);
+      if (a.n % kTileS)
+        dense_f16_small_q8_kernel<false, X, Y>
+            <<<dim3(blocks_s), kThreadsS, 0, stream>>>(a.w, xt, yt, a.m, a.n,
+                                                       a.k, full_s, blocks_s);
+      return hipGetLastError() == hipSuccess ? 0 : 1;
+    }
+  }
   if (full) {
-    const uint64_t row_bytes = (uint64_t)a.k / 256 * F::kBlockBytes;
+    const uint64_t row_bytes = (uint64_t)a.k / F::kBlockK * F::kBlockBytes;
     const DenseChunks c =
         order ? *order
               : dense_chunks(kRows * row_bytes,
@@ -499,12 +741,17 @@ int dense_io(const DenseArgs& a, uint32_t io, const DenseChunks* order,
 int dense_run(int type, const DenseArgs& a, uint32_t io, hipStream_t stream,
               const DenseChunks* order = nullptr) {
   const bool m_ok = a.m2 ? (a.m % kRows == 0 && a.m2 % kRows == 0) : (a.m > 0);
-  if ((type != 8 && type != 13 && type != 14) || !m_ok || a.k % 256 != 0 ||
-      a.n == 0 || a.groups == 0 || (a.m2 && a.groups != 1) || (io & ~(GLM53_DENSE_X_HALF | GLM53_DENSE_OUT_HALF)))
+  const bool k_ok =
+      (type == 8) ? (a.k > 0 && a.k % 128 == 0) : (a.k > 0 && a.k % 256 == 0);
+  if ((type != 8 && type != 13 && type != 14) || !m_ok || !k_ok || a.n == 0 ||
+      a.groups == 0 || (a.m2 && a.groups != 1) ||
+      (io & ~(GLM53_DENSE_X_HALF | GLM53_DENSE_OUT_HALF)))
     return 1;
-  return type == 8    ? dense_io<Q8>(a, io, order, stream)
-         : type == 13 ? dense_io<Q5K>(a, io, order, stream)
-                      : dense_io<Q6K>(a, io, order, stream);
+  if (type == 8)
+    return (a.k % 256 == 0) ? dense_io<Q8>(a, io, order, stream)
+                            : dense_io<Q8K128>(a, io, order, stream);
+  return type == 13 ? dense_io<Q5K>(a, io, order, stream)
+                    : dense_io<Q6K>(a, io, order, stream);
 }
 
 }  // namespace

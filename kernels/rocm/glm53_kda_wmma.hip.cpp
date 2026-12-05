@@ -126,6 +126,10 @@ __device__ __forceinline__ void Matmul16(const float A[kBC][kBC],
   C[r][c] = sign * acc;
 }
 
+__device__ __forceinline__ void LdsBarrier() {
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
 // Stage 1: per-(chunk, head) chunk-local log2 cumsum of g, 64x64 Aqk (scaled)
 // and Akk = (I + strict_tril(beta * K_g K_g^T))^-1.
 __global__ void __launch_bounds__(256)
@@ -135,11 +139,14 @@ __global__ void __launch_bounds__(256)
                        float* __restrict__ gk_log2, uint16_t* __restrict__ Akk,
                        uint16_t* __restrict__ Aqk, float scale, uint32_t heads,
                        uint32_t n) {
-  __shared__ float sG[kBT][kKD + 1];   // 33,024 B
-  __shared__ float sBeta[kBT];         //    256 B
-  __shared__ float sAi[4][kBC][kBC];   //  4,096 B (diagonal inverses)
-  __shared__ float sOff[6][kBC][kBC];  //  6,144 B (off-diag Akk, then Ai)
-  // Scratch union (16,512 B): FP32 diag half-tiles, FP16 inter tiles, or inv.
+  // Keep total LDS under 32 KiB (30,208 B) for 2 WGs/CU on gfx1151:
+  // gk_log2 is written once in Phase 1 and read back L1-cached in Phases 2-3.
+  __shared__ float sGref[kKD];            //    512 B (reference row)
+  __shared__ float sBeta[kBT];            //    256 B
+  __shared__ float sAi[4][kBC][kBC];      //  4,096 B (diagonal inverses)
+  __shared__ float sOff[6][kBC][kBC];     //  6,144 B (off-diag Akk, then Ai)
+  __shared__ float sRed[2][3][kBC][kBC];  //  6,144 B (8-wave WMMA reduce)
+  // Scratch union (13,056 B): FP32 diag half-tiles, FP16 inter tiles, or inv.
   __shared__ union {
     struct {
       float qa[kBC][65];
@@ -183,17 +190,13 @@ __global__ void __launch_bounds__(256)
   if (tid < kKD) {
     const int d = tid;
     float acc = 0.0F;
-    for (uint32_t s = 0; s < kBT; ++s) {
-      if (s < cnt) {
-        const size_t idx =
-            ((static_cast<size_t>(t0) + s) * heads + h) * kKD + d;
-        acc += g[idx] * kLog2E;
-        gk_log2[idx] = acc;
-      }
-      sG[s][d] = acc;
+    for (uint32_t s = 0; s < cnt; ++s) {
+      const size_t idx = ((static_cast<size_t>(t0) + s) * heads + h) * kKD + d;
+      acc += g[idx] * kLog2E;
+      gk_log2[idx] = acc;
     }
   }
-  __syncthreads();
+  __syncthreads();  // Wait for global gk_log2 writes to be visible.
 
   // 2. Four 16x16 diagonal blocks: factored FP32 dot (exp2(g_i - g_j) =
   // exp2(g_i - g_mid) * exp2(g_mid - g_j), |g - g_mid| <= 58 < FP32 range)
@@ -201,7 +204,12 @@ __global__ void __launch_bounds__(256)
   for (int b = 0; b < 4; ++b) {
     const uint32_t tb = t0 + b * kBC;
     const int gi = b * kBC + r16;
-    const int g_mid_row = b * kBC + (kBC / 2);
+    const uint32_t g_mid_t = min(tb + static_cast<uint32_t>(kBC / 2), n - 1U);
+    if (tid < kKD) {
+      sGref[tid] =
+          gk_log2[(static_cast<size_t>(g_mid_t) * heads + h) * kKD + tid];
+    }
+    LdsBarrier();
     float aq = 0.0F;
     float ak = 0.0F;
 #pragma unroll
@@ -215,7 +223,7 @@ __global__ void __launch_bounds__(256)
         if (ok) {
           const size_t idx =
               ((static_cast<size_t>(tb) + s) * heads + h) * kKD + d;
-          const float dg = sG[b * kBC + s][d] - sG[g_mid_row][d];
+          const float dg = gk_log2[idx] - sGref[d];
           const float ep = Ex2(dg);
           const float em = Ex2(-dg);
           const float qv = q[idx];
@@ -229,7 +237,7 @@ __global__ void __launch_bounds__(256)
           scratch.diag.kb[s][d_loc] = 0.0F;
         }
       }
-      __syncthreads();
+      LdsBarrier();
 
       if (c16 <= r16 && tb + r16 < n) {
 #pragma unroll 8
@@ -239,7 +247,7 @@ __global__ void __launch_bounds__(256)
           ak += scratch.diag.ka[r16][d] * kbv;
         }
       }
-      __syncthreads();
+      LdsBarrier();
     }
     if (tb + r16 < n) {
       const size_t out_row =
@@ -249,7 +257,7 @@ __global__ void __launch_bounds__(256)
     // Store strictly lower Akk_bb into sAi[b] temporarily for forward subst.
     sAi[b][r16][c16] = (c16 < r16 && tb + r16 < n) ? ak * sBeta[gi] : 0.0F;
   }
-  __syncthreads();
+  LdsBarrier();
 
   // Parallel forward substitution: 64 threads (4 blocks x 16 cols) invert
   // all four (I + Akk_bb) diagonal blocks simultaneously.
@@ -266,9 +274,10 @@ __global__ void __launch_bounds__(256)
     for (int row = 0; row < kBC; ++row)
       sAi[b][row][col] = vcol[row];
   }
-  __syncthreads();
+  LdsBarrier();
 
-  // 3. Six off-diagonal 16x16 blocks via FP16 WMMA.
+  // 3. Six off-diagonal 16x16 blocks via 8-wave FP16 WMMA (4 K-split waves
+  // each for Aqk and Akk).
   // Pair index mapping: (1,0)->0, (2,0)->1, (2,1)->2, (3,0)->3, (3,1)->4,
   // (3,2)->5.
   int pair_idx = 0;
@@ -276,23 +285,27 @@ __global__ void __launch_bounds__(256)
     const uint32_t ta = t0 + a * kBC;
     const bool a_live = ta < n;
     if (a_live) {
+      if (tid < kKD) {
+        sGref[tid] = gk_log2[(static_cast<size_t>(ta) * heads + h) * kKD + tid];
+      }
+      LdsBarrier();
       for (int e = tid; e < kBC * kKD; e += 256) {
         const int s = e / kKD;
         const int d = e % kKD;
         const bool ok = ta + s < n;
         const size_t idx =
             ((static_cast<size_t>(ta) + s) * heads + h) * kKD + d;
-        const float ed = ok ? Ex2(sG[a * kBC + s][d] - sG[a * kBC][d]) : 0.0F;
+        const float ed = ok ? Ex2(gk_log2[idx] - sGref[d]) : 0.0F;
         scratch.inter.qa[s][d] = ok ? F2H(q[idx] * ed) : 0;
         scratch.inter.ka[s][d] = ok ? F2H(k[idx] * ed) : 0;
       }
     }
-    __syncthreads();
+    LdsBarrier();
 
     for (int b = 0; b < a; ++b, ++pair_idx) {
       if (!a_live) {
         sOff[pair_idx][r16][c16] = 0.0F;
-        __syncthreads();
+        LdsBarrier();
         continue;
       }
       const uint32_t tb = t0 + b * kBC;
@@ -302,41 +315,56 @@ __global__ void __launch_bounds__(256)
         const bool ok = tb + s < n;
         const size_t idx =
             ((static_cast<size_t>(tb) + s) * heads + h) * kKD + d;
-        const float ed = ok ? Ex2(sG[a * kBC][d] - sG[b * kBC + s][d]) : 0.0F;
+        const float ed = ok ? Ex2(sGref[d] - gk_log2[idx]) : 0.0F;
         scratch.inter.kb[s][d] = ok ? F2H(k[idx] * ed) : 0;
       }
-      __syncthreads();
+      LdsBarrier();
 
-      // Wave 0 computes Aqk_ab = qa @ kb^T; wave 1 computes Akk_ab = ka @ kb^T.
-      if (wv == 0 || wv == 1) {
-        const uint16_t* lhs =
-            wv == 0 ? &scratch.inter.qa[0][0] : &scratch.inter.ka[0][0];
-        f8 acc = f8{0, 0, 0, 0, 0, 0, 0, 0};
+      // Waves 0..3 split K=128 into 4 slices of 32 for Aqk; waves 4..7 for Akk.
+      const int is_k = wv >> 2;
+      const int kw = wv & 3;
+      const uint16_t* lhs =
+          is_k == 0 ? &scratch.inter.qa[0][0] : &scratch.inter.ka[0][0];
+      f8 acc = f8{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
-        for (int kt = 0; kt < 8; ++kt) {
-          const v8u af = Ld16(lhs, ll, kLDR, 16 * kt);
-          const v8u bf = Ld16(&scratch.inter.kb[0][0], ll, kLDR, 16 * kt);
-          acc = WmmaF16(af, bf, acc);
+      for (int kt = 0; kt < 2; ++kt) {
+        const int col = 16 * (2 * kw + kt);
+        const v8u af = Ld16(lhs, ll, kLDR, col);
+        const v8u bf = Ld16(&scratch.inter.kb[0][0], ll, kLDR, col);
+        acc = WmmaF16(af, bf, acc);
+      }
+      if (kw > 0) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          const int row = 2 * r + half;
+          sRed[is_k][kw - 1][row][ll] = acc[r];
         }
-        if (wv == 0) {
+      }
+      LdsBarrier();
+      if (kw == 0) {
+        if (is_k == 0) {
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
             const int row = 2 * r + half;
+            const float sum = acc[r] + sRed[0][0][row][ll] +
+                              sRed[0][1][row][ll] + sRed[0][2][row][ll];
             if (ta + row < n) {
               Aqk[((static_cast<size_t>(ta) + row) * heads + h) * kBT +
-                  b * kBC + ll] = F2H(acc[r] * scale);
+                  b * kBC + ll] = F2H(sum * scale);
             }
           }
         } else {
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
             const int row = 2 * r + half;
+            const float sum = acc[r] + sRed[1][0][row][ll] +
+                              sRed[1][1][row][ll] + sRed[1][2][row][ll];
             const float bv = ta + row < n ? sBeta[a * kBC + row] : 0.0F;
-            sOff[pair_idx][row][ll] = acc[r] * bv;
+            sOff[pair_idx][row][ll] = sum * bv;
           }
         }
       }
-      __syncthreads();
+      LdsBarrier();
     }
   }
 

@@ -217,7 +217,7 @@ private:
   bool HcPre(const DeviceTensor& fn, const DeviceTensor& scale,
              const DeviceTensor& base, const DeviceTensor& norm, int il,
              const char* pre_name, const char* norm_name,
-             bool flat_ready = false);
+             bool flat_ready = false, bool need_xn = true);
   bool Kda(const LayerWeights& L, std::uint32_t slot, int il);
   bool Mla(const LayerWeights& L, std::uint32_t slot, int il);
   bool Indexer(const LayerWeights& L, std::uint32_t slot, int il);
