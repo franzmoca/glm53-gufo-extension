@@ -21,6 +21,7 @@ namespace {
 
 constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
+constexpr int kTypeBF16 = 30;
 constexpr std::uint32_t kHc = 4;
 constexpr std::uint32_t kMixes = (2 + kHc) * kHc;
 
@@ -89,10 +90,8 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
   s->router = s->Alloc(T * c.n_expert);
   s->weights = s->Alloc(T * c.n_expert_used);
   s->ids = reinterpret_cast<std::int32_t*>(s->Alloc(T * c.n_expert_used));
-  s->gate = s->Alloc(S * ff);
-  s->up = s->Alloc(S * ff);
-  s->act = s->Alloc(S * ff);
-  // A block is either KDA or MLA, so their workspaces share one arena.
+  // Attention (KDA or MLA) and FFN never run concurrently, so their large
+  // per-slice workspaces share one arena (saves ~640 MiB at S=2048).
   {
     struct Part {
       void** dst;
@@ -133,6 +132,12 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
         {reinterpret_cast<void**>(&s->lat), S * heads * lat},
         {reinterpret_cast<void**>(&s->vout), S * heads * c.mla_head_dim},
     };
+    const std::vector<Part> ffn = {
+        {reinterpret_cast<void**>(&s->gate), S * ff},
+        {reinterpret_cast<void**>(&s->up), S * ff},
+        {reinterpret_cast<void**>(&s->act), S * ff},
+        {reinterpret_cast<void**>(&s->y), S * c.n_expert_used * dm},
+    };
     constexpr std::size_t kAlign = 64;  // floats: 256-byte parts
     const auto span = [&](const std::vector<Part>& parts) {
       std::size_t total = 0;
@@ -140,8 +145,8 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
         total += (part.floats + kAlign - 1) / kAlign * kAlign;
       return total;
     };
-    float* arena = s->Alloc(std::max(span(kda), span(mla)));
-    for (const auto* parts : {&kda, &mla}) {
+    float* arena = s->Alloc(std::max({span(kda), span(mla), span(ffn)}));
+    for (const auto* parts : {&kda, &mla, &ffn}) {
       std::size_t at = 0;
       for (const Part& part : *parts) {
         *part.dst = part.floats != 0 && arena != nullptr ? arena + at : nullptr;
@@ -151,15 +156,17 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
     s->kda_scratch = kda_wmma_ptr;
   }
   s->sh_act = s->Alloc(static_cast<std::size_t>(kVerifyMax) * c.d_ff_shexp);
-  s->y = s->Alloc(S * c.n_expert_used * dm);
   s->shared = s->Alloc(S * dm);
   s->mean = s->Alloc(T * dm);
   s->logits = s->Alloc(c.n_vocab);
   s->logits_rows_cap = 1;
-  // FP16 routed prefill: halves are allocated as floats (twice the room).
+  // FP16 buffers sized in uint16_t (2 elements per float).
   const std::size_t slots = S * c.n_expert_used;
-  s->x_half = reinterpret_cast<std::uint16_t*>(s->Alloc(T * dm));
-  s->mid_half = reinterpret_cast<std::uint16_t*>(s->Alloc(slots * c.d_ff_exp));
+  s->x_half = reinterpret_cast<std::uint16_t*>(s->Alloc((T * dm + 1) / 2));
+  const std::size_t mid_halves =
+      std::max<std::size_t>(slots * c.d_ff_exp, S * c.q_lora_rank);
+  s->mid_half =
+      reinterpret_cast<std::uint16_t*>(s->Alloc((mid_halves + 1) / 2));
   s->plan_rows = reinterpret_cast<std::int32_t*>(s->Alloc(slots));
   s->plan_bounds = reinterpret_cast<std::int32_t*>(s->Alloc(c.n_expert + 1));
   s->plan_tiles =
@@ -318,11 +325,13 @@ std::unique_ptr<Decoder> Decoder::Create(
   const std::size_t ih = c.indexer_head_dim;
   const std::size_t max_pools = max_context / c.indexer_kpool + 1;
 
+  const bool need_fp32_mla = c.n_head != 64;
   d->slot_.resize(c.n_layer);
   for (std::uint32_t il = 0; il < c.n_layer; ++il) {
     if (c.is_mla[il]) {
       d->slot_[il] = static_cast<std::uint32_t>(d->mla_cache_.size());
-      d->mla_cache_.push_back(d->Alloc(max_context * lat));
+      d->mla_cache_.push_back(need_fp32_mla ? d->Alloc(max_context * lat)
+                                            : nullptr);
       d->mla_cache_f16_.push_back(reinterpret_cast<std::uint16_t*>(
           d->Alloc((max_context * lat + 1) / 2)));
       d->idx_keys_.push_back(d->Alloc(max_context * ih));
@@ -337,7 +346,8 @@ std::unique_ptr<Decoder> Decoder::Create(
   }
   if (d->mtp_enabled_) {
     d->mtp_slot_ = static_cast<std::uint32_t>(d->mla_cache_.size());
-    d->mla_cache_.push_back(d->Alloc(max_context * lat));
+    d->mla_cache_.push_back(need_fp32_mla ? d->Alloc(max_context * lat)
+                                          : nullptr);
     d->mla_cache_f16_.push_back(reinterpret_cast<std::uint16_t*>(
         d->Alloc((max_context * lat + 1) / 2)));
     d->idx_keys_.push_back(d->Alloc(max_context * ih));
@@ -473,7 +483,8 @@ bool Decoder::Matvec(const DeviceTensor& w, const float* x, float* y) {
   const auto K = static_cast<std::uint32_t>(w.dims[0]);
   const auto M = static_cast<std::uint32_t>(w.dims[1]);
   int status = 0;
-  if (w.type == kTypeF32 || (w.type == kTypeQ8_0 && K % 256 != 0)) {
+  if (w.type == kTypeF32 || w.type == kTypeBF16 ||
+      (w.type == kTypeQ8_0 && K % 256 != 0)) {
     if (w.type == kTypeQ8_0 && n_ > kVerifyMax && K > 0 && K % 128 == 0 &&
         M > 0) {
       status = glm53_dense_f16(w.type, w.ptr, x, y, M, n_, K, 1, 0, stream_);
@@ -908,7 +919,8 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
     ok = ok && glm53_rmsnorm(kv_, F32(L.attn_kv_a_norm), kv_, lat, 1, c.rms_eps,
                              stream_) == 0;
   } else {
-    float* rows = cache + static_cast<std::size_t>(pos_) * lat;
+    float* rows =
+        cache != nullptr ? cache + static_cast<std::size_t>(pos_) * lat : kv_;
     std::uint16_t* rows_f16 = cache_f16 + static_cast<std::size_t>(pos_) * lat;
     ok = ok &&
          glm53_rmsnorm(kv_, F32(L.attn_kv_a_norm), rows, lat, n_, c.rms_eps,
@@ -1589,7 +1601,10 @@ bool Decoder::RunMtp(const std::int32_t* tokens, const float* h_in,
     const std::uint32_t ih = c.indexer_head_dim;
     const std::uint32_t kp = c.indexer_kpool;
     const bool prefill_half = n > kVerifyMax;
-    float* rows = mla_cache_[mtp_slot_] + static_cast<std::size_t>(pos_) * lat;
+    float* rows =
+        mla_cache_[mtp_slot_] != nullptr
+            ? mla_cache_[mtp_slot_] + static_cast<std::size_t>(pos_) * lat
+            : kv_;
     std::uint16_t* rows_f16 =
         mla_cache_f16_[mtp_slot_] + static_cast<std::size_t>(pos_) * lat;
     float* keys = idx_keys_[mtp_slot_];
@@ -2033,7 +2048,7 @@ bool Decoder::FinishRestore(std::string* error) {
       continue;
     const std::uint32_t slot = slot_[il];
     const LayerWeights& L = model_.layers()[il];
-    if (pos_ > 0 &&
+    if (pos_ > 0 && mla_cache_[slot] != nullptr &&
         glm53_to_half(mla_cache_[slot], mla_cache_f16_[slot],
                       static_cast<std::uint64_t>(pos_) * lat, stream_) != 0) {
       if (error)
@@ -2052,7 +2067,8 @@ bool Decoder::FinishRestore(std::string* error) {
     const std::uint32_t mtp_rows = pos_ - 1;
     const std::uint32_t mtp_pools = mtp_rows / kp;
     const LayerWeights& L = model_.mtp();
-    if (glm53_to_half(mla_cache_[mtp_slot_], mla_cache_f16_[mtp_slot_],
+    if (mla_cache_[mtp_slot_] != nullptr &&
+        glm53_to_half(mla_cache_[mtp_slot_], mla_cache_f16_[mtp_slot_],
                       static_cast<std::uint64_t>(mtp_rows) * lat,
                       stream_) != 0) {
       if (error)

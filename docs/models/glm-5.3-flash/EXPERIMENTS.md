@@ -1207,3 +1207,36 @@ per arm, `accelerator-performance`):
 | MTP `pp2048` (tok/s) | 577.09 (warm arm) | **586.06** (`585.68, 586.44`) | **+1.56%** | **+4.69%** |
 | AR `tg128` (tok/s) | 20.04 (`20.02, 20.07`) | **20.06** (`20.07, 20.06`) | +0.09% | **+0.88%** |
 | MTP `tg128` (tok/s) | 62.27 (`62.28, 62.26`) | 61.94 (`61.96, 61.93`) | -0.52% | -1.28% |
+
+## E35 — BF16 weight support & session/scratch memory sweep
+
+1. **BF16 dense weight & embedding support (`kernels/rocm/glm53_ops.hip.cpp`,
+   `runtime/glm53_decode.cpp`, `runtime/glm53_model.cpp`)**:
+   - Added `MatvecBF16BatchKernel<kN>` (`n <= 16`) and `GemmBF16TiledKernel`
+     (`n > 16`, exact FP32-accumulated `64×64×16` register-tiled GEMM) for
+     GGML `BF16` (type 30) weights, plus `kBF16` row dequantization in
+     `Model::Embed`, enabling GLM-5.3-Flash finetune GGUFs (e.g. bartowski's
+     Bartowski IQ3_XXS fine-tune) that keep KDA low-rank gates (`ssm_beta`,
+     `ssm_f_a/b`, `ssm_g_a/b`) in BF16.
+2. **FP16-only MLA KV cache for `n_head == 64` (`runtime/glm53_decode.{hpp,cpp}`,
+   `kernels/rocm/glm53_ops.hip.cpp`, `continuation_adapter.cpp`, `runner.cpp`)**:
+   - Dropped the duplicate FP32 `mla_cache_` allocation when `n_head == 64`
+     (WMMA/causal/split-K attention only reads `mla_cache_f16_`), bumped
+     `kMlaRows`/`kMtpMlaRows` prompt-cache `layout_version` to 2 with FP16 row
+     bytes, skipped `glm53_to_half` in `FinishRestore`, and updated
+     `CheckpointBytes` in `runner.cpp`.
+   - Saves **768 MiB** at 32K context, **3.0 GiB** at 128K, and **6.0 GiB** at
+     256K in session VRAM, and halves MLA KV rows in the prompt cache.
+3. **FFN scratch arena aliasing & exact FP16 buffer sizing
+   (`runtime/glm53_decode.cpp`)**:
+   - Aliased FFN `gate`, `up`, `act`, and `y` (`~640 MiB` at `S=2048`) into the
+     existing KDA/MLA scratch arena, and sized `x_half` and `mid_half` in
+     `uint16_t` elements instead of `float` (`-80 MiB`).
+
+Verification:
+- All 5 `glm53flash.*` unit tests pass; `git clang-format` clean.
+- Greedy 64-token MTP output on resident `UD-Q2_K_XL` is bit-identical to
+  baseline AR.
+- Measured session + scratch + prompt-cache delta on resident `UD-Q2_K_XL`
+  (MTP, 32K ctx): **-1,361 MiB (-1.33 GiB)** freed at 32K context (up to
+  **~6.7 GiB** at 256K context).

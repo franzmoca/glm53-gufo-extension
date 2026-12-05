@@ -537,6 +537,14 @@ void Model::Embed(std::int32_t id, float* out) const {
     case core::GgmlType::kF32:
       std::copy_n(reinterpret_cast<const float*>(row), d, out);
       break;
+    case core::GgmlType::kBF16: {
+      const auto* src = reinterpret_cast<const std::uint16_t*>(row);
+      for (std::size_t i = 0; i < d; ++i) {
+        const std::uint32_t bits = static_cast<std::uint32_t>(src[i]) << 16;
+        std::memcpy(out + i, &bits, sizeof(float));
+      }
+      break;
+    }
     default:
       std::fill_n(out, d, 0.0F);
       break;

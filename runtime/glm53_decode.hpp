@@ -111,7 +111,11 @@ public:
   bool Keep(std::uint32_t kept, std::string* error);
   [[nodiscard]] bool mtp_enabled() const noexcept { return mtp_enabled_; }
   [[nodiscard]] void* MtpKvRows() const {
-    return mtp_enabled_ ? mla_cache_.at(mtp_slot_) : nullptr;
+    if (!mtp_enabled_)
+      return nullptr;
+    return mla_cache_.at(mtp_slot_) != nullptr
+               ? static_cast<void*>(mla_cache_.at(mtp_slot_))
+               : static_cast<void*>(mla_cache_f16_.at(mtp_slot_));
   }
   [[nodiscard]] void* MtpIdxKeyRows() const {
     return mtp_enabled_ ? idx_keys_.at(mtp_slot_) : nullptr;
@@ -169,7 +173,9 @@ public:
     return static_cast<std::uint32_t>(kda_state_.size());
   }
   [[nodiscard]] void* MlaKvRows(std::uint32_t mla_idx) const {
-    return mla_cache_.at(mla_idx);
+    return mla_cache_.at(mla_idx) != nullptr
+               ? static_cast<void*>(mla_cache_.at(mla_idx))
+               : static_cast<void*>(mla_cache_f16_.at(mla_idx));
   }
   [[nodiscard]] void* IdxKeyRows(std::uint32_t mla_idx) const {
     return idx_keys_.at(mla_idx);
