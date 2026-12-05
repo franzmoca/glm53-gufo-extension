@@ -1767,3 +1767,28 @@ event waits) and ~1 ms a token of them is a 6.7 us pause after each
 other kernels. By duration: kernels of 60 us or more are followed by
 6.6-8.1 us, shorter ones by ~2 us, whatever their grid: a lead for the
 kernels, in the backlog.
+
+## E53 — Cache-sized chunks for GLM's dense prefill shapes: no change
+
+Backlog item "Last-level-cache chunking". `dense_f16_kernel` already orders
+its workgroups by ds41 E108's rule (`dense_chunks`, ported with the kernel
+in E2): weights over 32 MiB run in 5 MiB row chunks when the batch's
+activations stay under 8 MiB, or over 12 MiB of token tiles when the
+weights reach 64 MiB. At GLM's 2,048-row streamed slices the FP16
+activations are 16 MiB, so the 34 MiB KDA projections keep one sweep per
+tile. `GLM53_DENSE_ORDER="R,T"` (new, experiments) forces R MiB row chunks
+over T MiB of tiles for every weight over 32 MiB. `rocprofv3` kernel traces
+of streamed `gufo bench -p 4096 -n 1`, dense kernels summed, in run order:
+
+| Run | Dense total | Q8_0, grid 1,024 | Q6_K, grid 256 | pp4096 |
+| --- | ---: | ---: | ---: | ---: |
+| default | 2,889 ms | 757 | 171 | 482.9 tok/s |
+| 5 MiB x all tiles | 2,949 ms | 681 | 279 | 486.4 |
+| 5 MiB x 12 MiB | 2,734 ms | 646 | 192 | 496.1 |
+| 10 MiB x all tiles | 2,976 ms | 724 | 232 | 487.3 |
+| 5 MiB x 12 MiB | 2,741 ms | 644 | 195 | 496.7 |
+| default | 2,685 ms | 645 | 172 | 493.2 |
+
+The first default run was slow (its large Q8_0 shape 757 against 645 ms
+later); repeated, the default matches forced chunking on Q8_0 and is faster
+on Q6_K. No change.

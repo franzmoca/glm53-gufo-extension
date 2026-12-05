@@ -30,6 +30,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <utility>
 
 #include "glm53_dense_f16.h"
 
@@ -745,10 +747,26 @@ int dense_launch(const DenseArgs& a, const DenseChunks* order,
   }
   if (full) {
     const uint64_t row_bytes = (uint64_t)a.k / F::kBlockK * F::kBlockBytes;
-    const DenseChunks c =
+    DenseChunks c =
         order ? *order
               : dense_chunks(kRows * row_bytes,
                              (uint64_t)kTile * a.k * sizeof(X), blocks, full);
+    // GLM53_DENSE_ORDER="R,T" (MiB; experiments): weights over the 32 MiB
+    // cache run in R MiB row chunks over T MiB of token tiles (T 0: all).
+    static const std::pair<uint64_t, uint64_t> forced = [] {
+      const char* env = std::getenv("GLM53_DENSE_ORDER");
+      if (env == nullptr)
+        return std::pair<uint64_t, uint64_t>{0, 0};
+      char* end = nullptr;
+      const uint64_t r = std::strtoull(env, &end, 10);
+      const uint64_t t = (end && *end == ',') ? std::strtoull(end + 1, nullptr, 10) : 0;
+      return std::pair<uint64_t, uint64_t>{r << 20, t << 20};
+    }();
+    if (!order && forced.first && kRows * row_bytes * blocks > (32ull << 20)) {
+      const uint64_t tile_bytes = (uint64_t)kTile * a.k * sizeof(X);
+      c.rows = (uint32_t)std::max<uint64_t>(1, forced.first / (kRows * row_bytes));
+      c.tiles = forced.second ? (uint32_t)std::max<uint64_t>(1, forced.second / tile_bytes) : full;
+    }
     dense_f16_kernel<F, true, X, Y>
         <<<dim3(blocks * full * a.groups), kThreads, 0, stream>>>(
             a.w, xt, yt, a.m, a.n, a.k, a.groups, 0, a.w2, y2, a.m2, blocks,
