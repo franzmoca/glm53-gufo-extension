@@ -39,7 +39,8 @@ from pathlib import Path
 from gguf import GGUFReader
 
 FIRST_STREAMED = 3  # blk.0-2 are dense
-N_LAYER = 42  # blk.3-44
+TRUNK_LAYERS = 42  # blk.3-44
+ALL_LAYERS = 43  # blk.3-45 (includes blk.45 MTP)
 ALIGN = 4096
 HEADER = 8192
 MAGIC = b"GUFOETL1"
@@ -57,7 +58,7 @@ def shards(first: Path) -> list[Path]:
     return [Path(f"{match[1]}-{i:05d}-of-{match[2]}.gguf") for i in range(1, int(match[2]) + 1)]
 
 
-def expert_spans(paths: list[Path]):
+def expert_spans(paths: list[Path], n_layer: int):
     """{layer: [(shard, offset of expert 0, expert bytes)] for gate, up, down}, and the expert count."""
     spans, counts = {}, set()
     for index, path in enumerate(paths):
@@ -66,17 +67,17 @@ def expert_spans(paths: list[Path]):
             if not match:
                 continue
             layer = int(match[1]) - FIRST_STREAMED
-            if not 0 <= layer < N_LAYER:
-                continue  # the MTP block stays resident
+            if not 0 <= layer < n_layer:
+                continue
             experts = int(t.shape[-1])
             counts.add(experts)
             if t.n_bytes % experts:
                 raise SystemExit(f"{t.name}: {t.n_bytes} bytes over {experts} experts")
             spans.setdefault(layer, [None] * 3)[PROJ.index(match[2])] = (
                 index, int(t.data_offset), int(t.n_bytes) // experts)
-    if sorted(spans) != list(range(N_LAYER)) or any(None in v for v in spans.values()):
+    if sorted(spans) != list(range(n_layer)) or any(None in v for v in spans.values()):
         raise SystemExit(f"expected gate, up and down experts in blk.{FIRST_STREAMED}-"
-                         f"{FIRST_STREAMED + N_LAYER - 1}")
+                         f"{FIRST_STREAMED + n_layer - 1}")
     if len(counts) != 1:
         raise SystemExit("every expert tensor needs the same expert count")
     return spans, counts.pop()
@@ -118,15 +119,18 @@ def main() -> int:
                         help="output file on the second drive; link it as MODEL.gguf.expert-tails")
     parser.add_argument("--head", type=float, default=0.5,
                         help="smallest share of each projection read from the GGUF (default 0.5)")
+    parser.add_argument("--no-mtp", action="store_true",
+                        help="pack only trunk blk.3-44 (42 layers) and leave blk.45 MTP resident")
     args = parser.parse_args()
     if not 0.0 < args.head < 1.0:
         parser.error("--head must be between 0 and 1")
+    n_layer = TRUNK_LAYERS if args.no_mtp else ALL_LAYERS
     paths = shards(args.model)
-    spans, n_expert = expert_spans(paths)
+    spans, n_expert = expert_spans(paths, n_layer)
 
     table, first_record, record_bytes = {}, {}, {}
     offset = HEADER
-    for layer in range(N_LAYER):
+    for layer in range(n_layer):
         record = 0
         for p, (shard, base, size) in enumerate(spans[layer]):
             # A page-aligned cut lets the tail's direct read land in place in
@@ -141,23 +145,23 @@ def main() -> int:
     total = offset
 
     header = bytearray(HEADER)
-    struct.pack_into("<8sIIIII", header, 0, MAGIC, VERSION, N_LAYER, n_expert,
+    struct.pack_into("<8sIIIII", header, 0, MAGIC, VERSION, n_layer, n_expert,
                      round(args.head * 1e6), len(paths))
     pos = 28
     for path in paths:
         struct.pack_into("<Q", header, pos, path.stat().st_size)
         pos += 8
-    for layer in range(N_LAYER):
+    for layer in range(n_layer):
         for p in range(3):
             struct.pack_into("<QQQQI", header, pos, *table[layer, p])
             pos += 36
-    for layer in range(N_LAYER):
+    for layer in range(n_layer):
         struct.pack_into("<QQ", header, pos, first_record[layer], record_bytes[layer])
         pos += 16
     if pos > HEADER:
         raise SystemExit("header overflow")
 
-    print(f"{N_LAYER} layers x {n_expert} experts, head share {args.head:.2f}: "
+    print(f"{n_layer} layers x {n_expert} experts, head share {args.head:.2f}: "
           f"{total / 2**30:.2f} GiB to {args.out}")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.out.with_name(args.out.name + ".partial")
@@ -172,7 +176,7 @@ def main() -> int:
         os.ftruncate(out, total)
         os.pwrite(out, bytes(header), 0)
         done = 0
-        for layer in range(N_LAYER):
+        for layer in range(n_layer):
             for p in range(3):
                 size, cut, _, base, shard = table[layer, p]
                 piece = sum(table[layer, q][2] for q in range(p))

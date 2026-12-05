@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
@@ -280,6 +281,23 @@ std::vector<expert_stream::Ranked> SeedRanking(const Config& c,
   return ranked;
 }
 
+// Reads the layer count from a GUFOETL1 .expert-tails header, or 0 if absent /
+// unreadable.
+std::uint32_t PeekTailsLayers(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return 0;
+  std::uint8_t h[16] = {};
+  if (!in.read(reinterpret_cast<char*>(h), sizeof(h)))
+    return 0;
+  if (std::memcmp(h, "GUFOETL1", 8) != 0)
+    return 0;
+  return static_cast<std::uint32_t>(h[12]) |
+         (static_cast<std::uint32_t>(h[13]) << 8) |
+         (static_cast<std::uint32_t>(h[14]) << 16) |
+         (static_cast<std::uint32_t>(h[15]) << 24);
+}
+
 // Where tensor `t` is in the shard files: its shard's handle and the offset
 // of its data in that file (each region maps a whole shard from byte 0).
 bool TensorFile(const core::GgufReader& r, const core::GgufTensorInfo& t,
@@ -337,14 +355,28 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     if (!QueueLayer(q, c, il, &m->layers_[il]))
       return nullptr;
   }
-  if (c.nextn_layers > 0 && !QueueLayer(q, c, c.n_layer, &m->mtp_)) {
+  if (options.load_mtp && c.nextn_layers > 0 &&
+      !QueueLayer(q, c, c.n_layer, &m->mtp_)) {
     return nullptr;
   }
 
   if (options.stream_experts) {
-    // The trunk's routed experts: three pieces (gate, up, down) per expert,
-    // read from the shards, and left out of the upload.
-    const std::uint32_t moe_layers = c.n_layer - c.leading_dense;
+    // Stream the trunk's routed experts (blk.3 to blk.44), plus blk.45's
+    // routed experts when present and not excluded by an older 42-layer
+    // .expert-tails file.
+    const std::uint32_t trunk_moe_layers = c.n_layer - c.leading_dense;
+    const std::string tails = gguf_path.string() + ".expert-tails";
+    const std::uint32_t tails_layers = PeekTailsLayers(tails);
+    const bool has_mtp_tensors =
+        c.nextn_layers > 0 && r.FindTensor("blk." + std::to_string(c.n_layer) +
+                                           ".ffn_gate_exps.weight") != nullptr;
+    const bool include_mtp_layer =
+        has_mtp_tensors && (tails_layers == trunk_moe_layers + 1 ||
+                            (tails_layers == 0 && options.load_mtp));
+    const std::uint32_t moe_layers =
+        trunk_moe_layers + (include_mtp_layer ? 1 : 0);
+    m->stream_mtp_experts_ = include_mtp_layer && options.load_mtp;
+
     expert_stream::Layout layout;
     layout.experts = c.n_expert;
     layout.top_k = c.n_expert_used;
@@ -355,25 +387,58 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     layout.read_margin_bytes = kExpertReadMargin;
     layout.layers.resize(moe_layers);
     std::vector<const DeviceTensor*> streamed;
-    for (std::uint32_t l = 0; l < moe_layers; ++l) {
-      LayerWeights& L = m->layers_[c.leading_dense + l];
-      for (const DeviceTensor* t :
-           {&L.ffn_gate_exps, &L.ffn_up_exps, &L.ffn_down_exps}) {
-        const auto it =
-            std::find_if(q.list().begin(), q.list().end(),
-                         [&](const Pending& u) { return u.dst == t; });
+    auto add_layer = [&](std::uint32_t store_l, std::uint32_t blk_idx,
+                         LayerWeights* L) -> bool {
+      if (L != nullptr) {
+        for (const DeviceTensor* t :
+             {&L->ffn_gate_exps, &L->ffn_up_exps, &L->ffn_down_exps}) {
+          const auto it =
+              std::find_if(q.list().begin(), q.list().end(),
+                           [&](const Pending& u) { return u.dst == t; });
+          expert_stream::Piece piece;
+          if (it == q.list().end() || t->bytes % c.n_expert != 0 ||
+              !TensorFile(r, *it->info, &piece)) {
+            if (error) {
+              *error = "glm53: cannot stream the experts of blk." +
+                       std::to_string(blk_idx);
+            }
+            return false;
+          }
+          piece.bytes = t->bytes / c.n_expert;
+          layout.layers[store_l].push_back(piece);
+          streamed.push_back(t);
+        }
+        return true;
+      }
+      // AR mode with a 43-layer tails file: declare blk.45's pieces from GGUF
+      // metadata so AttachTails matches the 43-layer header without uploading
+      // blk.45's dense weights.
+      const std::string p = "blk." + std::to_string(blk_idx) + ".";
+      for (const char* suffix : {"ffn_gate_exps.weight", "ffn_up_exps.weight",
+                                 "ffn_down_exps.weight"}) {
+        const auto* info = r.FindTensor(p + suffix);
         expert_stream::Piece piece;
-        if (it == q.list().end() || t->bytes % c.n_expert != 0 ||
-            !TensorFile(r, *it->info, &piece)) {
+        if (info == nullptr || info->size_bytes % c.n_expert != 0 ||
+            !TensorFile(r, *info, &piece)) {
           if (error) {
             *error = "glm53: cannot stream the experts of blk." +
-                     std::to_string(c.leading_dense + l);
+                     std::to_string(blk_idx);
           }
-          return nullptr;
+          return false;
         }
-        piece.bytes = t->bytes / c.n_expert;
-        layout.layers[l].push_back(piece);
-        streamed.push_back(t);
+        piece.bytes = info->size_bytes / c.n_expert;
+        layout.layers[store_l].push_back(piece);
+      }
+      return true;
+    };
+    for (std::uint32_t l = 0; l < trunk_moe_layers; ++l) {
+      if (!add_layer(l, c.leading_dense + l, &m->layers_[c.leading_dense + l]))
+        return nullptr;
+    }
+    if (include_mtp_layer) {
+      if (!add_layer(trunk_moe_layers, c.n_layer,
+                     options.load_mtp ? &m->mtp_ : nullptr)) {
+        return nullptr;
       }
     }
     auto& list = q.list();
@@ -408,7 +473,6 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     // MODEL.gguf.expert-tails (tools/glm53/pack_expert_tails.py), usually a
     // symlink to a second drive, serves the back part of every read; the
     // store checks it against the layout and otherwise reads only the GGUF.
-    const std::string tails = gguf_path.string() + ".expert-tails";
     if (std::error_code ec; std::filesystem::exists(tails, ec))
       m->expert_tails_ = m->expert_store_->AttachTails(tails.c_str());
   }

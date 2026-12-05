@@ -1567,11 +1567,15 @@ bool Decoder::RunMtp(const std::int32_t* tokens, const float* h_in,
     const DeviceTensor& head_norm = L.shared_head_norm.ptr != nullptr
                                         ? L.shared_head_norm
                                         : model_.output_norm();
+    const int mtp_il = static_cast<int>(c.n_layer);
+    if (const int el = model_.expert_layer(mtp_il); el >= 0) {
+      model_.expert_store()->Expect(static_cast<std::uint32_t>(el));
+    }
     ok = ok && Mla(L, mtp_slot_, -1) &&
          glm53_add(out_, cur_, cur_, n * dm, stream_) == 0 &&
          glm53_rmsnorm(cur_, F32(L.ffn_norm), xn_, dm, n, c.rms_eps, stream_) ==
              0 &&
-         Ffn(L, -1) && glm53_add(out_, cur_, cur_, n * dm, stream_) == 0 &&
+         Ffn(L, mtp_il) && glm53_add(out_, cur_, cur_, n * dm, stream_) == 0 &&
          glm53_rmsnorm(cur_, F32(head_norm), h_out, dm, n, c.rms_eps,
                        stream_) == 0;
     if (ok && compute_logits) {

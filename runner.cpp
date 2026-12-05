@@ -792,6 +792,9 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
   }
 
   LoadOptions load_options;
+  const bool use_mtp =
+      options.speculative.backend == ext::TextSpeculativeBackend::kMtp;
+  load_options.load_mtp = use_mtp;
   if (const auto* stream =
           ext::FindOption<bool>(options.provider_options, "--stream-experts")) {
     load_options.stream_experts = *stream;
@@ -819,8 +822,6 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
   }
   std::shared_ptr<Model> model(std::move(loaded));
 
-  const bool use_mtp =
-      options.speculative.backend == ext::TextSpeculativeBackend::kMtp;
   if (use_mtp && !model->has_mtp()) {
     set_error(
         "GLM-5.3 Flash: --speculative mtp requested, but GGUF has no blk.45 "
@@ -847,7 +848,11 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
         reader->GetMetadataString("general.name").value_or("GLM 5.3 Flash"));
     auto encoder = vision::Encoder::Open(
         options.model_path, options.vision_model_path, model->config().d_model);
-    if (encoder != nullptr) {
+    // When streaming experts without an explicit --mmproj, defer the 1.13 GiB
+    // vision weight upload until the first image prompt so text-only workloads
+    // keep that memory for the expert cache.
+    if (encoder != nullptr && (model->expert_store() == nullptr ||
+                               !options.vision_model_path.empty())) {
       encoder->Upload();
       (void)encoder->identity();
     }

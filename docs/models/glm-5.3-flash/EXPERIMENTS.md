@@ -1031,3 +1031,43 @@ Note: with the 1.13 GB vision sidecar auto-loaded beside `UD-Q3_K_XL`, the
 default 2 GiB `kExpertHeadroomBytes` granted ~97.7 GiB and triggered kernel
 page-reclaim thrashing during seeding (>15 min stall); capping at 90 GiB seeded
 in 17.3 s.
+
+## E31: Streamed `UD-Q3_K_XL` cache expansion (lazy vision upload, skip `blk.45` in AR, stream `blk.45` MTP experts)
+
+Three changes freeing 4.25–4.45 GiB of VRAM for the streamed expert cache
+without changing `kExpertHeadroomBytes` (2 GiB):
+
+1. **Lazy vision upload (`runner.cpp`)**: when `--stream-experts` is set and
+   `--mmproj` was not explicitly passed, skip eager `encoder->Upload()` at
+   startup (`vision_bytes = 0`; the 1.13 GB sidecar uploads lazily on the
+   first image prompt).
+2. **Skip `blk.45` in AR (`runtime/glm53_model.hpp`, `runtime/glm53_model.cpp`,
+   `runner.cpp`)**: `LoadOptions::load_mtp = false` when `--speculative none`,
+   avoiding uploading 3.39 GiB (`UD-Q3_K_XL`) / 2.59 GiB (`UD-Q2_K_XL`) of
+   unused MTP weights.
+3. **Stream `blk.45` MTP experts (`runtime/glm53_model.cpp`,
+   `runtime/glm53_decode.cpp`, `tools/glm53/pack_expert_tails.py`)**: now that
+   E28 skips `blk.45` routed FFN during prefill and `Keep()`, `blk.45` experts
+   only run at `n = 1` in `DraftMtp` (`glm53_expert_gemv` already supports
+   `Q2_K`/`Q3_K`/`Q4_K` tables). `blk.45` streams as store layer 42 whenever
+   no older 42-layer `.expert-tails` file restricts the layout (older 42-layer
+   tails remain compatible by keeping `blk.45` resident). `pack_expert_tails.py`
+   now packs all 43 layers (`blk.3`–`blk.45`, 64.19 GiB) by default (`--no-mtp`
+   for 42).
+
+All 5 `glm53flash.*` tests pass. Greedy 128-token output on streamed
+`UD-Q3_K_XL` is identical across `E30 MTP == E31 MTP == E31 AR`.
+
+Fitted-cache streamed `UD-Q3_K_XL` (`result/bin/gufo bench -p 2048 -n 128 -d 0
+--stream-experts`, 43-layer tails, 2 GiB headroom):
+
+| Mode | Resident | Expert cache (seed time) | `pp2048` (tok/s) | `tg128` (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| `BENCHMARKS.md` AR | 12.45 GB + 1.13 GB | ~98 GiB | 333.2–350.3 | 14.42 |
+| E31 AR | 8.81 GB (`vision=0`) | 102.47 GiB (21.1 s) | **365.4** | **14.90** |
+| `BENCHMARKS.md` MTP | 12.45 GB + 1.13 GB | ~98 GiB | 311.0–323.7 | 40.0–45.2 |
+| E31 MTP | 9.01 GB (`vision=0`) | 100.93 GiB (20.4 s) | **354.7** | **49.19** |
+
+On the 128-token real-prompt MTP run, fitted-cache route hits rose from 80.4%
+to 85.0% in the first 66 tokens (read wait 28.2 → 20.1 ms/tok) and 93.2% to
+94.4% in the next 64 tokens (19.1 → 15.7 ms/tok).

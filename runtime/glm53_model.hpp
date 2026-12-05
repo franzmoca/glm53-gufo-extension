@@ -117,9 +117,13 @@ struct LayerWeights {
 };
 
 struct LoadOptions {
-  /// Streams the trunk's routed experts (blk.3 to blk.44) instead of
-  /// uploading them; the MTP layer's experts stay resident.
+  /// Streams the routed experts (blk.3 to blk.44, and blk.45 when MTP is
+  /// loaded and any attached .expert-tails file includes it) instead of
+  /// uploading them.
   bool stream_experts = false;
+  /// Loads the blk.45 MTP layer (set false when speculative MTP is disabled to
+  /// avoid uploading 2.6-3.4 GiB of unused weights).
+  bool load_mtp = true;
   /// Bounds the streamed expert cache when nonzero.
   std::uint64_t expert_cache_bytes = 0;
   /// Most tokens one forward routes at once (the decoder's max_chunk).
@@ -160,13 +164,19 @@ public:
   [[nodiscard]] expert_stream::Store* expert_store() const noexcept {
     return expert_store_.get();
   }
-  /// The store layer of trunk block `il`, or -1 when its experts are
-  /// resident (dense blocks, the MTP block, resident builds).
+  /// The store layer of block `il`, or -1 when its experts are resident
+  /// (dense blocks, resident builds, or blk.45 with a 42-layer tails file).
   [[nodiscard]] int expert_layer(int il) const noexcept {
-    return expert_store_ && il >= static_cast<int>(config_.leading_dense) &&
-                   il < static_cast<int>(config_.n_layer)
-               ? il - static_cast<int>(config_.leading_dense)
-               : -1;
+    if (!expert_store_)
+      return -1;
+    if (il >= static_cast<int>(config_.leading_dense) &&
+        il < static_cast<int>(config_.n_layer)) {
+      return il - static_cast<int>(config_.leading_dense);
+    }
+    if (stream_mtp_experts_ && il == static_cast<int>(config_.n_layer)) {
+      return static_cast<int>(config_.n_layer - config_.leading_dense);
+    }
+    return -1;
   }
   /// Whether a second drive serves the experts' tails (.expert-tails).
   [[nodiscard]] bool expert_tails() const noexcept { return expert_tails_; }
@@ -195,6 +205,7 @@ private:
   // Reads through reader_'s shard handles, so it is destroyed first.
   std::unique_ptr<expert_stream::Store> expert_store_;
   bool expert_tails_ = false;
+  bool stream_mtp_experts_ = false;
 };
 
 }  // namespace gufo::models::glm53
