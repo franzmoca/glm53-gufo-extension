@@ -1240,3 +1240,35 @@ Verification:
 - Measured session + scratch + prompt-cache delta on resident `UD-Q2_K_XL`
   (MTP, 32K ctx): **-1,361 MiB (-1.33 GiB)** freed at 32K context (up to
   **~6.7 GiB** at 256K context).
+
+## E36 — FP16 indexer key/gate caches & KDA/MLA/FFN scratch aliasing
+
+1. **FP16 indexer key & gate caches (`kernels/rocm/glm53_ops.{h,hip.cpp}`,
+   `runtime/glm53_decode.{hpp,cpp}`, `continuation_adapter.cpp`, `runner.cpp`)**:
+   - Converted `idx_keys_` and `idx_gates_` from FP32 to FP16 (`uint16_t*`),
+     normalizing into `ik_` and converting via `glm53_to_half` on write, and
+     unpacking to FP32 inside `KpoolPoolKernel` and `MlaCacheWritePosKernel` so
+     the softmax pooling math stays exact FP32.
+   - Updated `kIdxKeys`, `kIdxGates`, `kMtpIdxKeys`, `kMtpIdxGates` prompt-cache
+     streams to `layout_version = 2` with FP16 row bytes and updated
+     `CheckpointBytes` in `runner.cpp`.
+   - Saves **192 MiB** at 32K context, **768 MiB** at 128K, and **1.5 GiB** at
+     256K in session VRAM (and halves indexer row bytes in the prompt cache).
+2. **Intra-arena KDA, MLA, and FFN scratch aliasing (`runtime/glm53_decode.cpp`)**:
+   - Aliased non-overlapping buffers within the shared prefill scratch arena:
+     - KDA: `g = q`, `o = k`, `gated = v` (dead after `conv_qkv`, `-192 MiB`).
+     - MLA: `qa = lat`, `vout = qabs` (`qa` dead before `lat` write, `qabs` dead
+       before `vout` write, `-256 MiB`).
+     - FFN: `act = gate` (`SwigluKernel` is elementwise in-place, `-128 MiB`).
+   - Shrinks the shared prefill arena from `~850 MiB` to `~640 MiB` (`-210 MiB`
+     at `S = 2048`).
+
+Verification:
+- All 5 `glm53flash.*` unit tests pass; `git clang-format` clean.
+- Greedy 64-token MTP output on resident `UD-Q2_K_XL` is bit-identical to
+  baseline AR.
+- Greedy 32-token MTP output on a 4,310-token prompt (exercising sparse indexer
+  prefill and decode past 2,048 tokens) is bit-identical to E35 FP32.
+- Measured session + scratch delta on resident `UD-Q2_K_XL` (MTP, 32K ctx):
+  **-363 MiB** vs E35 (**-1,724 MiB / -1.68 GiB** combined E35 + E36 at 32K
+  context; up to **~8.2 GiB** at 256K context).

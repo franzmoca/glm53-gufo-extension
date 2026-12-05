@@ -112,16 +112,14 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
         {reinterpret_cast<void**>(&s->kc), S * di},
         {reinterpret_cast<void**>(&s->vc), S * di},
         {reinterpret_cast<void**>(&s->f), S * di},
-        {reinterpret_cast<void**>(&s->g), S * di},
         {reinterpret_cast<void**>(&s->g2), S * di},
         {reinterpret_cast<void**>(&s->beta), S * heads},
-        {reinterpret_cast<void**>(&s->o), S * di},
-        {reinterpret_cast<void**>(&s->gated), S * di},
         {&kda_wmma_ptr, kda_wmma},
     };
+    const std::size_t mla_buf =
+        S * heads * std::max<std::size_t>(lat, c.mla_head_dim);
     const std::vector<Part> mla = {
-        {reinterpret_cast<void**>(&s->qa), S * heads * c.mla_head_dim},
-        {reinterpret_cast<void**>(&s->qabs), S * heads * lat},
+        {reinterpret_cast<void**>(&s->qabs), mla_buf},
         {reinterpret_cast<void**>(&s->kv), S * lat},
         {reinterpret_cast<void**>(&s->ik), S * ih},
         {reinterpret_cast<void**>(&s->iq), S * c.indexer_n_head * ih},
@@ -129,13 +127,11 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
         {reinterpret_cast<void**>(&s->pool_scores), S * max_pools},
         {reinterpret_cast<void**>(&s->cells), S * s->max_cells},
         {reinterpret_cast<void**>(&s->n_cells), S},
-        {reinterpret_cast<void**>(&s->lat), S * heads * lat},
-        {reinterpret_cast<void**>(&s->vout), S * heads * c.mla_head_dim},
+        {reinterpret_cast<void**>(&s->lat), mla_buf},
     };
     const std::vector<Part> ffn = {
         {reinterpret_cast<void**>(&s->gate), S * ff},
         {reinterpret_cast<void**>(&s->up), S * ff},
-        {reinterpret_cast<void**>(&s->act), S * ff},
         {reinterpret_cast<void**>(&s->y), S * c.n_expert_used * dm},
     };
     constexpr std::size_t kAlign = 64;  // floats: 256-byte parts
@@ -153,6 +149,15 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
         at += (part.floats + kAlign - 1) / kAlign * kAlign;
       }
     }
+    // q/k/v are dead after conv_qkv, before g/o/gated are written (-192 MiB);
+    // qa is dead before lat is written and qabs is dead before vout is written
+    // (-256 MiB); swiglu writes act in-place over gate (-128 MiB).
+    s->g = s->q;
+    s->o = s->k;
+    s->gated = s->v;
+    s->qa = s->lat;
+    s->vout = s->qabs;
+    s->act = s->gate;
     s->kda_scratch = kda_wmma_ptr;
   }
   s->sh_act = s->Alloc(static_cast<std::size_t>(kVerifyMax) * c.d_ff_shexp);
@@ -334,8 +339,10 @@ std::unique_ptr<Decoder> Decoder::Create(
                                             : nullptr);
       d->mla_cache_f16_.push_back(reinterpret_cast<std::uint16_t*>(
           d->Alloc((max_context * lat + 1) / 2)));
-      d->idx_keys_.push_back(d->Alloc(max_context * ih));
-      d->idx_gates_.push_back(d->Alloc(max_context * ih));
+      d->idx_keys_.push_back(reinterpret_cast<std::uint16_t*>(
+          d->Alloc((max_context * ih + 1) / 2)));
+      d->idx_gates_.push_back(reinterpret_cast<std::uint16_t*>(
+          d->Alloc((max_context * ih + 1) / 2)));
       d->idx_pooled_.push_back(d->Alloc(max_pools * ih));
     } else {
       d->slot_[il] = static_cast<std::uint32_t>(d->kda_state_.size());
@@ -350,8 +357,10 @@ std::unique_ptr<Decoder> Decoder::Create(
                                           : nullptr);
     d->mla_cache_f16_.push_back(reinterpret_cast<std::uint16_t*>(
         d->Alloc((max_context * lat + 1) / 2)));
-    d->idx_keys_.push_back(d->Alloc(max_context * ih));
-    d->idx_gates_.push_back(d->Alloc(max_context * ih));
+    d->idx_keys_.push_back(
+        reinterpret_cast<std::uint16_t*>(d->Alloc((max_context * ih + 1) / 2)));
+    d->idx_gates_.push_back(
+        reinterpret_cast<std::uint16_t*>(d->Alloc((max_context * ih + 1) / 2)));
     d->idx_pooled_.push_back(d->Alloc(max_pools * ih));
     d->pending_h_ = d->Alloc(dm);
     d->argmax_scratch_ = d->Alloc(512);
@@ -817,8 +826,8 @@ bool Decoder::Indexer(const LayerWeights& L, std::uint32_t slot, int il) {
   const Config& c = model_.config();
   const std::uint32_t ih = c.indexer_head_dim;
   const std::uint32_t kp = c.indexer_kpool;
-  float* keys = idx_keys_[slot];
-  float* gates = idx_gates_[slot];
+  std::uint16_t* keys = idx_keys_[slot];
+  std::uint16_t* gates = idx_gates_[slot];
   float* pooled = idx_pooled_[slot];
   const std::uint32_t top = c.indexer_top_k / kp;
   if (use_d_pos_ && n_ == 1) {
@@ -845,11 +854,13 @@ bool Decoder::Indexer(const LayerWeights& L, std::uint32_t slot, int il) {
     return ok;
   }
   bool ok = MatvecHalf(L.idx_k, x_half_, xn_, ik_) &&
-            glm53_layernorm(ik_, F32(L.idx_k_norm), F32(L.idx_k_norm_b),
-                            keys + static_cast<std::size_t>(pos_) * ih, ih, n_,
-                            c.norm_eps, stream_) == 0 &&
-            MatvecHalf(L.idx_pool_gate, x_half_, xn_,
-                       gates + static_cast<std::size_t>(pos_) * ih);
+            glm53_layernorm(ik_, F32(L.idx_k_norm), F32(L.idx_k_norm_b), ik_,
+                            ih, n_, c.norm_eps, stream_) == 0 &&
+            glm53_to_half(ik_, keys + static_cast<std::size_t>(pos_) * ih,
+                          static_cast<std::uint64_t>(n_) * ih, stream_) == 0 &&
+            MatvecHalf(L.idx_pool_gate, x_half_, xn_, ik_) &&
+            glm53_to_half(ik_, gates + static_cast<std::size_t>(pos_) * ih,
+                          static_cast<std::uint64_t>(n_) * ih, stream_) == 0;
   // Pools completed by this chunk.
   const std::uint32_t pools_before = pos_ / kp;
   const std::uint32_t pools_after = (pos_ + n_) / kp;
@@ -1607,8 +1618,8 @@ bool Decoder::RunMtp(const std::int32_t* tokens, const float* h_in,
             : kv_;
     std::uint16_t* rows_f16 =
         mla_cache_f16_[mtp_slot_] + static_cast<std::size_t>(pos_) * lat;
-    float* keys = idx_keys_[mtp_slot_];
-    float* gates = idx_gates_[mtp_slot_];
+    std::uint16_t* keys = idx_keys_[mtp_slot_];
+    std::uint16_t* gates = idx_gates_[mtp_slot_];
     float* pooled = idx_pooled_[mtp_slot_];
     const std::uint32_t pools_before = pos_ / kp;
     const std::uint32_t pools_after = (pos_ + n) / kp;
@@ -1624,11 +1635,13 @@ bool Decoder::RunMtp(const std::int32_t* tokens, const float* h_in,
         glm53_to_half(rows, rows_f16, static_cast<std::uint64_t>(n) * lat,
                       stream_) == 0 &&
         MatvecHalf(L.idx_k, x_half_, xn_, ik_) &&
-        glm53_layernorm(ik_, F32(L.idx_k_norm), F32(L.idx_k_norm_b),
-                        keys + static_cast<std::size_t>(pos_) * ih, ih, n,
+        glm53_layernorm(ik_, F32(L.idx_k_norm), F32(L.idx_k_norm_b), ik_, ih, n,
                         c.norm_eps, stream_) == 0 &&
-        MatvecHalf(L.idx_pool_gate, x_half_, xn_,
-                   gates + static_cast<std::size_t>(pos_) * ih) &&
+        glm53_to_half(ik_, keys + static_cast<std::size_t>(pos_) * ih,
+                      static_cast<std::uint64_t>(n) * ih, stream_) == 0 &&
+        MatvecHalf(L.idx_pool_gate, x_half_, xn_, ik_) &&
+        glm53_to_half(ik_, gates + static_cast<std::size_t>(pos_) * ih,
+                      static_cast<std::uint64_t>(n) * ih, stream_) == 0 &&
         glm53_kpool_pool(keys, gates, F32(L.idx_pool_ape), pooled, pools_before,
                          pools_after - pools_before, kp, ih, stream_) == 0;
   } else {

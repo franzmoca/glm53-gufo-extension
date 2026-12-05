@@ -188,9 +188,10 @@ int glm53_mla_attn(const float* q, const float* cache, const int32_t* cells,
 // k-pool indexer. Pools pools [first, first + count) (pool p holds cells
 // kpool*p ...) of the per-token keys [*][dim] and gate logits [*][dim]:
 // pooled[p][c] = sum_j softmax_j(gate[j][c] + ape[j][c]) key[j][c].
-int glm53_kpool_pool(const float* keys, const float* gates, const float* ape,
-                     float* pooled, uint32_t first, uint32_t count,
-                     uint32_t kpool, uint32_t dim, hipStream_t stream);
+int glm53_kpool_pool(const uint16_t* keys, const uint16_t* gates,
+                     const float* ape, float* pooled, uint32_t first,
+                     uint32_t count, uint32_t kpool, uint32_t dim,
+                     hipStream_t stream);
 
 // scores[i][p] = scale * sum_h relu(q[i][h] . pooled[p]) * w[i][h] for
 // p < n_pool; q [n][heads][dim], w [n][heads], scores rows `stride` apart.
@@ -214,8 +215,8 @@ int glm53_kpool_select(const float* scores, uint32_t stride, uint32_t pos0,
 // kpool == 0 pools the completed pool into idx_pooled.
 int glm53_mla_cache_write_pos(const float* kv_norm, float* cache,
                               uint16_t* cache_f16, const float* ik_norm,
-                              float* idx_keys, const float* ig,
-                              float* idx_gates, const float* ape,
+                              uint16_t* idx_keys, const float* ig,
+                              uint16_t* idx_gates, const float* ape,
                               float* idx_pooled, const uint32_t* d_pos,
                               uint32_t lat, uint32_t ih, uint32_t kpool,
                               hipStream_t stream);

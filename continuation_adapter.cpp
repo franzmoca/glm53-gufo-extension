@@ -200,7 +200,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       static_cast<std::size_t>(cfg.kv_lora_rank) *
       (cfg.n_head == 64 ? sizeof(std::uint16_t) : sizeof(float));
   const std::size_t idx_row_bytes =
-      static_cast<std::size_t>(cfg.indexer_head_dim) * sizeof(float);
+      static_cast<std::size_t>(cfg.indexer_head_dim) * sizeof(std::uint16_t);
   for (std::uint32_t m = 0; m < n_mla_; ++m) {
     add(ContinuationPart::kMlaRows, m,
         {.id = {},
@@ -214,11 +214,13 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
          .kind = cache::ComponentKind::kAppendRows,
          .row_bytes = idx_row_bytes,
          .rows_per_chunk = kMlaChunkRows});
+    components_.back().descriptor.layout_version = 2;
     add(ContinuationPart::kIdxGates, m,
         {.id = {},
          .kind = cache::ComponentKind::kAppendRows,
          .row_bytes = idx_row_bytes,
          .rows_per_chunk = kMlaChunkRows});
+    components_.back().descriptor.layout_version = 2;
   }
   if (enable_mtp_) {
     add(ContinuationPart::kMtpMlaRows, 0,
@@ -233,11 +235,13 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
          .kind = cache::ComponentKind::kAppendRows,
          .row_bytes = idx_row_bytes,
          .rows_per_chunk = kMlaChunkRows});
+    components_.back().descriptor.layout_version = 2;
     add(ContinuationPart::kMtpIdxGates, 0,
         {.id = {},
          .kind = cache::ComponentKind::kAppendRows,
          .row_bytes = idx_row_bytes,
          .rows_per_chunk = kMlaChunkRows});
+    components_.back().descriptor.layout_version = 2;
   }
 
   const std::size_t kda_rec_bytes = static_cast<std::size_t>(cfg.n_head) *

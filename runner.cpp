@@ -70,7 +70,7 @@ std::size_t CheckpointBytes(const Config& c, std::uint32_t context, bool mtp) {
       c.kv_lora_rank * (c.n_head == 64 ? sizeof(std::uint16_t) : sizeof(float));
   const std::size_t row =
       sizeof(std::int32_t) +
-      mla * (mla_bytes + 2 * c.indexer_head_dim * sizeof(float));
+      mla * (mla_bytes + 2 * c.indexer_head_dim * sizeof(std::uint16_t));
   const std::size_t state =
       kda *
           (static_cast<std::size_t>(c.n_head) * c.kda_head_dim *

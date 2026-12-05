@@ -267,8 +267,10 @@ private:
   std::vector<std::uint16_t*> mla_cache_f16_;  // FP16 copy for WMMA prefill
   // k-pool indexer per MLA layer: normalized keys and gate logits per token,
   // pooled keys per complete pool.
-  std::vector<float*> idx_keys_;    // [max_context][indexer_head_dim]
-  std::vector<float*> idx_gates_;   // [max_context][indexer_head_dim]
+  std::vector<std::uint16_t*>
+      idx_keys_;  // [max_context][indexer_head_dim] FP16
+  std::vector<std::uint16_t*>
+      idx_gates_;                   // [max_context][indexer_head_dim] FP16
   std::vector<float*> idx_pooled_;  // [max_context / kpool][indexer_head_dim]
 
   std::shared_ptr<DecoderScratch> scratch_;

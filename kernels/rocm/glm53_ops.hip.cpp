@@ -1419,8 +1419,12 @@ __global__ void __launch_bounds__(kAttnHeads* kAttnParts)
     out[i * kAttnParts + part] = acc[i] * inv;
 }
 
+__device__ __forceinline__ float KpoolH2F(uint16_t h) {
+  return static_cast<float>(__builtin_bit_cast(_Float16, h));
+}
+
 // One thread per (pool, channel): blockIdx.y the pool offset.
-__global__ void KpoolPoolKernel(const float* keys, const float* gates,
+__global__ void KpoolPoolKernel(const uint16_t* keys, const uint16_t* gates,
                                 const float* ape, float* pooled, uint32_t first,
                                 uint32_t kpool, uint32_t dim) {
   const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1430,14 +1434,15 @@ __global__ void KpoolPoolKernel(const float* keys, const float* gates,
   const size_t base = static_cast<size_t>(pool) * kpool;
   float m = -INFINITY;
   for (uint32_t j = 0; j < kpool; ++j) {
-    m = fmaxf(m, gates[(base + j) * dim + c] + ape[j * dim + c]);
+    m = fmaxf(m, KpoolH2F(gates[(base + j) * dim + c]) + ape[j * dim + c]);
   }
   float sum = 0.0F;
   float acc = 0.0F;
   for (uint32_t j = 0; j < kpool; ++j) {
-    const float e = expf(gates[(base + j) * dim + c] + ape[j * dim + c] - m);
+    const float e =
+        expf(KpoolH2F(gates[(base + j) * dim + c]) + ape[j * dim + c] - m);
     sum += e;
-    acc += e * keys[(base + j) * dim + c];
+    acc += e * KpoolH2F(keys[(base + j) * dim + c]);
   }
   pooled[static_cast<size_t>(pool) * dim + c] = acc / sum;
 }
@@ -1680,8 +1685,8 @@ __global__ void KpoolSelectKernel(const float* scores_all, uint32_t stride,
 // Device-position single-token MLA/indexer cache write + pool update.
 __global__ void MlaCacheWritePosKernel(const float* kv_norm, float* cache,
                                        uint16_t* cache_f16,
-                                       const float* ik_norm, float* idx_keys,
-                                       const float* ig, float* idx_gates,
+                                       const float* ik_norm, uint16_t* idx_keys,
+                                       const float* ig, uint16_t* idx_gates,
                                        const float* ape, float* idx_pooled,
                                        const uint32_t* d_pos, uint32_t lat,
                                        uint32_t ih, uint32_t kpool) {
@@ -1695,8 +1700,8 @@ __global__ void MlaCacheWritePosKernel(const float* kv_norm, float* cache,
       cache_f16[static_cast<size_t>(pos) * lat + i] = KpoolF2H(v);
   }
   for (uint32_t i = tid; i < ih; i += blockDim.x) {
-    idx_keys[static_cast<size_t>(pos) * ih + i] = ik_norm[i];
-    idx_gates[static_cast<size_t>(pos) * ih + i] = ig[i];
+    idx_keys[static_cast<size_t>(pos) * ih + i] = KpoolF2H(ik_norm[i]);
+    idx_gates[static_cast<size_t>(pos) * ih + i] = KpoolF2H(ig[i]);
   }
   __syncthreads();
   if ((pos + 1) % kpool == 0 && tid < ih) {
@@ -1704,14 +1709,15 @@ __global__ void MlaCacheWritePosKernel(const float* kv_norm, float* cache,
     const size_t base = static_cast<size_t>(pool) * kpool;
     float m = -INFINITY;
     for (uint32_t j = 0; j < kpool; ++j)
-      m = fmaxf(m, idx_gates[(base + j) * ih + tid] + ape[j * ih + tid]);
+      m = fmaxf(m,
+                KpoolH2F(idx_gates[(base + j) * ih + tid]) + ape[j * ih + tid]);
     float sum = 0.0F;
     float acc = 0.0F;
     for (uint32_t j = 0; j < kpool; ++j) {
-      const float e =
-          expf(idx_gates[(base + j) * ih + tid] + ape[j * ih + tid] - m);
+      const float e = expf(KpoolH2F(idx_gates[(base + j) * ih + tid]) +
+                           ape[j * ih + tid] - m);
       sum += e;
-      acc += e * idx_keys[(base + j) * ih + tid];
+      acc += e * KpoolH2F(idx_keys[(base + j) * ih + tid]);
     }
     idx_pooled[static_cast<size_t>(pool) * ih + tid] = acc / sum;
   }
@@ -2568,9 +2574,10 @@ int glm53_mla_attn(const float* q, const float* cache, const int32_t* cells,
   return LaunchStatus();
 }
 
-int glm53_kpool_pool(const float* keys, const float* gates, const float* ape,
-                     float* pooled, uint32_t first, uint32_t count,
-                     uint32_t kpool, uint32_t dim, hipStream_t stream) {
+int glm53_kpool_pool(const uint16_t* keys, const uint16_t* gates,
+                     const float* ape, float* pooled, uint32_t first,
+                     uint32_t count, uint32_t kpool, uint32_t dim,
+                     hipStream_t stream) {
   if (count == 0)
     return 0;
   KpoolPoolKernel<<<dim3(Blocks(dim), count), kBlock, 0, stream>>>(
@@ -2609,8 +2616,8 @@ int glm53_kpool_select(const float* scores, uint32_t stride, uint32_t pos0,
 
 int glm53_mla_cache_write_pos(const float* kv_norm, float* cache,
                               uint16_t* cache_f16, const float* ik_norm,
-                              float* idx_keys, const float* ig,
-                              float* idx_gates, const float* ape,
+                              uint16_t* idx_keys, const float* ig,
+                              uint16_t* idx_gates, const float* ape,
                               float* idx_pooled, const uint32_t* d_pos,
                               uint32_t lat, uint32_t ih, uint32_t kpool,
                               hipStream_t stream) {
