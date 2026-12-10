@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "glm53_gemv.h"
 #include "glm53_ops.h"
 #include "runtime/glm53_decode.hpp"
 
@@ -32,6 +33,10 @@ namespace {
 
 const float* F32(const DeviceTensor& t) {
   return static_cast<const float*>(t.ptr);
+}
+
+bool DflashGemvType(int type) {
+  return type == 8 || type == 12 || type == 13 || type == 14;
 }
 
 constexpr std::uint32_t kHc = 4;  // mHC streams
@@ -102,8 +107,26 @@ bool Decoder::AllocDflash() {
   dflash_pa_ = Alloc(kRank);
   dflash_lat_ = Alloc((kB - 1) * kTopK * kTopK);
   dflash_anchor_ = reinterpret_cast<std::int32_t*>(Alloc(1));
+  dflash_mask_dev_ = Alloc((kB - 1) * dm);
+  if (scratch_->screen_head != nullptr) {
+    const std::size_t s_top = (kB - 1) * glm53_screen_top();
+    dflash_screen_x16_ = Alloc(8 * dm);  // 16 * dm FP16 values
+    dflash_screen_idx_ = reinterpret_cast<std::int32_t*>(Alloc(s_top));
+    dflash_screen_val_ = Alloc(s_top);
+  }
   dflash_mask_embd_.resize(dm);
   model_.Embed(d.mask_token, dflash_mask_embd_.data());
+  if (!failed_ && dflash_mask_dev_ != nullptr) {
+    std::vector<float> masks((kB - 1) * dm);
+    for (std::uint32_t i = 0; i < kB - 1; ++i) {
+      std::copy(dflash_mask_embd_.begin(), dflash_mask_embd_.end(),
+                masks.begin() + static_cast<std::ptrdiff_t>(i) * dm);
+    }
+    if (hipMemcpy(dflash_mask_dev_, masks.data(), masks.size() * sizeof(float),
+                  hipMemcpyHostToDevice) != hipSuccess) {
+      failed_ = true;
+    }
+  }
   return !failed_;
 }
 
@@ -162,7 +185,11 @@ bool Decoder::DflashInject(std::uint32_t pos0, std::uint32_t n) {
           dflash_kraw_ + static_cast<std::size_t>(l) * kDflashInjectRows * kKV;
       float* v =
           dflash_vraw_ + static_cast<std::size_t>(l) * kDflashInjectRows * kKV;
-      ok = Matvec(L.wk, cn, k) && Matvec(L.wv, cn, v);
+      const bool pair_kv = m <= kVerifyMax && L.wk.type == L.wv.type &&
+                           DflashGemvType(L.wk.type) && dm % 256 == 0;
+      ok = pair_kv ? glm53_gemv_pair(L.wk.type, L.wk.ptr, k, kKV, L.wv.ptr, v,
+                                     kKV, cn, dm, 0, m, stream_) == 0
+                   : (Matvec(L.wk, cn, k) && Matvec(L.wv, cn, v));
       ka.k[l] = k;
       ka.v[l] = v;
       ka.knorm[l] = F32(L.k_norm);
@@ -209,21 +236,21 @@ bool Decoder::DraftDflash(std::int32_t anchor, std::uint32_t max_drafts,
       *error = std::string("glm53: DFlash2 draft failed at ") + what;
     return false;
   };
-  // The block: the anchor's raw embedding, then the mask's.
+  // The block: the anchor's raw embedding, then the pre-filled mask rows.
   model_.Embed(anchor, embed_host_.data());
-  for (std::uint32_t i = 1; i < kB; ++i) {
-    std::copy(dflash_mask_embd_.begin(), dflash_mask_embd_.end(),
-              embed_host_.begin() + static_cast<std::ptrdiff_t>(i) * dm);
-  }
   const auto layers = d.layers.size();
   n_ = kB;
-  bool ok = hipMemcpyAsync(dflash_x_, embed_host_.data(),
-                           static_cast<std::size_t>(kB) * dm * sizeof(float),
-                           hipMemcpyHostToDevice, stream_) == hipSuccess &&
-            hipMemcpyAsync(dflash_anchor_, &anchor, sizeof(anchor),
-                           hipMemcpyHostToDevice, stream_) == hipSuccess &&
-            glm53_rmsnorm(dflash_x_, F32(d.layers[0].attn_norm), dflash_h_, dm,
-                          kB, d.eps, stream_) == 0;
+  bool ok =
+      hipMemcpyAsync(dflash_x_, embed_host_.data(),
+                     static_cast<std::size_t>(dm) * sizeof(float),
+                     hipMemcpyHostToDevice, stream_) == hipSuccess &&
+      hipMemcpyAsync(dflash_x_ + dm, dflash_mask_dev_,
+                     static_cast<std::size_t>(kB - 1) * dm * sizeof(float),
+                     hipMemcpyDeviceToDevice, stream_) == hipSuccess &&
+      hipMemcpyAsync(dflash_anchor_, &anchor, sizeof(anchor),
+                     hipMemcpyHostToDevice, stream_) == hipSuccess &&
+      glm53_rmsnorm(dflash_x_, F32(d.layers[0].attn_norm), dflash_h_, dm, kB,
+                    d.eps, stream_) == 0;
   const int pos = static_cast<int>(pos_);
   for (std::size_t l = 0; ok && l < layers; ++l) {
     const DflashLayer& L = d.layers[l];
@@ -243,12 +270,17 @@ bool Decoder::DraftDflash(std::int32_t anchor, std::uint32_t max_drafts,
     aa.ws = dflash_ws_;
     aa.out = dflash_o_;
     // attention, wrapped in the attention convolution
+    const bool pair_kv =
+        L.wk.type == L.wv.type && DflashGemvType(L.wk.type) && dm % 256 == 0;
     ok = Matvec(L.aconv, dflash_h_, dflash_coef_) &&
          glm53_dflash_dynconv(dflash_h_, dflash_coef_, F32(L.aconv_base), 0,
                               dflash_a_, kB, dm, d.groups, stream_) == 0 &&
          Matvec(L.wq, dflash_a_, dflash_q_) &&
-         Matvec(L.wk, dflash_a_, dflash_k_) &&
-         Matvec(L.wv, dflash_a_, dflash_v_) &&
+         (pair_kv ? glm53_gemv_pair(L.wk.type, L.wk.ptr, dflash_k_, kKV,
+                                    L.wv.ptr, dflash_v_, kKV, dflash_a_, dm, 0,
+                                    kB, stream_) == 0
+                  : (Matvec(L.wk, dflash_a_, dflash_k_) &&
+                     Matvec(L.wv, dflash_a_, dflash_v_))) &&
          glm53_dflash_qk(dflash_q_, dflash_k_, F32(L.q_norm), F32(L.k_norm),
                          pos, d.theta, d.eps, stream_) == 0 &&
          glm53_dflash_attn(&aa, stream_) == 0 &&
@@ -276,11 +308,19 @@ bool Decoder::DraftDflash(std::int32_t anchor, std::uint32_t max_drafts,
   const float* rows = dflash_h_ + dm;
   const auto head_rows = static_cast<int>(model_.output().dims[1]);
   const std::uint32_t cand = nd * kTopK;
+  const bool screened =
+      scratch_->screen_head != nullptr && dflash_screen_idx_ != nullptr;
   n_ = nd;
-  ok = Matvec(model_.output(), rows, dflash_logits_) &&
-       glm53_dflash_topk(dflash_logits_, head_rows, static_cast<int>(c.n_vocab),
-                         static_cast<int>(nd), dflash_tkws_, dflash_vals_,
-                         dflash_ids_, stream_) == 0 &&
+  ok = (screened ? glm53_screen_head_topk(
+                       scratch_->screen_head, model_.output().ptr, rows, nd,
+                       dflash_screen_x16_, dflash_logits_, dflash_screen_idx_,
+                       dflash_screen_val_, dflash_vals_, dflash_ids_, kTopK,
+                       c.n_vocab, dm, stream_) == 0
+                 : (Matvec(model_.output(), rows, dflash_logits_) &&
+                    glm53_dflash_topk(
+                        dflash_logits_, head_rows, static_cast<int>(c.n_vocab),
+                        static_cast<int>(nd), dflash_tkws_, dflash_vals_,
+                        dflash_ids_, stream_) == 0)) &&
        Matvec(d.sel_hidden, rows, dflash_hid_) &&
        glm53_dflash_rows(d.sel_succ.type, d.sel_succ.ptr, dflash_ids_, cand,
                          dflash_sf_, stream_) == 0 &&

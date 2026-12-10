@@ -461,6 +461,10 @@ private:
   float* dflash_lat_ = nullptr;  // [7][16][16] selector scores
   std::int32_t* dflash_ids_ = nullptr;
   std::int32_t* dflash_anchor_ = nullptr;
+  float* dflash_mask_dev_ = nullptr;  // [7][d_model] pre-filled mask rows
+  void* dflash_screen_x16_ = nullptr;
+  std::int32_t* dflash_screen_idx_ = nullptr;
+  float* dflash_screen_val_ = nullptr;
   std::vector<float> dflash_mask_embd_;
 };
 

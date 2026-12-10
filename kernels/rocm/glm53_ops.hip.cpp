@@ -2609,6 +2609,251 @@ __global__ void __launch_bounds__(256)
     out[c] = acc;
 }
 
+typedef _Float16 screen_v16h_t __attribute__((ext_vector_type(16)));
+typedef float screen_v8f_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ screen_v16h_t ScreenCat16(uint4 a, uint4 b) {
+  union {
+    uint4 u[2];
+    screen_v16h_t v;
+  } t;
+  t.u[0] = a;
+  t.u[1] = b;
+  return t.v;
+}
+
+__global__ void __launch_bounds__(256)
+    ScreenPackX16Kernel(const float* __restrict__ x, _Float16* __restrict__ x16,
+                        uint32_t rows, uint32_t K) {
+  const uint32_t r = blockIdx.y;
+  const uint32_t k = blockIdx.x * 256U + threadIdx.x;
+  if (k >= K)
+    return;
+  x16[static_cast<uint64_t>(r) * K + k] =
+      r < rows ? static_cast<_Float16>(x[static_cast<uint64_t>(r) * K + k])
+               : static_cast<_Float16>(0.0F);
+}
+
+// Batched 2-bit screening GEMV via FP16 WMMA (16x16x16) with LDS staging:
+// 4 waves (128 threads) per block compute 64 vocab rows across up to 16 input
+// rows. Weights (4 groups = 64 contiguous bytes per row) and FP16 activations
+// are loaded coalesced into LDS, then each wave executes 16 WMMAs per 256 K.
+__global__ void __launch_bounds__(128)
+    ScreenGemvWmmaKernel(const uint8_t* __restrict__ codes,
+                         const __half* __restrict__ scales,
+                         const _Float16* __restrict__ x16,
+                         float* __restrict__ y, uint32_t rows, uint32_t M,
+                         uint32_t K) {
+  // Padded strides avoid LDS bank conflicts when lanes 0..15 read different
+  // rows at the same column offset.
+  __shared__ __attribute__((aligned(16))) uint4 s_q[4][16][5];
+  __shared__ __half s_s[4][16][5];
+  __shared__ __attribute__((aligned(16))) _Float16 s_x[16][256 + 8];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t wave = tid >> 5;
+  const uint32_t lane = tid & 31U;
+  const uint32_t j16 = lane & 15U;
+  const uint32_t half = lane >> 4;
+  const uint32_t block_row0 = blockIdx.x * 64U;
+  const uint32_t row0 = block_row0 + wave * 16U;
+  const uint32_t groups = K / kScreenGroup;
+  const uint4* rc_base = reinterpret_cast<const uint4*>(codes);
+  // Zero padded input rows [rows..15] once.
+  for (uint32_t idx = rows * 32U + tid; idx < 16U * 32U; idx += 128U) {
+    const uint32_t xr = idx >> 5;
+    const uint32_t xc = idx & 31U;
+    *reinterpret_cast<uint4*>(&s_x[xr][xc * 8U]) = make_uint4(0U, 0U, 0U, 0U);
+  }
+
+  screen_v8f_t acc = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+  const uint32_t r_sub = lane >> 2;
+  const uint32_t dg_ld = lane & 3U;
+  const uint32_t n_xu4 = rows * 32U;
+  for (uint32_t g0 = 0; g0 < groups; g0 += 4U) {
+    // Coalesced load of [0..rows)[g0*64 .. g0*64+256) into s_x.
+    for (uint32_t idx = tid; idx < n_xu4; idx += 128U) {
+      const uint32_t xr = idx >> 5;
+      const uint32_t xc = idx & 31U;
+      *reinterpret_cast<uint4*>(&s_x[xr][xc * 8U]) =
+          *reinterpret_cast<const uint4*>(x16 + static_cast<uint64_t>(xr) * K +
+                                          static_cast<uint64_t>(g0) * 64U +
+                                          xc * 8U);
+    }
+    // Coalesced 64-byte load of 4 consecutive groups per row for this wave.
+#pragma unroll
+    for (uint32_t hr = 0; hr < 2U; ++hr) {
+      const uint32_t rr = hr * 8U + r_sub;
+      const uint32_t gr = row0 + rr;
+      const uint32_t safe_gr = gr < M ? gr : 0U;
+      const uint64_t gidx =
+          static_cast<uint64_t>(safe_gr) * groups + g0 + dg_ld;
+      s_q[wave][rr][dg_ld] = rc_base[gidx];
+      s_s[wave][rr][dg_ld] = scales[gidx];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int dg = 0; dg < 4; ++dg) {
+      const uint4 q = s_q[wave][j16][dg];
+      const uint32_t words[4] = {q.x, q.y, q.z, q.w};
+      const float sf = __half2float(s_s[wave][j16][dg]);
+      const __half2 s2_h2 = __float2half2_rn(2.0F * sf);
+      const __half2 neg11_h2 = __float2half2_rn(-11.0F * sf);
+      const _Float16* xk = &s_x[j16][dg * 64];
+#pragma unroll
+      for (int wi = 0; wi < 4; ++wi) {
+        const uint32_t w = words[wi];
+        union {
+          __half2 h2[8];
+          screen_v16h_t v;
+        } a;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const uint32_t nib = (w >> (4 * i)) & 0xFU;
+          const uint32_t bits =
+              0x44004400U | ((nib & 3U) << 8) | ((nib & 0xCU) << 22);
+          __half2 raw;
+          __builtin_memcpy(&raw, &bits, sizeof(raw));
+          a.h2[i] = __hfma2(raw, s2_h2, neg11_h2);
+        }
+        const _Float16* xp = xk + wi * 16;
+        const screen_v16h_t b =
+            ScreenCat16(*reinterpret_cast<const uint4*>(xp),
+                        *reinterpret_cast<const uint4*>(xp + 8));
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a.v, b, acc);
+      }
+    }
+    __syncthreads();
+  }
+  if (j16 < rows) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const uint32_t out_row = row0 + 2U * i + half;
+      if (out_row < M)
+        y[static_cast<uint64_t>(j16) * M + out_row] = acc[i];
+    }
+  }
+}
+
+__global__ void __launch_bounds__(1024)
+    ScreenTopBatchKernel(const float* __restrict__ y_all, uint32_t M,
+                         int32_t* __restrict__ out_idx_all) {
+  const float* y = y_all + static_cast<uint64_t>(blockIdx.x) * M;
+  int32_t* out_idx =
+      out_idx_all + static_cast<uint64_t>(blockIdx.x) * kScreenTop;
+  __shared__ uint32_t hist[256];
+  __shared__ uint32_t s_prefix, s_mask, s_need;
+  __shared__ uint32_t s_above, s_equal;
+  if (threadIdx.x == 0) {
+    s_prefix = 0;
+    s_mask = 0;
+    s_need = kScreenTop;
+  }
+  __syncthreads();
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    for (uint32_t i = threadIdx.x; i < 256; i += blockDim.x)
+      hist[i] = 0;
+    __syncthreads();
+    const uint32_t prefix = s_prefix, mask = s_mask;
+    for (uint32_t i = threadIdx.x; i < M; i += blockDim.x) {
+      const uint32_t k = SortableKey(y[i]);
+      if ((k & mask) == prefix)
+        atomicAdd(&hist[(k >> shift) & 0xFFU], 1U);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      uint32_t need = s_need;
+      int bin = 255;
+      for (; bin > 0; --bin) {
+        if (hist[bin] >= need)
+          break;
+        need -= hist[bin];
+      }
+      s_need = need;
+      s_prefix = prefix | (static_cast<uint32_t>(bin) << shift);
+      s_mask = mask | (0xFFU << shift);
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    s_above = 0;
+    s_equal = 0;
+  }
+  __syncthreads();
+  const uint32_t th = s_prefix;
+  const uint32_t take_equal = s_need;
+  const uint32_t above_total = kScreenTop - take_equal;
+  for (uint32_t i = threadIdx.x; i < M; i += blockDim.x) {
+    const uint32_t k = SortableKey(y[i]);
+    if (k > th) {
+      const uint32_t at = atomicAdd(&s_above, 1U);
+      out_idx[at] = static_cast<int32_t>(i);
+    } else if (k == th) {
+      const uint32_t at = atomicAdd(&s_equal, 1U);
+      if (at < take_equal)
+        out_idx[above_total + at] = static_cast<int32_t>(i);
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    ScreenRerankQ8BatchKernel(const uint8_t* __restrict__ w,
+                              const float* __restrict__ x_all,
+                              const int32_t* __restrict__ idx_all,
+                              float* __restrict__ out_all, uint32_t K) {
+  const uint32_t lane = threadIdx.x & 31U;
+  const uint32_t c = blockIdx.x * 8U + (threadIdx.x >> 5);
+  if (c >= kScreenTop)
+    return;
+  const uint32_t r = blockIdx.y;
+  const float* x = x_all + static_cast<uint64_t>(r) * K;
+  const int32_t* idx = idx_all + static_cast<uint64_t>(r) * kScreenTop;
+  float* out = out_all + static_cast<uint64_t>(r) * kScreenTop;
+  const uint32_t nb = K / 32;
+  const uint8_t* row = w + static_cast<uint64_t>(idx[c]) * nb * 34;
+  float acc = 0.0F;
+  for (uint32_t b = lane; b < nb; b += 32U) {
+    const uint8_t* p = row + b * 34;
+    const float d = __half2float(
+        __ushort_as_half(static_cast<uint16_t>(p[0] | (p[1] << 8))));
+    const float* xb = x + b * 32;
+    float part = 0.0F;
+#pragma unroll
+    for (int i = 0; i < 32; ++i)
+      part += static_cast<float>(static_cast<int8_t>(p[2 + i])) * xb[i];
+    acc += d * part;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    acc += __shfl_xor(acc, off, 32);
+  if (lane == 0)
+    out[c] = acc;
+}
+
+__global__ void __launch_bounds__(128)
+    ScreenTopKSelectKernel(const float* __restrict__ in_val,
+                           const int32_t* __restrict__ in_idx,
+                           float* __restrict__ out_vals,
+                           int32_t* __restrict__ out_ids, uint32_t topk) {
+  __shared__ float sv[kScreenTop];
+  __shared__ int32_t si[kScreenTop];
+  const uint32_t r = blockIdx.x;
+  const uint32_t t = threadIdx.x;
+  const float v = in_val[static_cast<uint64_t>(r) * kScreenTop + t];
+  const int32_t id = in_idx[static_cast<uint64_t>(r) * kScreenTop + t];
+  sv[t] = v;
+  si[t] = id;
+  __syncthreads();
+  uint32_t rank = 0;
+  for (uint32_t j = 0; j < kScreenTop; ++j) {
+    const float vj = sv[j];
+    rank += (vj > v || (vj == v && si[j] < id)) ? 1U : 0U;
+  }
+  if (rank < topk) {
+    out_vals[static_cast<uint64_t>(r) * topk + rank] = v;
+    out_ids[static_cast<uint64_t>(r) * topk + rank] = id;
+  }
+}
+
 namespace {
 
 // DFly2 attention cells: query q of a block at positions a .. a + n - 1
@@ -3352,6 +3597,31 @@ int glm53_screen_head(const void* screen, const void* w_q8, const float* x,
   ScreenTopKernel<<<1, 1024, 0, stream>>>(scratch_y, M, out_idx);
   ScreenRerankQ8Kernel<<<kScreenTop / 8, 256, 0, stream>>>(
       static_cast<const uint8_t*>(w_q8), x, out_idx, out_val, K);
+  return LaunchStatus();
+}
+
+int glm53_screen_head_topk(const void* screen, const void* w_q8, const float* x,
+                           uint32_t rows, void* scratch_x16, float* scratch_y,
+                           int32_t* scratch_idx, float* scratch_val,
+                           float* out_vals, int32_t* out_ids, uint32_t topk,
+                           uint32_t M, uint32_t K, hipStream_t stream) {
+  if (rows == 0 || rows > 16 || topk == 0 || topk > kScreenTop ||
+      K % (kScreenGroup * 4) != 0 || M < kScreenTop || scratch_x16 == nullptr) {
+    return 1;
+  }
+  const uint64_t groups = static_cast<uint64_t>(M) * (K / kScreenGroup);
+  const auto* codes = static_cast<const uint8_t*>(screen);
+  const auto* scales = reinterpret_cast<const __half*>(codes + groups * 16);
+  auto* x16 = static_cast<_Float16*>(scratch_x16);
+  ScreenPackX16Kernel<<<dim3((K + 255) / 256, 16), 256, 0, stream>>>(x, x16,
+                                                                     rows, K);
+  ScreenGemvWmmaKernel<<<(M + 63) / 64, 128, 0, stream>>>(
+      codes, scales, x16, scratch_y, rows, M, K);
+  ScreenTopBatchKernel<<<rows, 1024, 0, stream>>>(scratch_y, M, scratch_idx);
+  ScreenRerankQ8BatchKernel<<<dim3(kScreenTop / 8, rows), 256, 0, stream>>>(
+      static_cast<const uint8_t*>(w_q8), x, scratch_idx, scratch_val, K);
+  ScreenTopKSelectKernel<<<rows, kScreenTop, 0, stream>>>(
+      scratch_val, scratch_idx, out_vals, out_ids, topk);
   return LaunchStatus();
 }
 

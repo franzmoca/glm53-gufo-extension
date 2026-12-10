@@ -151,6 +151,78 @@ int main() {
       break;
     }
   }
+  // Batched screening head (7 rows, top-16): row 0 matches single-row top-16.
+  constexpr uint32_t kBatch = 7;
+  constexpr uint32_t kTopK = 16;
+  std::vector<float> xb(static_cast<size_t>(kBatch) * kCols);
+  std::copy(x.begin(), x.end(), xb.begin());
+  for (size_t i = kCols; i < xb.size(); ++i)
+    xb[i] = normal(rng);
+  float *dxb = nullptr, *dyb = nullptr, *dsval = nullptr, *dkval = nullptr;
+  void* dx16 = nullptr;
+  int32_t *dsidx = nullptr, *dkidx = nullptr;
+  if (hipMalloc(&dxb, xb.size() * sizeof(float)) != hipSuccess ||
+      hipMalloc(&dx16, 16ULL * kCols * sizeof(__half)) != hipSuccess ||
+      hipMalloc(&dyb, static_cast<size_t>(kBatch) * kRows * sizeof(float)) !=
+          hipSuccess ||
+      hipMalloc(&dsidx, static_cast<size_t>(kBatch) * top * sizeof(int32_t)) !=
+          hipSuccess ||
+      hipMalloc(&dsval, static_cast<size_t>(kBatch) * top * sizeof(float)) !=
+          hipSuccess ||
+      hipMalloc(&dkval, static_cast<size_t>(kBatch) * kTopK * sizeof(float)) !=
+          hipSuccess ||
+      hipMalloc(&dkidx, static_cast<size_t>(kBatch) * kTopK *
+                            sizeof(int32_t)) != hipSuccess) {
+    std::fputs("FAIL: batch allocation\n", stderr);
+    return 1;
+  }
+  (void)hipMemcpy(dxb, xb.data(), xb.size() * sizeof(float),
+                  hipMemcpyHostToDevice);
+  if (glm53_screen_head_topk(dscreen, dw, dxb, kBatch, dx16, dyb, dsidx, dsval,
+                             dkval, dkidx, kTopK, kRows, kCols, nullptr) != 0 ||
+      hipDeviceSynchronize() != hipSuccess) {
+    std::fputs("FAIL: batch launch\n", stderr);
+    return 1;
+  }
+  (void)hipFree(dx16);
+  std::vector<float> kval(kBatch * kTopK);
+  std::vector<int32_t> kidx(kBatch * kTopK);
+  (void)hipMemcpy(kval.data(), dkval, kval.size() * sizeof(float),
+                  hipMemcpyDeviceToHost);
+  (void)hipMemcpy(kidx.data(), dkidx, kidx.size() * sizeof(int32_t),
+                  hipMemcpyDeviceToHost);
+  std::vector<std::pair<float, int32_t>> ref0(top);
+  for (uint32_t c = 0; c < top; ++c)
+    ref0[c] = {val[c], idx[c]};
+  std::sort(ref0.begin(), ref0.end(), [](const auto& a, const auto& b) {
+    return a.first > b.first || (a.first == b.first && a.second < b.second);
+  });
+  for (uint32_t j = 0; j < kTopK; ++j) {
+    if (kidx[j] != ref0[j].second ||
+        std::abs(kval[j] - ref0[j].first) >
+            1e-4F * (1.0F + std::abs(ref0[j].first))) {
+      std::fprintf(stderr,
+                   "FAIL: batch row 0 top %u: (%d, %.5f) vs (%d, %.5f)\n", j,
+                   kidx[j], kval[j], ref0[j].second, ref0[j].first);
+      ++failures;
+      break;
+    }
+  }
+  for (uint32_t r = 1; r < kBatch; ++r) {
+    for (uint32_t j = 1; j < kTopK; ++j) {
+      if (kval[r * kTopK + j] > kval[r * kTopK + j - 1]) {
+        std::fprintf(stderr, "FAIL: batch row %u not sorted at %u\n", r, j);
+        ++failures;
+        break;
+      }
+    }
+  }
+  (void)hipFree(dxb);
+  (void)hipFree(dyb);
+  (void)hipFree(dsidx);
+  (void)hipFree(dsval);
+  (void)hipFree(dkval);
+  (void)hipFree(dkidx);
   (void)hipFree(dw);
   (void)hipFree(dscreen);
   (void)hipFree(dx);

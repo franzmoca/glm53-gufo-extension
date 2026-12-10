@@ -75,14 +75,13 @@ One list across areas; the tag names the area.
    base (prose 52-57% on both), so only training on prose can help; that drafter
    reports prose acceptance ~0.33 after a refit.
 7. **[spec] Block drafter (DFlash2 / DSpine) with the ds41 policy.** DFlash2
-   done in E59 (opt-in, Bartowski IQ3_XXS +7.4% greedy); E60's block pricing and sampled
-   proposals gained nothing. Still open: score calibration per draft depth
-   and an acceptance model of its own, prose acceptance (roleplay, story:
-   same tokens a cycle as MTP, wider verify passes). ds41's DSpark
-   on streamed `UD-IQ2_XXS` gives 1.22x chat, 1.64x code and long documents
-   (E141), about what MTP gives Bartowski IQ3_XXS now. Needs a GGUF conversion, taps of
-   layers 5, 14, 24, 33, 42, blocks of at most `kVerifyMax`, item 5 and
-   E39's width policy. Both drafter cards report weak prose acceptance.
+   done in E59 (opt-in, Bartowski IQ3_XXS +7.4% greedy) and improved in E61 (WMMA 2-bit
+   screening head, fused KV, learned acceptance model and full-block width
+   policy: +2.9% greedy, +3.9% sampled over E59; +7.1% greedy, +7.9% sampled
+   over MTP, beating MTP on 8/9 sampled cases including story and roleplay).
+   Still open: a learned acceptance model for temperature-calibrated sampled
+   proposals (`GLM53_DFLASH_SAMPLED=1`, `GLM53_DFLASH_TEMP=1.6`), which
+   gained +7.9% on sampled story without one.
 
 Done (E39 sampled drafts, penalty-aware
 drafts, draft width policy; E40 read concurrency, staged reads; E41 base vs
@@ -95,7 +94,9 @@ experts resident and a ranked seed, greedy +4.8%, sampled +2.7%; E52 graph
 capture, nothing host-bound to capture; E53 prefill cache chunking, already
 right; E54 traces; E58 DFly2-B6 drafter, 5% slower than MTP; E59 DFlash2
 drafter, Bartowski IQ3_XXS greedy +7.4%, sampled +5.1% over MTP; E60 its block
-pricing and sampled proposals, no gain). Not done:
+pricing and sampled proposals, no gain; E61 DFlash2 WMMA 2-bit screening
+head, fused KV and learned acceptance model, +2.9% greedy / +3.9% sampled
+over E59, +7.1% / +7.9% over MTP). Not done:
 device-side logits and draws (ds41 E12/E50/E88/E137), since host
 verification costs ~0.7 ms of a ~15 ms verify row here (E39).
 

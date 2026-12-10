@@ -67,17 +67,23 @@ std::uint32_t PrefillChunk(bool streamed, std::uint32_t max_context) {
 }
 constexpr std::size_t kBatchTransferStreams = 8;
 constexpr std::uint32_t kDefaultMtpDrafts = 4;
-// A DFlash2 block pass on streamed Bartowski IQ3_XXS, Q4_K_M drafter (median,
-// E60): one pass whatever the number of drafts it yields.
-constexpr double kDflashBlockMs = 7.0;
+// A DFlash2 block pass on streamed Bartowski IQ3_XXS, Q4_K_M drafter with the
+// WMMA 2-bit screening head: one pass whatever the number of drafts it yields.
+constexpr double kDflashBlockMs = 5.6;
 
-// DFlash2 options from E60, off by default (no measured gain):
-// GLM53_DFLASH_BLOCK_POLICY=1 prices a block pass once per cycle and its
-// drafts as free; GLM53_DFLASH_SAMPLED=1 draws sampled requests' drafts from
-// the selector's scores, verified by p/q acceptance.
+// DFlash2 options:
+// GLM53_DFLASH_MODEL=0 disables the DFlash2 learned acceptance model, full
+// 7-token walk and block width pricing (restores E59's MTP-binned policy).
+// GLM53_DFLASH_BLOCK_POLICY=1 enables block pricing even when the model is off.
+// GLM53_DFLASH_SAMPLED=1 draws sampled requests' drafts from the selector's
+// scores (optionally scaled by 1 / GLM53_DFLASH_TEMP), verified by p/q.
 bool EnvFlag(const char* name) {
   const char* env = std::getenv(name);
   return env != nullptr && std::string_view(env) == "1";
+}
+bool DflashModelEnabled() {
+  const char* env = std::getenv("GLM53_DFLASH_MODEL");
+  return env == nullptr || std::string_view(env) != "0";
 }
 bool DflashBlockPolicy() {
   static const bool on = EnvFlag("GLM53_DFLASH_BLOCK_POLICY");
@@ -86,6 +92,14 @@ bool DflashBlockPolicy() {
 bool DflashSampledDrafts() {
   static const bool on = EnvFlag("GLM53_DFLASH_SAMPLED");
   return on;
+}
+float DflashSampledTemp() {
+  static const float v = [] {
+    const char* env = std::getenv("GLM53_DFLASH_TEMP");
+    const float t = env != nullptr ? std::strtof(env, nullptr) : 1.0F;
+    return t > 0.0F ? t : 1.0F;
+  }();
+  return v;
 }
 
 // Sampled requests draw MTP proposals from the request's distribution
@@ -725,12 +739,15 @@ public:
     std::vector<double> accepts;
     const bool atrace = AcceptTraceEnabled();
     const AcceptModel model_mode = AcceptModelSetting();
-    // The learned model (E49) was fitted on MTP drafts.
+    // The MTP learned model (E49) was fitted on MTP drafts; DFlash2 has its
+    // own learned acceptance model over the selector's top-16 features.
+    const bool dflash_learned = draft_policy_ && session.dflash_enabled() &&
+                                DflashModelEnabled() && !sampled;
     const bool learned = draft_policy_ && !session.dflash_enabled() &&
                          (model_mode == AcceptModel::kAll ||
                           (model_mode == AcceptModel::kDeterministic &&
                            !work.config().uses_random_sampling()));
-    const bool features = atrace || learned;
+    const bool features = atrace || learned || dflash_learned;
     std::vector<std::array<float, 3>> head_features;
     std::array<float, 3> main_features{};
     std::uint64_t trace_cycle = 0;
@@ -754,13 +771,22 @@ public:
             std::min<std::size_t>(mtp_drafts_, room));
         bool drafted = false;
         DraftPolicy& policy = glm.policy();
-        if (session.dflash_enabled() && DflashBlockPolicy() &&
-            !policy.block()) {
+        if (session.dflash_enabled() &&
+            (dflash_learned || DflashBlockPolicy()) && !policy.block()) {
           const auto& costs = PolicySettings().costs;
           policy.UseBlockDraft(costs.empty() ? kDflashBlockMs : costs[0]);
         }
         const Decoder::DraftMore more = [&](float confidence) {
           confidences.push_back(confidence);
+          if (dflash_learned && head_features.size() == confidences.size()) {
+            const auto& h = head_features.back();
+            accepts.push_back(DraftPolicy::LearnedDflashAcceptance(
+                h[0], h[1], h[2], accepts.size(),
+                work.config().uses_random_sampling()));
+            // All 7 lattice positions are already on host: walk the full block
+            // so Width() picks the globally optimal prefix.
+            return true;
+          }
           if (learned && head_features.size() == confidences.size()) {
             const auto& h = head_features.back();
             accepts.push_back(DraftPolicy::LearnedAcceptance(
@@ -799,8 +825,15 @@ public:
                                                 const float* logits,
                                                 std::size_t count,
                                                 float* confidence) {
-            const MtpCandidates c =
+            MtpCandidates c =
                 SortMtpCandidates(ids, logits, count, draft_candidates_);
+            if (session.dflash_enabled()) {
+              const float t = DflashSampledTemp();
+              if (t != 1.0F) {
+                for (std::size_t i = 0; i < c.size; ++i)
+                  c.values[i] /= t;
+              }
+            }
             if (features)
               head_features.push_back(SoftmaxFeatures(c.values.data(), c.size));
             sampled_drafts.push_back(SampleMtpProposal(c, draft, &draft_rng));
@@ -818,26 +851,26 @@ public:
           // request's own choice among the MTP candidates.
           sampling::SamplerState draft = work;
           draft.Accept(anchor.token);
-          const Decoder::DraftPicker pick =
-              [&](const std::int32_t* ids, const float* logits,
-                  std::size_t count, float* confidence) {
-                const MtpCandidates c =
-                    SortMtpCandidates(ids, logits, count, draft_candidates_);
-                if (features)
-                  head_features.push_back(
-                      SoftmaxFeatures(c.values.data(), c.size));
-                sampling::TokenId token = 0;
-                try {
-                  token = PickMtpDraft(c, draft, confidence);
-                } catch (const std::exception&) {
-                  // No candidate the grammar allows: propose the raw argmax.
-                  token = c.ids[0];
-                  *confidence = 0.0F;
-                  draft = draft.WithoutConstraint();
-                }
-                draft.Accept(token);
-                return static_cast<std::int32_t>(token);
-              };
+          const Decoder::DraftPicker pick = [&](const std::int32_t* ids,
+                                                const float* logits,
+                                                std::size_t count,
+                                                float* confidence) {
+            const MtpCandidates c =
+                SortMtpCandidates(ids, logits, count, draft_candidates_);
+            if (features)
+              head_features.push_back(SoftmaxFeatures(c.values.data(), c.size));
+            sampling::TokenId token = 0;
+            try {
+              token = PickMtpDraft(c, draft, confidence);
+            } catch (const std::exception&) {
+              // No candidate the grammar allows: propose the raw argmax.
+              token = c.ids[0];
+              *confidence = 0.0F;
+              draft = draft.WithoutConstraint();
+            }
+            draft.Accept(token);
+            return static_cast<std::int32_t>(token);
+          };
           drafted = run_draft(&pick);
         } else if (features) {
           const Decoder::DraftPicker pick = [&](const std::int32_t* ids,
@@ -862,7 +895,7 @@ public:
         }
         if (draft_policy_ && !accepts.empty()) {
           const std::size_t width =
-              policy.Width(accepts, PolicySettings().skip);
+              policy.Width(accepts, PolicySettings().skip || dflash_learned);
           proposals.resize(width);
           confidences.resize(width);
           if (!sampled_drafts.empty())

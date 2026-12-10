@@ -149,6 +149,25 @@ int main() {
     Check(sure > 0.85 && sure < 1.0, "confident drafts are likely accepted");
     Check(unsure > 0.0 && unsure < 0.5, "unsure drafts are likely rejected");
     Check(deep < sure, "deeper drafts are accepted less");
+    const double df_sure =
+        DraftPolicy::LearnedDflashAcceptance(0.995F, 0.003F, 0.03F, 0, false);
+    const double df_unsure =
+        DraftPolicy::LearnedDflashAcceptance(0.45F, 0.30F, 1.5F, 0, false);
+    const double df_deep =
+        DraftPolicy::LearnedDflashAcceptance(0.75F, 0.15F, 0.8F, 2, false);
+    const double df_d0 =
+        DraftPolicy::LearnedDflashAcceptance(0.75F, 0.15F, 0.8F, 0, false);
+    const double df_samp =
+        DraftPolicy::LearnedDflashAcceptance(0.55F, 0.25F, 1.2F, 0, true);
+    const double df_det =
+        DraftPolicy::LearnedDflashAcceptance(0.55F, 0.25F, 1.2F, 0, false);
+    Check(df_sure > 0.90 && df_sure < 1.0,
+          "DFlash2 confident drafts are likely accepted");
+    Check(df_unsure > 0.0 && df_unsure < 0.5,
+          "DFlash2 unsure drafts are likely rejected");
+    Check(df_deep < df_d0, "DFlash2 depth 0 is accepted more than deeper");
+    Check(df_samp < df_det,
+          "DFlash2 argmax drafts are accepted less on sampled targets");
   }
   if (g_failures != 0) {
     std::fprintf(stderr, "%d failure(s)\n", g_failures);

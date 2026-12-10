@@ -74,6 +74,32 @@ public:
     return 1.0 / (1.0 + std::exp(-z));
   }
 
+  /// DFlash2 acceptance from a logistic model of the selector's top-16
+  /// softmax features (`p1`, `p2`, `entropy`) and draft depth (`0..6`), fitted
+  /// on 7-draft served Bartowski IQ3_XXS traces of a disjoint corpus. Handles
+  /// DFlash2's selector overconfidence below 0.99 and depth-0 advantage, for
+  /// both deterministic and sampled targets.
+  [[nodiscard]] static double LearnedDflashAcceptance(float p1, float p2,
+                                                      float entropy,
+                                                      std::size_t depth,
+                                                      bool sampled_target) {
+    static constexpr std::array<std::array<double, 6>, 2> kWeights = {{
+        {-0.783, 0.953, 0.382, 0.284, -0.099, 0.475},
+        {-0.603, 0.922, 0.360, -0.178, 0.318, 0.317},
+    }};
+    const auto logit = [](double p) {
+      p = std::clamp(p, 1e-4, 1.0 - 1e-4);
+      return std::log(p / (1.0 - p));
+    };
+    const auto& w = kWeights[sampled_target ? 1 : 0];
+    const double z =
+        w[0] + w[1] * logit(p1) + w[2] * logit(static_cast<double>(p2) + 1e-4) +
+        w[3] * entropy +
+        w[4] * static_cast<double>(std::min<std::size_t>(depth, 6)) / 6.0 +
+        w[5] * (depth == 0 ? 1.0 : 0.0);
+    return 1.0 / (1.0 + std::exp(-z));
+  }
+
   /// Called after drafting `accept.size()` tokens whose calibrated
   /// acceptances are `accept`: whether to draft one more (up to `cap`).
   [[nodiscard]] bool Continue(std::span<const double> accept,

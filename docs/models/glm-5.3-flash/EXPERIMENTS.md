@@ -2045,3 +2045,56 @@ from them proposes worse than its first choice verified by an exact draw.
 Next for both: acceptance against score per draft depth, which would
 calibrate the scores and fit DFlash2 an acceptance model (E49's was fitted
 on MTP drafts, so it is off for DFlash2).
+
+## E61 — DFlash2 WMMA 2-bit screening head, fused KV and learned acceptance model: +2.9% greedy, +3.9% sampled over E59 (+7.1% / +7.9% over MTP)
+
+Two orthogonal improvements to E59's DFlash2 drafter, both on by default:
+
+- **Kernel pass (6.97 -> 5.63 ms on Bartowski IQ3_XXS Q4_K_M, `rocprofv3`):** the shared
+  Q8_0 output head (`154,880 x 4,096`, 7 rows) took 3.15 ms (45% of
+  `DraftDflash`). E43's 178 MB 2-bit draft screening head is now allocated
+  for DFlash2 too (`GLM53_DRAFT_SCREEN=0` disables it) and scored across all
+  7 rows in one pass via an LDS-staged FP16 WMMA kernel
+  (`ScreenGemvWmmaKernel`, packed `__half2` decode, 1.63 ms), followed by
+  top-128 selection, exact Q8_0 rerank and top-16 sort (`glm53_screen_head_topk`,
+  tested in `tests/screen_head_test.cpp`). `wk` + `wv` pair fusion via
+  `glm53_gemv_pair` (40.0 -> 28.9 us/layer) and pre-filled GPU mask rows
+  trim the rest; fusing `wg` + `wu` + SwiGLU at `kCols=8` was slightly
+  slower (289 vs 283 us/layer) due to register pressure and was not kept.
+- **DFlash2 learned acceptance model and full-block width policy:** an
+  7-draft trace on a disjoint 9-case training corpus (3,192
+  drafts) showed DFlash2's selector confidence is strongly overconfident
+  below 0.99 (raw LogLoss 0.533 greedy / 0.479 sampled) and that depth 0 is
+  accepted 15-25% more often than deeper positions at equal confidence.
+  `DraftPolicy::LearnedDflashAcceptance` fits a 6-feature logistic model on
+  `(logit(p1), logit(p2), entropy, depth/6, depth==0)` separately for
+  deterministic and sampled targets (LOOCV LogLoss 0.401 / 0.357, AUC
+  0.866 / 0.900). Because all 7 lattice rows are already on host, DFlash2
+  now walks all 7 positions instead of stopping early via `Continue()`,
+  prices the pass as a fixed block cost (`5.6 ms`) and picks the optimal
+  prefix in `0..7` (`allow_zero=true`, skipping hopeless verify rows on
+  prose). `GLM53_DFLASH_MODEL=0` restores E59's policy. An optional
+  `GLM53_DFLASH_TEMP` scales selector scores when `GLM53_DFLASH_SAMPLED=1`
+  is set (at `T=1.6`, sampled story gained +7.9% and code write +12.3% on
+  the dev build, tied overall at 23.38 vs 23.35 tok/s; kept opt-in so
+  default sampled replies stay identical to AR).
+
+Streamed Bartowski IQ3_XXS with tails, release `result/bin/gufo`, 9-case served
+mixed corpus (256 tokens each, greedy and `temperature 1.0`, `min_p 0.05`,
+seeded), fresh server per arm, ABBA (A = E59 DFlash2 Q4_K_M, B = E61
+DFlash2 Q4_K_M), plus MTP on the same build and corpus:
+
+| | E61 DFlash2 Q4_K_M (B) | E59 DFlash2 Q4_K_M (A) | MTP |
+| --- | ---: | ---: | ---: |
+| Greedy | 24.88 / 24.86 tok/s | 24.15 / 24.21 tok/s | 23.22 tok/s |
+| Sampled | 23.60 / 23.61 tok/s | 22.77 / 22.65 tok/s | 21.87 tok/s |
+| Accepted, greedy | 1,441 / 2,015 (71.5%) | 1,429 / 2,027 (70.5%) | 1,347 / 1,805 (74.6%) |
+| Accepted, sampled | 1,394 / 1,944 (71.7%) | 1,387 / 2,080 (66.7%) | 1,332 / 1,908 (69.8%) |
+
+Greedy replies are identical in all five arms (9/9); sampled replies are
+identical across all four DFlash2 arms (9/9). Against E59: greedy +2.9%,
+sampled +3.9% (136 fewer wasted verify rows for 7 more accepted tokens, and
+zero acceptance loss from the 2-bit WMMA screening head). Against MTP:
+greedy +7.1%, sampled +7.9% (faster than MTP on 8/9 sampled cases,
+including story 19.5 vs 19.4 and roleplay 19.0 vs 18.3). Kept as default
+for DFlash2.

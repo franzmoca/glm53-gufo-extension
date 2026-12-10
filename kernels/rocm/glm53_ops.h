@@ -170,6 +170,17 @@ int glm53_screen_quantize_q8_0(const void* w, void* screen, uint32_t M,
 int glm53_screen_head(const void* screen, const void* w_q8, const float* x,
                       float* scratch_y, int32_t* out_idx, float* out_val,
                       uint32_t M, uint32_t K, hipStream_t stream);
+// Batched draft screening head for `rows` (1..7) inputs [rows, K]: screens all
+// rows in one pass over the 2-bit copy, reranks each row's top
+// glm53_screen_top() with exact Q8_0 dots, and writes each row's top `topk`
+// (<= glm53_screen_top()) largest (val, id), largest first (ties: lower id).
+// scratch_x16: 16 * K FP16 values (32 * K bytes); scratch_y: rows * M floats;
+// scratch_idx / scratch_val: rows * glm53_screen_top().
+int glm53_screen_head_topk(const void* screen, const void* w_q8, const float* x,
+                           uint32_t rows, void* scratch_x16, float* scratch_y,
+                           int32_t* scratch_idx, float* scratch_val,
+                           float* out_vals, int32_t* out_ids, uint32_t topk,
+                           uint32_t M, uint32_t K, hipStream_t stream);
 int glm53_draft_argmax(const float* logits, uint32_t n, int compute_prob,
                        void* scratch, int32_t* out_idx, float* out_prob,
                        hipStream_t stream);

@@ -218,8 +218,8 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
     // head.
     const char* screen_env = std::getenv("GLM53_DRAFT_SCREEN");
     const DeviceTensor& head = model.output();
-    if (model.has_mtp() && head.type == kTypeQ8_0 && head.ptr != nullptr &&
-        c.d_model % 64 == 0 &&
+    if ((model.has_mtp() || model.dflash() != nullptr) &&
+        head.type == kTypeQ8_0 && head.ptr != nullptr && c.d_model % 64 == 0 &&
         (screen_env == nullptr || std::string_view(screen_env) != "0")) {
       const std::uint64_t bytes = glm53_screen_bytes(c.n_vocab, c.d_model);
       s->screen_head = s->Alloc(bytes / sizeof(float) + 1);
