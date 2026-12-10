@@ -2166,3 +2166,36 @@ Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release `result/bin/gu
 
 Greedy replies and speculation (`186/319`, 191 cycles) identical across all 4
 arms; `expert_stream_test` and 9/9 `glm53flash.*` tests green. Kept.
+
+## E64 — MLA prefill/decode zero-spill register scheduling and `true16`: +1.61% prefill
+
+E55's scan and the `rocprofv3` trace showed `MlaAttnWmmaKernel<false>` (8.3% of
+prefill) spilling 80 bytes/lane (16 VGPRs), `MlaAttnWmmaKernel<true>` (decode)
+spilling 48 bytes/lane, and `MlaAttnWmmaKernel2Q` spilling 128 bytes/lane (55
+VGPRs). Both kernels also forced `target("no-real-true16")`.
+
+Changes in `kernels/rocm/glm53_mla_wmma.hip.cpp`:
+
+- Removed `target("no-real-true16")`.
+- Replaced the 8× 64-bit `vpb[8]` pointer array and triple-buffered `fv[3][2]`
+  in PV with inline LDS offset computation and single-buffered loads.
+- Added `__builtin_amdgcn_sched_barrier(0)` inside the unrolled 8-step QK loop
+  to stop the scheduler hoisting all 8 `af` loads simultaneously, while keeping
+  the exact `s0 + s1` reduction order bit-identical (dropping `s1` changed one
+  near-tied token at 14K context).
+
+`-Rpass-analysis=kernel-resource-usage`: `MlaAttnWmmaKernel<false/true>` drop
+from 256 VGPRs / 80–48 B scratch to **210 / 209 VGPRs and 0 B scratch**;
+`MlaAttnWmmaKernel2Q` drops from 128 B (55 VGPR spills) to 100 B (40 spills).
+
+Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release `result/bin/gufo`,
+13,958-token real-text prompt then 128 greedy tokens (`--think off`), fresh
+process per arm, ABBA:
+
+| | Baseline (E63) | E64 | Delta |
+| --- | ---: | ---: | ---: |
+| Prefill (13,958 tok) | 491.67 / 486.21 (488.94 tok/s) | 503.00 / 490.62 (496.81 tok/s) | **+1.61%** |
+| Decode (128 tok, DFlash2) | 22.23 / 22.08 (22.15 tok/s) | 22.24 / 22.08 (22.16 tok/s) | +0.02% |
+
+Greedy replies and speculation (`74/99`, 53 cycles) identical across all 4 arms;
+`glm53flash_mla_wmma_test` green (`max_abs=2.98e-08` on `causal2q`). Kept.

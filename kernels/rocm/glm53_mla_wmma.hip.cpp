@@ -1,8 +1,3 @@
-#if defined(__HIP_DEVICE_COMPILE__)
-#pragma clang attribute push(__attribute__((target("no-real-true16"))), \
-                             apply_to = function)
-#endif
-
 // Absorbed-MLA prefill attention for gfx1151 (WMMA f16, wave32).
 //
 // Ported and adapted from kyojin / exllamav3 `hipsp/sp_mla.cu` (MIT license),
@@ -207,6 +202,7 @@ __global__ void __launch_bounds__(512)
     for (int k = 0; k < 8; ++k) {
       const uint4* kp = reinterpret_cast<const uint4*>(kb + 32 * k);
       const h16 af = MakeH16(kp[0], kp[1]);
+      __builtin_amdgcn_sched_barrier(0);
       if ((k & 1) == 0) {
         s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, qf[k], s0);
       } else {
@@ -272,29 +268,18 @@ __global__ void __launch_bounds__(512)
         make_uint4(Perm16(pw[0]), Perm16(pw[1]), Perm16(pw[2]), Perm16(pw[3])));
 
     // PV: 8 WMMA steps over the 128 output dims owned by this quarter.
-    uint4 fv[3][2];
-    const char* vpb[8];
-#pragma unroll
-    for (int tt = 0; tt < 8; ++tt) {
+    auto vptr = [&](int tt) -> const char* {
       const int d = 16 * (8 * qq + tt) + n_lane;
-      vpb[tt] = Vt + (d ^ ((d >> 3) & 3)) * kVPitch;
-    }
-#pragma unroll
-    for (int tt = 0; tt < 2; ++tt) {
-      fv[tt][0] = *reinterpret_cast<const uint4*>(vpb[tt] + 16 * hh);
-      fv[tt][1] = *reinterpret_cast<const uint4*>(vpb[tt] + 16 * (hh ^ 1));
-    }
+      return Vt + (d ^ ((d >> 3) & 3)) * kVPitch;
+    };
 #pragma unroll
     for (int tt = 0; tt < 8; ++tt) {
-      if (tt + 2 < 8) {
-        fv[(tt + 2) % 3][0] =
-            *reinterpret_cast<const uint4*>(vpb[tt + 2] + 16 * hh);
-        fv[(tt + 2) % 3][1] =
-            *reinterpret_cast<const uint4*>(vpb[tt + 2] + 16 * (hh ^ 1));
-      }
+      const char* vp = vptr(tt);
+      const uint4 v0 = *reinterpret_cast<const uint4*>(vp + 16 * hh);
+      const uint4 v1 = *reinterpret_cast<const uint4*>(vp + 16 * (hh ^ 1));
       __builtin_amdgcn_sched_barrier(0);
-      acc[tt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-          MakeH16(fv[tt % 3][0], fv[tt % 3][1]), pb, acc[tt]);
+      acc[tt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(MakeH16(v0, v1), pb,
+                                                           acc[tt]);
       __builtin_amdgcn_sched_barrier(0);
     }
     if (more)
@@ -496,6 +481,7 @@ __global__ void __launch_bounds__(1024)
     for (int k = 0; k < 8; ++k) {
       const uint4* kp = reinterpret_cast<const uint4*>(kb + 32 * k);
       const h16 af = MakeH16(kp[0], kp[1]);
+      __builtin_amdgcn_sched_barrier(0);
       if ((k & 1) == 0) {
         s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, qf[k], s0);
       } else {
@@ -563,29 +549,18 @@ __global__ void __launch_bounds__(1024)
         make_uint4(Perm16(pw[0]), Perm16(pw[1]), Perm16(pw[2]), Perm16(pw[3])));
 
     // PV: 8 WMMA steps over the 128 output dims owned by this quarter.
-    uint4 fv[3][2];
-    const char* vpb[8];
-#pragma unroll
-    for (int tt = 0; tt < 8; ++tt) {
+    auto vptr = [&](int tt) -> const char* {
       const int d = 16 * (8 * qq + tt) + n_lane;
-      vpb[tt] = Vt + (d ^ ((d >> 3) & 3)) * kVPitch;
-    }
-#pragma unroll
-    for (int tt = 0; tt < 2; ++tt) {
-      fv[tt][0] = *reinterpret_cast<const uint4*>(vpb[tt] + 16 * hh);
-      fv[tt][1] = *reinterpret_cast<const uint4*>(vpb[tt] + 16 * (hh ^ 1));
-    }
+      return Vt + (d ^ ((d >> 3) & 3)) * kVPitch;
+    };
 #pragma unroll
     for (int tt = 0; tt < 8; ++tt) {
-      if (tt + 2 < 8) {
-        fv[(tt + 2) % 3][0] =
-            *reinterpret_cast<const uint4*>(vpb[tt + 2] + 16 * hh);
-        fv[(tt + 2) % 3][1] =
-            *reinterpret_cast<const uint4*>(vpb[tt + 2] + 16 * (hh ^ 1));
-      }
+      const char* vp = vptr(tt);
+      const uint4 v0 = *reinterpret_cast<const uint4*>(vp + 16 * hh);
+      const uint4 v1 = *reinterpret_cast<const uint4*>(vp + 16 * (hh ^ 1));
       __builtin_amdgcn_sched_barrier(0);
-      acc[tt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-          MakeH16(fv[tt % 3][0], fv[tt % 3][1]), pb, acc[tt]);
+      acc[tt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(MakeH16(v0, v1), pb,
+                                                           acc[tt]);
       __builtin_amdgcn_sched_barrier(0);
     }
     LdsBarrier();
@@ -668,7 +643,3 @@ extern "C" int glm53_mla_attn_wmma_splitk(
       part_o, part_m, part_l, out, splits);
   return hipGetLastError() == hipSuccess ? 0 : 1;
 }
-
-#if defined(__HIP_DEVICE_COMPILE__)
-#pragma clang attribute pop
-#endif
