@@ -39,6 +39,7 @@ struct DecoderScratch {
   std::uint32_t max_cells = 0;
   bool failed = false;
   std::vector<void*> owned;
+  std::vector<void*> owned_host;
 
   float *x = nullptr, *h = nullptr, *flat = nullptr, *mixes = nullptr;
   float *pre = nullptr, *post = nullptr, *comb = nullptr;

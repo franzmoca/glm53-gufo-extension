@@ -2133,3 +2133,36 @@ process per arm, ABBA:
 
 Greedy replies and speculation (`74/99`, 53 cycles) identical across all 4 arms;
 9/9 `glm53flash.*` tests green. Kept.
+
+## E63 — Coherent routes/tables/split and async admission copies on APU: +1.03% decode
+
+A `rocprofv3` trace of 128-token DFlash2 decode on streamed Bartowski `IQ3_XXS`
+showed 7,358 `__amd_rocclr_copyBuffer` launches inside the decode window
+(48.6 ms compute + ~31 ms inter-kernel gaps, ~1.2% of decode wall): 6,217 tiny
+copies (`routes` D2H, 3× per-piece weight table H2D, `split` H2D) and 927 D2D
+admission copies of prefetched experts running on the compute stream.
+
+Gufo fork `468f49398` + `DecoderScratch::Create`:
+
+- On APUs (`DevicePagesUseHostMemory()`, disabled via
+  `GUFO_EXPERT_COHERENT_TABLES=0`), `table_host` and `split_host` are
+  allocated with `hipHostMallocCoherent` and passed directly to expert kernels
+  (with a release fence) instead of launching per-piece `hipMemcpyAsync` H2D
+  uploads.
+- `DecoderScratch` allocates `ids` with `hipHostMallocCoherent` when an expert
+  store is attached; `Store::Prepare` detects host-accessible `routes` via
+  `hipPointerGetAttributes` and waits on `routes_done` without launching a D2H
+  `hipMemcpyAsync`.
+- D2D admission copies run on a dedicated non-blocking `admit_stream`,
+  overlapping with the layer's down projection and the next layer's attention;
+  the next `Prepare` synchronizes `admit_done` after its routes wait.
+
+Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release `result/bin/gufo`,
+384 greedy story tokens (`--think off`), fresh process per arm, ABBA:
+
+| | Baseline (E62, `04b92d0`) | E63 (`468f493`) | Delta |
+| --- | ---: | ---: | ---: |
+| Decode (384 tok, DFlash2) | 19.56 / 19.76 (19.66 tok/s) | 19.87 / 19.85 (19.86 tok/s) | **+1.03%** |
+
+Greedy replies and speculation (`186/319`, 191 cycles) identical across all 4
+arms; `expert_stream_test` and 9/9 `glm53flash.*` tests green. Kept.

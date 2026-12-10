@@ -44,6 +44,8 @@ std::uint32_t NUsed(const LayerWeights& L, const Config& c) {
 DecoderScratch::~DecoderScratch() {
   for (void* p : owned)
     (void)hipFree(p);
+  for (void* p : owned_host)
+    (void)hipHostFree(p);
 }
 
 float* DecoderScratch::Alloc(std::size_t floats) {
@@ -99,7 +101,17 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
   s->pool_stride = static_cast<std::uint32_t>(max_pools);
   s->router = s->Alloc(T * c.n_expert);
   s->weights = s->Alloc(T * c.n_expert_used);
-  s->ids = reinterpret_cast<std::int32_t*>(s->Alloc(T * c.n_expert_used));
+  if (model.expert_store() != nullptr) {
+    void* ids_host = nullptr;
+    if (hipHostMalloc(&ids_host, T * c.n_expert_used * sizeof(std::int32_t),
+                      hipHostMallocCoherent) == hipSuccess) {
+      std::memset(ids_host, 0, T * c.n_expert_used * sizeof(std::int32_t));
+      s->owned_host.push_back(ids_host);
+      s->ids = static_cast<std::int32_t*>(ids_host);
+    }
+  }
+  if (s->ids == nullptr)
+    s->ids = reinterpret_cast<std::int32_t*>(s->Alloc(T * c.n_expert_used));
   // Attention (KDA or MLA) and FFN never run concurrently, so their large
   // per-slice workspaces share one arena (saves ~640 MiB at S=2048).
   {
