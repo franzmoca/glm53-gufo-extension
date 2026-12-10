@@ -67,6 +67,26 @@ std::uint32_t PrefillChunk(bool streamed, std::uint32_t max_context) {
 }
 constexpr std::size_t kBatchTransferStreams = 8;
 constexpr std::uint32_t kDefaultMtpDrafts = 4;
+// A DFlash2 block pass on streamed Bartowski IQ3_XXS, Q4_K_M drafter (median,
+// E60): one pass whatever the number of drafts it yields.
+constexpr double kDflashBlockMs = 7.0;
+
+// DFlash2 options from E60, off by default (no measured gain):
+// GLM53_DFLASH_BLOCK_POLICY=1 prices a block pass once per cycle and its
+// drafts as free; GLM53_DFLASH_SAMPLED=1 draws sampled requests' drafts from
+// the selector's scores, verified by p/q acceptance.
+bool EnvFlag(const char* name) {
+  const char* env = std::getenv(name);
+  return env != nullptr && std::string_view(env) == "1";
+}
+bool DflashBlockPolicy() {
+  static const bool on = EnvFlag("GLM53_DFLASH_BLOCK_POLICY");
+  return on;
+}
+bool DflashSampledDrafts() {
+  static const bool on = EnvFlag("GLM53_DFLASH_SAMPLED");
+  return on;
+}
 
 // Sampled requests draw MTP proposals from the request's distribution
 // (GLM53_SAMPLED_DRAFTS=0 restores argmax drafts, which keep same-seed
@@ -187,7 +207,8 @@ void ObserveDraftCost(DraftPolicy& policy, std::size_t steps, double ms) {
   if (env.trace)
     std::fprintf(stderr, "glm53 policy draft %zu %.3f\n", steps, ms);
   if (env.online)
-    policy.ObserveDraftStep(ms / static_cast<double>(steps));
+    policy.ObserveDraftStep(policy.block() ? ms
+                                           : ms / static_cast<double>(steps));
 }
 
 double MsSince(std::chrono::steady_clock::time_point start) {
@@ -695,13 +716,18 @@ public:
     // acceptance. Empty for argmax drafts and prompt-lookup copies, which
     // verify by an exact target draw.
     std::vector<MtpProposal> sampled_drafts;
-    const bool sampled = sample_drafts_ && work.config().uses_random_sampling();
+    // DFlash2 proposes its selector's first choice unless sampled proposals
+    // are asked for (E60: no gain over that).
+    const bool sampled = sample_drafts_ &&
+                         (!session.dflash_enabled() || DflashSampledDrafts()) &&
+                         work.config().uses_random_sampling();
     std::vector<float> confidences;
     std::vector<double> accepts;
     const bool atrace = AcceptTraceEnabled();
     const AcceptModel model_mode = AcceptModelSetting();
-    const bool learned =
-        draft_policy_ && (model_mode == AcceptModel::kAll ||
+    // The learned model (E49) was fitted on MTP drafts.
+    const bool learned = draft_policy_ && !session.dflash_enabled() &&
+                         (model_mode == AcceptModel::kAll ||
                           (model_mode == AcceptModel::kDeterministic &&
                            !work.config().uses_random_sampling()));
     const bool features = atrace || learned;
@@ -718,7 +744,9 @@ public:
         const auto& last = session.LastLogits();
         main_features = SoftmaxFeatures(last.data(), last.size());
       }
-      if (proposals.empty() && mtp_drafts_ > 0 && session.mtp_enabled() &&
+      if (proposals.empty() && mtp_drafts_ > 0 &&
+          (session.mtp_enabled() || session.dfly_enabled() ||
+           session.dflash_enabled()) &&
           (!draft_policy_ || !PolicySettings().skip ||
            glm.policy().ShouldDraft(sampled, cycle))) {
         std::string error;
@@ -726,6 +754,11 @@ public:
             std::min<std::size_t>(mtp_drafts_, room));
         bool drafted = false;
         DraftPolicy& policy = glm.policy();
+        if (session.dflash_enabled() && DflashBlockPolicy() &&
+            !policy.block()) {
+          const auto& costs = PolicySettings().costs;
+          policy.UseBlockDraft(costs.empty() ? kDflashBlockMs : costs[0]);
+        }
         const Decoder::DraftMore more = [&](float confidence) {
           confidences.push_back(confidence);
           if (learned && head_features.size() == confidences.size()) {
@@ -739,7 +772,23 @@ public:
         };
         const Decoder::DraftMore* more_ptr = draft_policy_ ? &more : nullptr;
         const auto draft_start = std::chrono::steady_clock::now();
-        if (sampled) {
+        // MTP drafts one token a step from the head's candidates; DFlash2
+        // walks its selector's 16 candidates a position. Either way the
+        // picker, when set, makes the request's own choice among them.
+        const auto run_draft = [&](const Decoder::DraftPicker* pick) {
+          const auto a = static_cast<std::int32_t>(anchor.token);
+          return session.dflash_enabled()
+                     ? session.DraftDflash(a, want, &proposals, &error, pick,
+                                           more_ptr)
+                     : session.DraftMtp(a, want, &proposals, &error, pick,
+                                        more_ptr);
+        };
+        if (session.dfly_enabled()) {
+          // DFly2 drafts the block's argmax tokens; the verify pass checks
+          // each against the request's own draw.
+          drafted = session.DraftDfly(static_cast<std::int32_t>(anchor.token),
+                                      want, &proposals, &error, more_ptr);
+        } else if (sampled) {
           // An independent proposal stream seeded from the request's RNG;
           // verification keeps its own draws after it.
           std::uint64_t draft_rng =
@@ -760,8 +809,7 @@ public:
             *confidence = q.probability;
             return static_cast<std::int32_t>(q.token);
           };
-          drafted = session.DraftMtp(static_cast<std::int32_t>(anchor.token),
-                                     want, &proposals, &error, &pick, more_ptr);
+          drafted = run_draft(&pick);
           sampled_drafts.resize(proposals.size());
         } else if (!work.config().uses_random_sampling() &&
                    !work.config().can_use_unmodified_argmax()) {
@@ -790,8 +838,7 @@ public:
                 draft.Accept(token);
                 return static_cast<std::int32_t>(token);
               };
-          drafted = session.DraftMtp(static_cast<std::int32_t>(anchor.token),
-                                     want, &proposals, &error, &pick, more_ptr);
+          drafted = run_draft(&pick);
         } else if (features) {
           const Decoder::DraftPicker pick = [&](const std::int32_t* ids,
                                                 const float* logits,
@@ -803,15 +850,12 @@ public:
             *confidence = head_features.back()[0];
             return static_cast<std::int32_t>(c.ids[0]);
           };
-          drafted = session.DraftMtp(static_cast<std::int32_t>(anchor.token),
-                                     want, &proposals, &error, &pick, more_ptr);
+          drafted = run_draft(&pick);
         } else {
-          drafted =
-              session.DraftMtp(static_cast<std::int32_t>(anchor.token), want,
-                               &proposals, &error, nullptr, more_ptr);
+          drafted = run_draft(nullptr);
         }
         if (!drafted) {
-          throw std::runtime_error("GLM-5.3 Flash MTP draft failed: " + error);
+          throw std::runtime_error("GLM-5.3 Flash draft failed: " + error);
         }
         if (!proposals.empty()) {
           ObserveDraftCost(policy, proposals.size(), MsSince(draft_start));
@@ -1084,10 +1128,31 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
       *error = std::move(msg);
   };
   if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled &&
-      options.speculative.backend != ext::TextSpeculativeBackend::kMtp) {
+      options.speculative.backend != ext::TextSpeculativeBackend::kMtp &&
+      options.speculative.backend != ext::TextSpeculativeBackend::kDFlash) {
     set_error(
         "GLM-5.3 Flash uses its embedded MTP layer (blk.45): pass "
-        "--speculative mtp");
+        "--speculative mtp, or a drafter with --dfly-model or "
+        "--dflash-model");
+    return nullptr;
+  }
+  // A DFly2 drafter GGUF replaces blk.45 as the drafter.
+  std::string dfly_path;
+  if (const auto* path = ext::FindOption<std::string>(options.provider_options,
+                                                      "--dfly-model")) {
+    dfly_path = *path;
+  }
+  // So does a DFlash2 drafter GGUF (Gufo's --dflash-model).
+  std::string dflash_path;
+  if (options.speculative.backend == ext::TextSpeculativeBackend::kDFlash) {
+    dflash_path = options.speculative.draft_model_path;
+    if (dflash_path.empty()) {
+      set_error("GLM-5.3 Flash DFlash2 needs --dflash-model");
+      return nullptr;
+    }
+  }
+  if (!dfly_path.empty() && !dflash_path.empty()) {
+    set_error("pass one drafter: --dfly-model or --dflash-model");
     return nullptr;
   }
   if (options.session_count == 0) {
@@ -1096,12 +1161,15 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
   }
 
   std::int64_t mtp_drafts_opt = kDefaultMtpDrafts;
+  bool drafts_set = false;
   if (const char* env = std::getenv("GLM53_MTP_DRAFTS")) {
     mtp_drafts_opt = std::strtoll(env, nullptr, 10);
+    drafts_set = true;
   }
   if (const auto* val = ext::FindOption<std::int64_t>(options.provider_options,
                                                       "--mtp-drafts")) {
     mtp_drafts_opt = *val;
+    drafts_set = true;
   }
   if (mtp_drafts_opt < 1 ||
       mtp_drafts_opt >= static_cast<std::int64_t>(Decoder::kVerifyMax)) {
@@ -1121,9 +1189,13 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
   }
 
   LoadOptions load_options;
-  const bool use_mtp =
-      options.speculative.backend == ext::TextSpeculativeBackend::kMtp;
-  load_options.load_mtp = use_mtp;
+  const bool use_dfly = !dfly_path.empty();
+  const bool use_dflash = !dflash_path.empty();
+  const bool use_drafter = use_dfly || use_dflash;
+  // Speculative decoding: blk.45 drafts, or a drafter GGUF does.
+  const bool use_mtp = use_drafter || options.speculative.backend ==
+                                          ext::TextSpeculativeBackend::kMtp;
+  load_options.load_mtp = use_mtp && !use_drafter;
   if (const auto* stream =
           ext::FindOption<bool>(options.provider_options, "--stream-experts")) {
     load_options.stream_experts = *stream;
@@ -1149,9 +1221,30 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     set_error("Failed to load GLM-5.3 Flash: " + load_error);
     return nullptr;
   }
+  if (use_dfly) {
+    if (!loaded->LoadDrafter(dfly_path, &load_error)) {
+      set_error("Failed to load the DFly2 drafter: " + load_error);
+      return nullptr;
+    }
+    // The drafter's block bounds the drafts per pass.
+    const auto block = static_cast<std::int64_t>(loaded->dfly()->block_size);
+    if (!drafts_set)
+      mtp_drafts_opt = block - 1;
+    mtp_drafts_opt = std::min<std::int64_t>(mtp_drafts_opt, block - 1);
+  }
+  if (use_dflash) {
+    if (!loaded->LoadDflash(dflash_path, &load_error)) {
+      set_error("Failed to load the DFlash2 drafter: " + load_error);
+      return nullptr;
+    }
+    const auto block = static_cast<std::int64_t>(loaded->dflash()->block_size);
+    if (!drafts_set)
+      mtp_drafts_opt = block - 1;
+    mtp_drafts_opt = std::min<std::int64_t>(mtp_drafts_opt, block - 1);
+  }
   std::shared_ptr<Model> model(std::move(loaded));
 
-  if (use_mtp && !model->has_mtp()) {
+  if (use_mtp && !use_drafter && !model->has_mtp()) {
     set_error(
         "GLM-5.3 Flash: --speculative mtp requested, but GGUF has no blk.45 "
         "MTP weights");
@@ -1187,7 +1280,7 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     }
     const std::size_t ram_share =
         model->expert_store() != nullptr
-            ? CheckpointBytes(model->config(), max_context, use_mtp)
+            ? CheckpointBytes(model->config(), max_context, model->has_mtp())
             : 0;
     server::Logger::Info(
         "loader",
@@ -1195,9 +1288,13 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
             std::to_string(model->weight_bytes()) + " stream_experts=" +
             (model->expert_store() != nullptr ? "1" : "0") +
             " prompt_cache_share_bytes=" + std::to_string(ram_share) +
-            " context=" + std::to_string(max_context) +
-            " mtp=" + (use_mtp ? "on" : "off") + " mtp_drafts=" +
-            std::to_string(use_mtp ? mtp_drafts_opt : 0) + " vision_bytes=" +
+            " context=" + std::to_string(max_context) + " mtp=" +
+            (use_mtp && !use_drafter ? "on" : "off") + " dfly2_bytes=" +
+            std::to_string(use_dfly ? model->dfly()->bytes : 0) +
+            " dflash2_bytes=" +
+            std::to_string(use_dflash ? model->dflash()->bytes : 0) +
+            " drafts=" + std::to_string(use_mtp ? mtp_drafts_opt : 0) +
+            " vision_bytes=" +
             std::to_string(encoder != nullptr ? encoder->ResidentBytes() : 0));
     return std::make_shared<Glm53TextRunner>(
         std::move(model), name, max_context, std::move(model_fingerprint),

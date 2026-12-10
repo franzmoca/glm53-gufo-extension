@@ -125,6 +125,7 @@ private:
   std::uint32_t max_chunk_;
   std::uint32_t slice_;  // decoder workspace rows (0: max_chunk_)
   bool enable_mtp_{false};
+  bool enable_spec_{false};  // verify passes (MTP or DFly2)
   std::uint32_t n_mla_{0};
   std::uint32_t n_kda_{0};
   std::vector<ContinuationComponent> components_;

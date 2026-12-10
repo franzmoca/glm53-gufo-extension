@@ -91,7 +91,9 @@ public:
 
   /// `max_chunk` bounds the tokens per forward (scratch scales with it).
   /// `shared_scratch` may be shared across serial sessions to avoid
-  /// duplicating prefill buffers.
+  /// duplicating prefill buffers. `enable_mtp` turns speculative decoding on:
+  /// verify passes and rollback, drafted by blk.45 when the model loaded it
+  /// and by the model's DFly2 drafter when it has one.
   static std::unique_ptr<Decoder> Create(
       const Model& model, std::uint32_t max_context, std::string* error,
       std::uint32_t max_chunk = 256,
@@ -120,11 +122,36 @@ public:
                 std::vector<std::int32_t>* out_drafts, std::string* error,
                 const DraftPicker* pick = nullptr,
                 const DraftMore* more = nullptr);
+  /// DFly2 block drafts after `anchor` (the token at position()): up to
+  /// max_drafts argmax tokens, each with its probability passed to `more`
+  /// (or, without it, while their product stays at least GLM53_DFLY_MIN_P).
+  /// Drafts nothing when the taps of the frontier are missing (a restored
+  /// session's first step).
+  bool DraftDfly(std::int32_t anchor, std::uint32_t max_drafts,
+                 std::vector<std::int32_t>* out_drafts, std::string* error,
+                 const DraftMore* more = nullptr);
+  /// DFlash2 block drafts after `anchor` (the token at position()): up to
+  /// max_drafts (at most 7) tokens on a path through the selector's
+  /// candidates, the first-largest score of each or the picker's choice
+  /// among them (the 16 candidates and their scores after the previous
+  /// choice). Each confidence goes to `more` (or, without it, drafting stops
+  /// once their product falls below GLM53_DFLASH_MIN_P). The context is every
+  /// committed position since the last reset or restore, within the
+  /// drafter's window.
+  bool DraftDflash(std::int32_t anchor, std::uint32_t max_drafts,
+                   std::vector<std::int32_t>* out_drafts, std::string* error,
+                   const DraftPicker* pick = nullptr,
+                   const DraftMore* more = nullptr);
   bool VerifyTokens(const std::int32_t* tokens, std::size_t count,
                     std::string* error);
   [[nodiscard]] const float* PassLogits(std::uint32_t index) const;
   bool Keep(std::uint32_t kept, std::string* error);
   [[nodiscard]] bool mtp_enabled() const noexcept { return mtp_enabled_; }
+  [[nodiscard]] bool dfly_enabled() const noexcept { return dfly_ != nullptr; }
+  [[nodiscard]] bool dflash_enabled() const noexcept {
+    return dflash_ != nullptr;
+  }
+  [[nodiscard]] bool spec_enabled() const noexcept { return spec_enabled_; }
   [[nodiscard]] void* MtpKvRows() const {
     if (!mtp_enabled_)
       return nullptr;
@@ -139,6 +166,13 @@ public:
     return mtp_enabled_ ? idx_gates_.at(mtp_slot_) : nullptr;
   }
   [[nodiscard]] void* PendingH() const noexcept { return pending_h_; }
+  /// Called after a restore: the frontier's indexer taps are not part of the
+  /// saved state, so DFly2 waits for the next pass.
+  void ForgetTaps() noexcept {
+    dfly_tap_rows_ = 0;
+    dflash_feat_rows_ = 0;
+    dflash_first_ = dflash_valid_ = pos_;
+  }
   /// Copies the logits of the last token run, or of every token of the last
   /// chunk when all_logits is set (token-major, n_vocab floats each).
   bool Logits(std::vector<float>* out, std::string* error) const;
@@ -214,6 +248,12 @@ private:
   bool ApplyInputRows(std::uint32_t n);
   bool RunTrunkDeviceX(std::uint32_t n, bool save_snaps);
   bool RunTrunkSliced(std::uint32_t n);
+  bool AllocDflash();
+  /// After trunk block il of a pass of n_ rows (h_ holding all of them): the
+  /// stream mean of the rows the drafter's context can still read.
+  bool DflashTap(std::uint32_t il, std::uint32_t pass_rows);
+  /// Injects the tapped features of pass rows [0, n) at positions pos0 + r.
+  bool DflashInject(std::uint32_t pos0, std::uint32_t n);
   bool RunMtp(const std::int32_t* tokens, const float* h_in,
               std::uint32_t pos_start, std::uint32_t n, bool compute_logits,
               float* h_out);
@@ -234,7 +274,7 @@ private:
                                const void* const* tables);
   bool RoutedF16(const LayerWeights& L, const void* const* tables);
   bool Routed(const DeviceTensor& w, const float* x, const std::int32_t* ids,
-              float* y, int M, int K, int tokens, int used);
+              float* y, int M, int K, int tokens, int used, int n_expert = 0);
   bool HcPre(const DeviceTensor& fn, const DeviceTensor& scale,
              const DeviceTensor& base, const DeviceTensor& norm, int il,
              const char* pre_name, const char* norm_name,
@@ -242,6 +282,10 @@ private:
   bool Kda(const LayerWeights& L, std::uint32_t slot, int il);
   bool Mla(const LayerWeights& L, std::uint32_t slot, int il);
   bool Indexer(const LayerWeights& L, std::uint32_t slot, int il);
+  void TapSelection(int il);
+  bool AllocDfly();
+  bool DflyCorrect(std::uint32_t k, std::int32_t prev, std::int32_t* best,
+                   float* prob);
   // Ffn runs the whole block; a sliced pass runs kRoute per slice, then
   // PrepareExperts once over the pass, then kExperts per slice.
   enum class FfnPart { kAll, kRoute, kExperts };
@@ -318,6 +362,7 @@ private:
   std::vector<std::int32_t> ids_host_;
   std::vector<unsigned> expert_rows_;
   bool mtp_enabled_ = false;
+  bool spec_enabled_ = false;  // verify passes, rollback and pending_h_
   bool save_snaps_ = false;
   bool x_half_ready_ = false;
   bool sliced_ = false;  // inside RunTrunkSliced
@@ -362,6 +407,61 @@ private:
   std::vector<hipEvent_t> pred_events_;  // per store layer
   WriteHook write_hook_ = nullptr;
   void* write_hook_data_ = nullptr;
+
+  // DFly2 (null without a drafter). Taps: each drafter layer's target
+  // indexer cells of the last rows of every pass (all rows of a verify
+  // pass), rows [dfly_tap_pos0_, dfly_tap_pos0_ + dfly_tap_rows_).
+  const DflyWeights* dfly_ = nullptr;
+  std::vector<int> dfly_tap_of_;  // per trunk block: drafter layer or -1
+  std::vector<std::int32_t*> dfly_tap_cells_;  // [layer][kVerifyMax][cells]
+  std::vector<std::uint32_t*> dfly_tap_n_;     // [layer][kVerifyMax]
+  std::uint32_t dfly_tap_pos0_ = 0;
+  std::uint32_t dfly_tap_rows_ = 0;
+  // Attention cells MLA reads instead of running the indexer (drafter).
+  const std::int32_t* ext_cells_ = nullptr;
+  const std::uint32_t* ext_n_cells_ = nullptr;
+  std::uint32_t ext_max_cells_ = 0;
+  // Drafter scratch.
+  std::vector<std::int32_t*> dfly_cells_;  // [layer][block][cells + block]
+  std::vector<std::uint32_t*> dfly_n_;     // [layer][block]
+  std::int32_t* dfly_ac_cells_ = nullptr;  // [cells] frontier's selection
+  std::uint32_t* dfly_ac_n_ = nullptr;
+  float* dfly_hid_ = nullptr;     // [block][d_model] normed block hiddens
+  float* dfly_emb_ = nullptr;     // [d_model] E(prev)
+  float* dfly_cat_ = nullptr;     // [2 d_model]
+  float* dfly_act_ = nullptr;     // [d_model] correction MLP activation
+  float* dfly_mlp_ = nullptr;     // [d_model]
+  float* dfly_corr_ = nullptr;    // [d_model] corrected hidden
+  float* dfly_blocks_ = nullptr;  // [block][kv_lora] block latents
+  float* dfly_gates_ = nullptr;   // [heads] block gate logits
+  std::vector<float> dfly_mask_embd_;
+  std::vector<float> dfly_emb_host_;
+
+  // DFlash2: context rings of the drafter's layers ([window][8 * 128] F16 K
+  // and V each), holding positions [dflash_first_, dflash_valid_); the last
+  // pass's taps ([dflash_feat_cap_][taps * d_model], rows of positions
+  // dflash_feat_pos0_ ..); the block's scratch.
+  const DflashWeights* dflash_ = nullptr;
+  std::vector<int> dflash_tap_of_;  // per trunk block: tap index or -1
+  std::vector<std::uint16_t*> dflash_kc_, dflash_vc_;  // F16 bits
+  std::uint32_t dflash_first_ = 0, dflash_valid_ = 0;
+  float* dflash_feat_ = nullptr;
+  std::uint32_t dflash_feat_cap_ = 0, dflash_feat_pos0_ = 0;
+  std::uint32_t dflash_feat_rows_ = 0;
+  // injection: chunks of kDflashInjectRows rows
+  static constexpr std::uint32_t kDflashInjectRows = 256;
+  float *dflash_c_ = nullptr, *dflash_kraw_ = nullptr, *dflash_vraw_ = nullptr;
+  float *dflash_x_ = nullptr, *dflash_h_ = nullptr, *dflash_a_ = nullptr;
+  float *dflash_y_ = nullptr, *dflash_coef_ = nullptr, *dflash_q_ = nullptr;
+  float *dflash_k_ = nullptr, *dflash_v_ = nullptr, *dflash_o_ = nullptr;
+  float *dflash_g_ = nullptr, *dflash_u_ = nullptr, *dflash_ws_ = nullptr;
+  float *dflash_logits_ = nullptr, *dflash_tkws_ = nullptr;
+  float *dflash_vals_ = nullptr, *dflash_hid_ = nullptr;
+  float *dflash_sf_ = nullptr, *dflash_pf_ = nullptr, *dflash_pa_ = nullptr;
+  float* dflash_lat_ = nullptr;  // [7][16][16] selector scores
+  std::int32_t* dflash_ids_ = nullptr;
+  std::int32_t* dflash_anchor_ = nullptr;
+  std::vector<float> dflash_mask_embd_;
 };
 
 }  // namespace gufo::models::glm53

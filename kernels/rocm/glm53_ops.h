@@ -292,6 +292,24 @@ int glm53_concat_norm(const float* e, const float* enorm, const float* h,
                       const float* hnorm, float* out, uint32_t dim, uint32_t n,
                       float eps, hipStream_t stream);
 
+// DFly2 block cells: query q of n at positions a + q attends the frontier's
+// selection (sel, *sel_n entries) then positions a .. a + q. cells
+// [n][stride], n_cells [n].
+int glm53_dfly_cells(const int32_t* sel, const uint32_t* sel_n, uint32_t a,
+                     uint32_t n, int32_t* cells, uint32_t* n_cells,
+                     uint32_t stride, hipStream_t stream);
+
+// DFly2 attentive correction block read for one query of `heads` x `dim`
+// absorbed latents q: ctx[h] += tanh(gates[h] + gate_bias[h][slot]) *
+// softmax_with_sink(q[h].blocks[k] * scale + rel_bias[h][slot - k]) . blocks
+// over k = 0 .. slot (slot < 16). Biases are [heads][bias_stride].
+int glm53_dfly_block_attn(float* ctx, const float* q, const float* blocks,
+                          const float* gates, const float* gate_bias,
+                          const float* rel_bias, const float* sink,
+                          uint32_t heads, uint32_t dim, uint32_t slot,
+                          uint32_t bias_stride, float scale,
+                          hipStream_t stream);
+
 }  // extern "C"
 
 #endif  // GLM53FLASH_KERNELS_ROCM_GLM53_OPS_H_

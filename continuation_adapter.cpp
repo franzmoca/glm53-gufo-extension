@@ -170,6 +170,9 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       max_chunk_(max_chunk),
       slice_(slice),
       enable_mtp_(enable_mtp && model_ && model_->has_mtp()),
+      enable_spec_(enable_mtp && model_ &&
+                   (model_->has_mtp() || model_->dfly() != nullptr ||
+                    model_->dflash() != nullptr)),
       identity_(std::move(identity)) {
   if (!model_ || identity_.empty() || context < 2) {
     throw std::invalid_argument("invalid GLM-5.3 Flash adapter configuration");
@@ -250,7 +253,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   const std::size_t kda_conv_bytes =
       static_cast<std::size_t>(3) * 3 * cfg.kda_d_inner() * sizeof(float);
   const std::size_t pending_h_bytes =
-      enable_mtp_ ? static_cast<std::size_t>(cfg.d_model) * sizeof(float) : 0;
+      enable_spec_ ? static_cast<std::size_t>(cfg.d_model) * sizeof(float) : 0;
   const std::size_t total_kda_bytes =
       static_cast<std::size_t>(n_kda_) * (kda_rec_bytes + kda_conv_bytes) +
       pending_h_bytes;
@@ -277,7 +280,8 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
     }
   };
   put(2);  // Component layout version 2 (with optional MTP)
-  put(enable_mtp_ ? 1U : 0U);
+  // 1: MTP rows and the frontier hidden; 2: the frontier hidden (DFly2).
+  put(enable_mtp_ ? 1U : (enable_spec_ ? 2U : 0U));
   put(context);
 }
 
@@ -351,12 +355,12 @@ std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
   std::string error;
   if (!shared_scratch_) {
     shared_scratch_ = DecoderScratch::Create(*model_, context_, max_chunk_,
-                                             &error, enable_mtp_, slice_);
+                                             &error, enable_spec_, slice_);
     if (!shared_scratch_)
       throw std::runtime_error(error);
   }
   auto session = Decoder::Create(*model_, context_, &error, max_chunk_,
-                                 shared_scratch_, enable_mtp_);
+                                 shared_scratch_, enable_spec_);
   if (!session)
     throw std::runtime_error(error);
   return std::make_unique<State>(*this, guard, std::move(session));
@@ -428,7 +432,7 @@ std::vector<ContinuationAdapter::Piece> ContinuationAdapter::PrivateRegion(
         add(state.session->KdaState(k), rec_bytes, false);
         add(state.session->KdaConv(k), conv_bytes, false);
       }
-      if (enable_mtp_) {
+      if (enable_spec_) {
         add(state.session->PendingH(),
             static_cast<std::size_t>(cfg.d_model) * sizeof(float), false);
       }

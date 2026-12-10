@@ -84,6 +84,10 @@ struct LayerWeights {
   bool is_mtp = false;
   float clamp_exp = 0.0F;
   float clamp_shexp = 0.0F;
+  // Routed experts and experts per token when they differ from the trunk's
+  // (the DFly2 drafter's layers); 0 takes Config's.
+  std::uint32_t n_expert = 0;
+  std::uint32_t n_expert_used = 0;
 
   // mHC mixers: fn [hc*d][(2+hc)*hc], base [(2+hc)*hc], scale [3]
   DeviceTensor hc_attn_fn, hc_attn_base, hc_attn_scale;
@@ -114,6 +118,51 @@ struct LayerWeights {
 
   // nextn (MTP)
   DeviceTensor eh_proj, enorm, hnorm, shared_head_norm;
+};
+
+// The DFly2 block drafter (AngelSlim GLM-5.3-Flash-DFly2-B6, a `dfly2` GGUF):
+// trunk-shaped layers (mHC, MLA without an indexer, MoE) over a block of the
+// anchor and mask tokens, reading the target's latent cache and indexer
+// selection at kv_layers, then a per-slot hidden correction (an MLP and an
+// attentive read of the target and of the block) before the target's head.
+struct DflyWeights {
+  std::vector<LayerWeights> layers;
+  std::vector<std::uint32_t> kv_layers;  // target block per drafter layer
+  std::uint32_t ac_layer = 0;            // drafter layer the correction reads
+  std::uint32_t block_size = 6;          // anchor + drafts
+  std::int32_t mask_token = 0;
+  DeviceTensor output_norm;
+  // Slot-0 fusion: x0 += eh_proj([enorm(x0), hnorm(h)]) (gate folded in).
+  DeviceTensor fuse_enorm, fuse_hnorm, fuse_eh;
+  // Correction MLP over [hidden_norm(h_k), embed_norm(E(prev))].
+  DeviceTensor corr_hnorm, corr_enorm, corr_gate, corr_up, corr_down;
+  // Attentive correction.
+  DeviceTensor ac_q_in, ac_q_a_norm, ac_q_b, ac_kv_in, ac_kv_a_norm;
+  DeviceTensor ac_k_b, ac_v_b, ac_o, ac_block_gate;
+  DeviceTensor ac_gate_bias, ac_rel_bias, ac_sink;  // [heads][16], [heads]
+  std::uint32_t ac_slots = 16;                      // bias row stride
+  std::uint64_t bytes = 0;
+};
+
+// The DFlash2 block drafter (incoai GLM-5.3-Flash-DFlash2, a `dflash` GGUF):
+// five Qwen3-shaped layers over [anchor, mask x 7], attending (non-causal) a
+// 2048-position window of context rows made from the target's hidden states
+// (the stream mean after target layers 5, 14, 24, 33, 42) and wrapping every
+// sublayer in a two-tap grouped dynamic convolution; the target's head gives
+// each row's top 16 and a candidate selector walks one path through them.
+struct DflashLayer {
+  DeviceTensor attn_norm, ffn_norm, q_norm, k_norm, aconv_base, fconv_base;
+  DeviceTensor wq, wk, wv, wo, wg, wu, wd, aconv, fconv;
+};
+struct DflashWeights {
+  std::vector<DflashLayer> layers;
+  std::vector<std::uint32_t> taps;  // target layers whose output feeds fc
+  std::uint32_t block_size = 8, window = 2048, rank = 256, top_k = 16;
+  std::uint32_t d_ff = 0, groups = 0;  // conv groups (channels / group size)
+  std::int32_t mask_token = 0;
+  float theta = 1e4F, eps = 1e-6F;
+  DeviceTensor fc, enc_norm, output_norm, sel_hidden, sel_pred, sel_succ;
+  std::uint64_t bytes = 0;
 };
 
 struct LoadOptions {
@@ -189,6 +238,15 @@ public:
   /// the mapped GGUF).
   void Embed(std::int32_t id, float* out) const;
 
+  /// Loads a DFly2 drafter GGUF for this model and uploads its weights.
+  bool LoadDrafter(const std::filesystem::path& path, std::string* error);
+  [[nodiscard]] const DflyWeights* dfly() const noexcept { return dfly_.get(); }
+  /// Loads a DFlash2 drafter GGUF for this model and uploads its weights.
+  bool LoadDflash(const std::filesystem::path& path, std::string* error);
+  [[nodiscard]] const DflashWeights* dflash() const noexcept {
+    return dflash_.get();
+  }
+
 private:
   Model() = default;
 
@@ -206,6 +264,8 @@ private:
   std::unique_ptr<expert_stream::Store> expert_store_;
   bool expert_tails_ = false;
   bool stream_mtp_experts_ = false;
+  std::unique_ptr<DflyWeights> dfly_;
+  std::unique_ptr<DflashWeights> dflash_;
 };
 
 }  // namespace gufo::models::glm53

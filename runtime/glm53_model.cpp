@@ -321,6 +321,34 @@ bool TensorFile(const core::GgufReader& r, const core::GgufTensorInfo& t,
   return false;
 }
 
+// Allocates and uploads every queued tensor (one allocator for all of them).
+bool UploadQueued(Queue& q, const core::GgufReader& r,
+                  std::vector<void*>* owned, std::uint64_t* total,
+                  std::string* error) {
+  *total = 0;
+  for (const auto& u : q.list())
+    *total += u.info->size_bytes;
+  gufo::hip::WeightAllocator alloc(*total);
+  auto uploader = gufo::hip::WeightUpload::Create(r.GetMappedRegions(), error);
+  if (uploader == nullptr)
+    return false;
+  for (auto& u : q.list()) {
+    void* dev = nullptr;
+    if (const hipError_t e = alloc.Allocate(&dev, u.info->size_bytes);
+        e != hipSuccess) {
+      if (error)
+        *error = "glm53: allocation failed for " + std::string(u.info->name) +
+                 ": " + hipGetErrorString(e);
+      return false;
+    }
+    owned->push_back(dev);
+    u.dst->ptr = dev;
+    if (!uploader->CopyMapped(u.info->data, u.info->size_bytes, dev, error))
+      return false;
+  }
+  return uploader->Finish(error);
+}
+
 }  // namespace
 
 Model::~Model() {
@@ -509,6 +537,275 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     return nullptr;
   m->weight_bytes_ = total;
   return m;
+}
+
+bool Model::LoadDrafter(const std::filesystem::path& path, std::string* error) {
+  const auto fail = [&](const std::string& what) {
+    if (error)
+      *error = "glm53 dfly2: " + what;
+    return false;
+  };
+  auto reader = core::GgufReader::OpenFile(path, error);
+  if (reader == nullptr)
+    return false;
+  const core::GgufReader& r = *reader;
+  if (r.GetMetadataString("general.architecture").value_or("") != "dfly2" ||
+      r.GetMetadataString("dfly2.target_architecture").value_or("") != kArch) {
+    return fail("not a glm5-next DFly2 drafter");
+  }
+  const auto u32 = [&](std::string_view k, std::uint32_t d) {
+    return r.GetMetadataUint32("dfly2." + std::string(k)).value_or(d);
+  };
+  const auto f32 = [&](std::string_view k, float d) {
+    return r.GetMetadataFloat32("dfly2." + std::string(k)).value_or(d);
+  };
+  const auto flag = [&](std::string_view k) {
+    return r.GetMetadataBool("dfly2." + std::string(k)).value_or(false);
+  };
+  const Config& c = config_;
+  const std::uint32_t n_layers = u32("block_count", 0);
+  auto d = std::make_unique<DflyWeights>();
+  d->block_size = u32("block_size", 0);
+  d->mask_token = static_cast<std::int32_t>(u32("mask_token_id", 0));
+  d->ac_layer = u32("hidden_correction.attentive.source_layer", 0);
+  const auto kv = NumberArray<std::uint32_t>(r, "dfly2.target_kv_layers",
+                                             n_layers, c.n_layer);
+  const auto idx = NumberArray<std::uint32_t>(r, "dfly2.target_index_layers",
+                                              n_layers, c.n_layer);
+  if (n_layers == 0 || u32("embedding_length", 0) != c.d_model ||
+      u32("vocab_size", 0) != c.n_vocab ||
+      u32("attention.head_count", 0) != c.n_head ||
+      u32("attention.q_lora_rank", 0) != c.q_lora_rank ||
+      u32("attention.kv_lora_rank", 0) != c.kv_lora_rank ||
+      u32("attention.key_length_mla", 0) != c.mla_head_dim ||
+      u32("rope.dimension_count", 1) != 0 ||
+      u32("hyper_connection.count", 0) != c.hc_mult ||
+      u32("hyper_connection.sinkhorn_iterations", 0) != c.hc_sinkhorn_iters ||
+      u32("expert_feed_forward_length", 0) != c.d_ff_exp ||
+      f32("expert_weights_scale", 0.0F) != c.expert_weights_scale ||
+      flag("expert_weights_norm") != c.expert_weights_norm ||
+      u32("target_layer_count", 0) != c.n_layer || !flag("attention.causal") ||
+      !flag("hidden_correction") || !flag("hidden_correction.attentive") ||
+      u32("hidden_correction.intermediate_size", 0) != c.d_model ||
+      r.GetMetadataString("dfly2.mtp_fusion").value_or("") != "slot0" ||
+      r.GetMetadataString("dfly2.hidden_correction.attentive.block_mode")
+              .value_or("") != "gated" ||
+      r.GetMetadataString("dfly2.hidden_correction.attentive.block_kv_in")
+              .value_or("") != "hidden_embed" ||
+      d->block_size < 2 || d->block_size > 16 || d->ac_layer >= n_layers ||
+      d->mask_token <= 0 ||
+      static_cast<std::uint32_t>(d->mask_token) >= c.n_vocab) {
+    return fail("unsupported hyperparameters");
+  }
+  for (std::uint32_t i = 0; i < n_layers; ++i) {
+    if (kv[i] != idx[i] || kv[i] >= c.n_layer || !c.is_mla[kv[i]])
+      return fail("target layer " + std::to_string(kv[i]) +
+                  " is not an MLA layer");
+  }
+  d->kv_layers = kv;
+  const float limit = f32("swiglu_limit", 0.0F);
+  const bool clamp_shared = flag("shared_expert_swiglu_clamp");
+
+  Queue q(r, error);
+  d->layers.resize(n_layers);
+  for (std::uint32_t i = 0; i < n_layers; ++i) {
+    LayerWeights& L = d->layers[i];
+    const std::string p = "blk." + std::to_string(i) + ".";
+    L.is_mla = true;
+    L.clamp_exp = limit;
+    L.clamp_shexp = clamp_shared ? limit : 0.0F;
+    L.n_expert = u32("expert_count", 0);
+    L.n_expert_used = u32("expert_used_count", 0);
+    if (L.n_expert == 0 || L.n_expert_used == 0 ||
+        L.n_expert_used > c.n_expert_used || L.n_expert > c.n_expert ||
+        u32("expert_shared_count", 0) != 1) {
+      return fail("unsupported experts");
+    }
+    const bool ok = q.Add(p + "hc_attn_fn.weight", &L.hc_attn_fn) &&
+                    q.Add(p + "hc_attn_base.weight", &L.hc_attn_base) &&
+                    q.Add(p + "hc_attn_scale.weight", &L.hc_attn_scale) &&
+                    q.Add(p + "hc_ffn_fn.weight", &L.hc_ffn_fn) &&
+                    q.Add(p + "hc_ffn_base.weight", &L.hc_ffn_base) &&
+                    q.Add(p + "hc_ffn_scale.weight", &L.hc_ffn_scale) &&
+                    q.Add(p + "attn_norm.weight", &L.attn_norm) &&
+                    q.Add(p + "attn_q_a.weight", &L.attn_q_a) &&
+                    q.Add(p + "attn_q_a_norm.weight", &L.attn_q_a_norm) &&
+                    q.Add(p + "attn_q_b.weight", &L.attn_q_b) &&
+                    q.Add(p + "attn_kv_a_mqa.weight", &L.attn_kv_a_mqa) &&
+                    q.Add(p + "attn_kv_a_norm.weight", &L.attn_kv_a_norm) &&
+                    q.Add(p + "attn_k_b.weight", &L.attn_k_b) &&
+                    q.Add(p + "attn_v_b.weight", &L.attn_v_b) &&
+                    q.Add(p + "attn_output.weight", &L.attn_output) &&
+                    q.Add(p + "ffn_norm.weight", &L.ffn_norm) &&
+                    q.Add(p + "ffn_gate_inp.weight", &L.ffn_gate_inp) &&
+                    q.Add(p + "exp_probs_b.bias", &L.exp_probs_b) &&
+                    q.Add(p + "ffn_gate_exps.weight", &L.ffn_gate_exps) &&
+                    q.Add(p + "ffn_up_exps.weight", &L.ffn_up_exps) &&
+                    q.Add(p + "ffn_down_exps.weight", &L.ffn_down_exps) &&
+                    q.Add(p + "ffn_gate_shexp.weight", &L.ffn_gate_shexp) &&
+                    q.Add(p + "ffn_up_shexp.weight", &L.ffn_up_shexp) &&
+                    q.Add(p + "ffn_down_shexp.weight", &L.ffn_down_shexp);
+    if (!ok)
+      return false;
+    if (L.ffn_gate_shexp.dims.size() != 2 ||
+        L.ffn_gate_shexp.dims[1] != c.d_ff_shexp ||
+        L.ffn_gate_exps.bytes % L.n_expert != 0) {
+      return fail("unexpected expert shapes");
+    }
+  }
+  const std::string h = "hidden_correction.";
+  const bool ok = q.Add("output_norm.weight", &d->output_norm) &&
+                  q.Add("mtp_fusion.enorm.weight", &d->fuse_enorm) &&
+                  q.Add("mtp_fusion.hnorm.weight", &d->fuse_hnorm) &&
+                  q.Add("mtp_fusion.eh_proj.weight", &d->fuse_eh) &&
+                  q.Add(h + "hidden_norm.weight", &d->corr_hnorm) &&
+                  q.Add(h + "embed_norm.weight", &d->corr_enorm) &&
+                  q.Add(h + "gate.weight", &d->corr_gate) &&
+                  q.Add(h + "up.weight", &d->corr_up) &&
+                  q.Add(h + "down.weight", &d->corr_down) &&
+                  q.Add(h + "attn_q_in.weight", &d->ac_q_in) &&
+                  q.Add(h + "attn_q_a_norm.weight", &d->ac_q_a_norm) &&
+                  q.Add(h + "attn_q_b.weight", &d->ac_q_b) &&
+                  q.Add(h + "attn_kv_in.weight", &d->ac_kv_in) &&
+                  q.Add(h + "attn_kv_a_norm.weight", &d->ac_kv_a_norm) &&
+                  q.Add(h + "attn_k_b.weight", &d->ac_k_b) &&
+                  q.Add(h + "attn_v_b.weight", &d->ac_v_b) &&
+                  q.Add(h + "attn_output.weight", &d->ac_o) &&
+                  q.Add(h + "block_gate.weight", &d->ac_block_gate) &&
+                  q.Add(h + "block_gate_bias.weight", &d->ac_gate_bias) &&
+                  q.Add(h + "block_rel_bias.weight", &d->ac_rel_bias) &&
+                  q.Add(h + "block_sink.weight", &d->ac_sink);
+  if (!ok)
+    return false;
+  constexpr int kF32 = 0;
+  if (d->ac_gate_bias.type != kF32 || d->ac_rel_bias.type != kF32 ||
+      d->ac_sink.type != kF32 || d->ac_gate_bias.dims.size() != 2 ||
+      d->ac_gate_bias.dims[1] != c.n_head ||
+      d->ac_rel_bias.dims != d->ac_gate_bias.dims ||
+      d->ac_gate_bias.dims[0] < d->block_size) {
+    return fail("unexpected block attention tensors");
+  }
+  d->ac_slots = static_cast<std::uint32_t>(d->ac_gate_bias.dims[0]);
+
+  std::uint64_t total = 0;
+  if (!UploadQueued(q, r, &owned_, &total, error))
+    return false;
+  d->bytes = total;
+  weight_bytes_ += total;
+  dfly_ = std::move(d);
+  return true;
+}
+
+bool Model::LoadDflash(const std::filesystem::path& path, std::string* error) {
+  const auto fail = [&](const std::string& what) {
+    if (error)
+      *error = "glm53 dflash2: " + what;
+    return false;
+  };
+  auto reader = core::GgufReader::OpenFile(path, error);
+  if (reader == nullptr)
+    return false;
+  const core::GgufReader& r = *reader;
+  if (r.GetMetadataString("general.architecture").value_or("") != "dflash" ||
+      r.FindTensor("selector_hidden.weight") == nullptr) {
+    return fail("not a DFlash2 drafter");
+  }
+  const auto u32 = [&](std::string_view k) {
+    return r.GetMetadataUint32("dflash." + std::string(k)).value_or(0);
+  };
+  const Config& c = config_;
+  auto d = std::make_unique<DflashWeights>();
+  const std::uint32_t n_layers = u32("block_count");
+  const std::uint32_t dm = u32("embedding_length");
+  d->d_ff = u32("feed_forward_length");
+  d->block_size = u32("block_size");
+  d->window = u32("attention.sliding_window");
+  d->rank = u32("selector_rank");
+  d->top_k = u32("selector_top_k");
+  const std::uint32_t group = u32("conv_group_size");
+  d->groups = group > 0 ? dm / group : 0;
+  d->theta = r.GetMetadataFloat32("dflash.rope.freq_base").value_or(1e4F);
+  d->eps = r.GetMetadataFloat32("dflash.attention.layer_norm_rms_epsilon")
+               .value_or(1e-6F);
+  d->mask_token = static_cast<std::int32_t>(
+      r.GetMetadataUint32("tokenizer.ggml.mask_token_id").value_or(0));
+  // dflash.target_layers counts layer inputs: input k is layer k - 1's output.
+  const auto inputs =
+      NumberArray<std::uint32_t>(r, "dflash.target_layers", n_layers, 0);
+  // The kernels' fixed shapes: Qwen3 attention of 32 x 128 query and 8 x 128
+  // key heads, blocks of 8, a top-16 selector of rank 256, two taps.
+  if (n_layers == 0 || dm != c.d_model || d->d_ff == 0 || d->d_ff % 256 != 0 ||
+      u32("attention.head_count") != 32 ||
+      u32("attention.head_count_kv") != 8 ||
+      u32("attention.key_length") != 128 ||
+      u32("attention.value_length") != 128 || d->block_size != 8 ||
+      u32("conv_kernel_size") != 2 || group == 0 || dm % group != 0 ||
+      d->rank != 256 || d->top_k != 16 || d->window == 0 ||
+      r.GetMetadataBool("dflash.attention.causal").value_or(true) ||
+      r.GetMetadataFloat32("dflash.final_logit_softcapping").value_or(0.0F) !=
+          0.0F ||
+      d->mask_token <= 0 ||
+      static_cast<std::uint32_t>(d->mask_token) >= c.n_vocab) {
+    return fail("unsupported hyperparameters");
+  }
+  for (std::uint32_t i = 0; i < n_layers; ++i) {
+    if (inputs[i] == 0 || inputs[i] > c.n_layer ||
+        (i > 0 && inputs[i] <= inputs[i - 1])) {
+      return fail("unsupported target layers");
+    }
+    d->taps.push_back(inputs[i] - 1);
+  }
+  Queue q(r, error);
+  d->layers.resize(n_layers);
+  for (std::uint32_t i = 0; i < n_layers; ++i) {
+    DflashLayer& L = d->layers[i];
+    const std::string p = "blk." + std::to_string(i) + ".";
+    if (!(q.Add(p + "attn_norm.weight", &L.attn_norm) &&
+          q.Add(p + "ffn_norm.weight", &L.ffn_norm) &&
+          q.Add(p + "attn_q_norm.weight", &L.q_norm) &&
+          q.Add(p + "attn_k_norm.weight", &L.k_norm) &&
+          q.Add(p + "attn_conv_base", &L.aconv_base) &&
+          q.Add(p + "ffn_conv_base", &L.fconv_base) &&
+          q.Add(p + "attn_q.weight", &L.wq) &&
+          q.Add(p + "attn_k.weight", &L.wk) &&
+          q.Add(p + "attn_v.weight", &L.wv) &&
+          q.Add(p + "attn_output.weight", &L.wo) &&
+          q.Add(p + "ffn_gate.weight", &L.wg) &&
+          q.Add(p + "ffn_up.weight", &L.wu) &&
+          q.Add(p + "ffn_down.weight", &L.wd) &&
+          q.Add(p + "attn_conv_proj.weight", &L.aconv) &&
+          q.Add(p + "ffn_conv_proj.weight", &L.fconv))) {
+      return false;
+    }
+  }
+  if (!(q.Add("fc.weight", &d->fc) &&
+        q.Add("enc.output_norm.weight", &d->enc_norm) &&
+        q.Add("output_norm.weight", &d->output_norm) &&
+        q.Add("selector_hidden.weight", &d->sel_hidden) &&
+        q.Add("selector_predecessor.weight", &d->sel_pred) &&
+        q.Add("selector_successor.weight", &d->sel_succ))) {
+    return false;
+  }
+  constexpr int kF32 = 0, kQ8_0 = 8, kQ4_K = 12, kQ6_K = 14;
+  const auto codebook = [&](const DeviceTensor& t) {
+    return (t.type == kF32 || t.type == kQ8_0 || t.type == kQ4_K ||
+            t.type == kQ6_K) &&
+           t.dims.size() == 2 && t.dims[0] == d->rank && t.dims[1] >= c.n_vocab;
+  };
+  if (d->fc.dims.size() != 2 || d->fc.dims[0] != dm * n_layers ||
+      d->fc.dims[1] != dm || !codebook(d->sel_pred) || !codebook(d->sel_succ) ||
+      d->layers[0].aconv.dims.size() != 2 ||
+      d->layers[0].aconv.dims[1] != 4ULL * d->groups ||
+      d->layers[0].aconv_base.type != kF32) {
+    return fail("unexpected tensor shapes");
+  }
+  std::uint64_t total = 0;
+  if (!UploadQueued(q, r, &owned_, &total, error))
+    return false;
+  d->bytes = total;
+  weight_bytes_ += total;
+  dflash_ = std::move(d);
+  return true;
 }
 
 bool Model::FitExpertCache(std::uint64_t headroom_bytes) {

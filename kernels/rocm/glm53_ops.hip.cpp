@@ -2609,6 +2609,83 @@ __global__ void __launch_bounds__(256)
     out[c] = acc;
 }
 
+namespace {
+
+// DFly2 attention cells: query q of a block at positions a .. a + n - 1
+// attends the frontier's selection (sel, *sel_n cells) and the block's
+// positions a .. a + q.
+__global__ void DflyCellsKernel(const int32_t* sel, const uint32_t* sel_n,
+                                uint32_t a, int32_t* cells, uint32_t* n_cells,
+                                uint32_t stride) {
+  const uint32_t q = blockIdx.x;
+  const uint32_t count = *sel_n;
+  int32_t* row = cells + static_cast<size_t>(q) * stride;
+  for (uint32_t j = threadIdx.x; j < count; j += blockDim.x)
+    row[j] = sel[j];
+  for (uint32_t t = threadIdx.x; t <= q; t += blockDim.x)
+    row[count + t] = static_cast<int32_t>(a + t);
+  if (threadIdx.x == 0)
+    n_cells[q] = count + q + 1;
+}
+
+// DFly2 attentive correction, block read of slot `slot`, per head: softmax
+// over the block latents 0 .. slot (scores q.k * scale + rel_bias[slot - k])
+// with a sink, scaled by tanh(gate + gate_bias[slot]), added to ctx.
+__global__ void DflyBlockAttnKernel(float* ctx, const float* q,
+                                    const float* blocks, const float* gates,
+                                    const float* gate_bias,
+                                    const float* rel_bias, const float* sink,
+                                    uint32_t dim, uint32_t slot,
+                                    uint32_t bias_stride, float scale) {
+  const uint32_t h = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t n_keys = slot + 1;
+  __shared__ float logits[16];
+  __shared__ float partial[2];
+  __shared__ float weights[16];
+  const float* qh = q + static_cast<size_t>(h) * dim;
+  for (uint32_t t = 0; t < n_keys; ++t) {
+    const float* kt = blocks + static_cast<size_t>(t) * dim;
+    float s = 0.0F;
+    for (uint32_t d = tid; d < dim; d += blockDim.x)
+      s += qh[d] * kt[d];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      s += __shfl_down(s, off, 32);
+    if ((tid & 31) == 0)
+      partial[tid >> 5] = s;
+    __syncthreads();
+    if (tid == 0) {
+      logits[t] = (partial[0] + partial[1]) * scale +
+                  rel_bias[static_cast<size_t>(h) * bias_stride + (slot - t)];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    float mx = sink[h];
+    for (uint32_t t = 0; t < n_keys; ++t)
+      mx = fmaxf(mx, logits[t]);
+    float denom = expf(sink[h] - mx);
+    for (uint32_t t = 0; t < n_keys; ++t)
+      denom += expf(logits[t] - mx);
+    const float g = tanhf(
+        gates[h] + gate_bias[static_cast<size_t>(h) * bias_stride + slot]);
+    const float inv = g / denom;
+    for (uint32_t t = 0; t < n_keys; ++t)
+      weights[t] = expf(logits[t] - mx) * inv;
+  }
+  __syncthreads();
+  float* out = ctx + static_cast<size_t>(h) * dim;
+  for (uint32_t d = tid; d < dim; d += blockDim.x) {
+    float acc = 0.0F;
+    for (uint32_t t = 0; t < n_keys; ++t)
+      acc += weights[t] * blocks[static_cast<size_t>(t) * dim + d];
+    out[d] += acc;
+  }
+}
+
+}  // namespace
+
 extern "C" {
 
 int glm53_ops_init(void) {
@@ -3341,6 +3418,29 @@ int glm53_concat_norm(const float* e, const float* enorm, const float* h,
   if (n == 0)
     return 0;
   ConcatNormKernel<<<n, kBlock, 0, stream>>>(e, enorm, h, hnorm, out, dim, eps);
+  return LaunchStatus();
+}
+
+int glm53_dfly_cells(const int32_t* sel, const uint32_t* sel_n, uint32_t a,
+                     uint32_t n, int32_t* cells, uint32_t* n_cells,
+                     uint32_t stride, hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  DflyCellsKernel<<<n, 256, 0, stream>>>(sel, sel_n, a, cells, n_cells, stride);
+  return LaunchStatus();
+}
+
+int glm53_dfly_block_attn(float* ctx, const float* q, const float* blocks,
+                          const float* gates, const float* gate_bias,
+                          const float* rel_bias, const float* sink,
+                          uint32_t heads, uint32_t dim, uint32_t slot,
+                          uint32_t bias_stride, float scale,
+                          hipStream_t stream) {
+  if (heads == 0 || slot >= 16 || slot >= bias_stride)
+    return 1;
+  DflyBlockAttnKernel<<<heads, 64, 0, stream>>>(ctx, q, blocks, gates,
+                                                gate_bias, rel_bias, sink, dim,
+                                                slot, bias_stride, scale);
   return LaunchStatus();
 }
 

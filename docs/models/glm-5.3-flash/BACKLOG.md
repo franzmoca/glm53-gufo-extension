@@ -74,7 +74,11 @@ One list across areas; the tag names the area.
    generations. E41: Bartowski IQ3_XXS's head predicts Bartowski IQ3_XXS as well as base's predicts
    base (prose 52-57% on both), so only training on prose can help; that drafter
    reports prose acceptance ~0.33 after a refit.
-7. **[spec] Block drafter (DFlash2 / DSpine) with the ds41 policy.** ds41's DSpark
+7. **[spec] Block drafter (DFlash2 / DSpine) with the ds41 policy.** DFlash2
+   done in E59 (opt-in, Bartowski IQ3_XXS +7.4% greedy); E60's block pricing and sampled
+   proposals gained nothing. Still open: score calibration per draft depth
+   and an acceptance model of its own, prose acceptance (roleplay, story:
+   same tokens a cycle as MTP, wider verify passes). ds41's DSpark
    on streamed `UD-IQ2_XXS` gives 1.22x chat, 1.64x code and long documents
    (E141), about what MTP gives Bartowski IQ3_XXS now. Needs a GGUF conversion, taps of
    layers 5, 14, 24, 33, 42, blocks of at most `kVerifyMax`, item 5 and
@@ -89,9 +93,12 @@ bandwidth; E48 fused mHC coefficients, +0.24%; E49 learned acceptance model, gre
 +1.2%; E50 per-drive read stats, tails share 0.566, greedy +2.5%; E51 blk.45
 experts resident and a ranked seed, greedy +4.8%, sampled +2.7%; E52 graph
 capture, nothing host-bound to capture; E53 prefill cache chunking, already
-right; E54 traces). Not done:
+right; E54 traces; E58 DFly2-B6 drafter, 5% slower than MTP; E59 DFlash2
+drafter, Bartowski IQ3_XXS greedy +7.4%, sampled +5.1% over MTP; E60 its block
+pricing and sampled proposals, no gain). Not done:
 device-side logits and draws (ds41 E12/E50/E88/E137), since host
 verification costs ~0.7 ms of a ~15 ms verify row here (E39).
 
-Dropped for now: DFly2-B6 (10B parameters, ~20 GB in BF16, would shrink the
-expert cache).
+Dropped: DFly2-B6 (E58: Q4_K, 5.47 GiB, opt-in `--dfly-model`; prose
+acceptance no better than MTP's, the smaller expert cache costs 5% on base
+and Bartowski IQ3_XXS).

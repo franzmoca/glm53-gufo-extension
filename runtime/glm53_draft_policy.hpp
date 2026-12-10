@@ -9,7 +9,10 @@
 // (argmax drafts: the MTP head's top probability; sampled drafts: q of the
 // drawn token). After each draft step it drafts another token only while
 // that raises the expected tokens per millisecond of the whole cycle, and it
-// verifies the prefix of the drafts with the best expected rate.
+// verifies the prefix of the drafts with the best expected rate. A block
+// drafter (DFlash2) pays one pass for all its drafts: UseBlockDraft makes
+// that a fixed cost of the cycle and the drafts themselves free, so width is
+// priced by the verify pass alone.
 
 #include <algorithm>
 #include <array>
@@ -84,10 +87,11 @@ public:
       p *= a;
       tokens += p;
     }
-    const double now = static_cast<double>(k) * draft_ms_ + verify_ms_[k + 1];
+    const double now =
+        fixed_ms_ + static_cast<double>(k) * draft_ms_ + verify_ms_[k + 1];
     const double next_p = p * accept.back();
     const double later =
-        static_cast<double>(k + 1) * draft_ms_ + verify_ms_[k + 2];
+        fixed_ms_ + static_cast<double>(k + 1) * draft_ms_ + verify_ms_[k + 2];
     return (tokens + next_p) * now > tokens * later;
   }
 
@@ -98,7 +102,7 @@ public:
   /// depends on the reply alone, never on timing.
   [[nodiscard]] bool ShouldDraft(bool sampled, std::uint64_t cycle) const {
     const double a = first_accept_[sampled ? 1 : 0];
-    return (1.0 + a) * verify_ms_[1] >= draft_ms_ + verify_ms_[2] ||
+    return (1.0 + a) * verify_ms_[1] >= fixed_ms_ + draft_ms_ + verify_ms_[2] ||
            cycle % kProbe == 0;
   }
 
@@ -106,7 +110,8 @@ public:
   /// With `allow_zero` unset, at least one.
   [[nodiscard]] std::size_t Width(std::span<const double> accept,
                                   bool allow_zero = false) const {
-    const double sunk = static_cast<double>(accept.size()) * draft_ms_;
+    const double sunk =
+        fixed_ms_ + static_cast<double>(accept.size()) * draft_ms_;
     double p = 1.0;
     double tokens = 1.0;
     std::size_t best = 0;
@@ -136,7 +141,21 @@ public:
           verify_ms_[r - 1] + (verify_ms_[r - 1] - verify_ms_[r - 2]);
   }
 
+  /// Prices drafting as one pass of `block_ms` per cycle, whatever its
+  /// number of drafts.
+  void UseBlockDraft(double block_ms) {
+    block_ = true;
+    fixed_ms_ = block_ms;
+    draft_ms_ = 0.0;
+  }
+  [[nodiscard]] bool block() const noexcept { return block_; }
+
+  /// One draft step's wall time, or a whole block pass's.
   void ObserveDraftStep(double ms) {
+    if (block_) {
+      fixed_ms_ += kCostRate * (ms - fixed_ms_);
+      return;
+    }
     draft_ms_ += kCostRate * (ms - draft_ms_);
   }
 
@@ -193,6 +212,8 @@ private:
   }
 
   double draft_ms_ = 5.4;
+  double fixed_ms_ = 0.0;  // per cycle (a block drafter's pass)
+  bool block_ = false;
   std::array<double, kMaxRows + 1> verify_ms_{};
   std::array<std::array<Bin, kBins>, 2> bins_{};
   std::array<double, 2> first_accept_{0.6, 0.6};

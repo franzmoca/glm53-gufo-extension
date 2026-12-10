@@ -1923,3 +1923,125 @@ same integers: scratch 0 in all 24 instantiations. `UD-Q3_K_XL` streamed,
 22.86 / 23.19 -> 22.75 / 23.43 tok/s, replies and draft acceptance (179 of
 213) identical. Kept: same results, no scratch; the kernel is a small share
 of a token.
+
+## E58 — DFly2-B6 block drafter against MTP: 5% slower on base and Bartowski IQ3_XXS
+
+`--dfly-model` drafts with AngelSlim's GLM-5.3-Flash-DFly2-B6 (`jucee`'s
+Q4_K GGUF, architecture `dfly2`, 5.47 GiB) instead of `blk.45`, after
+Jucee ds4's `glm_dfly_*` (Metal) and the Hy4 extension's port: three mHC
+MLA/MoE layers (128 experts, top 3) over the anchor and five mask slots,
+keys from the trunk's indexer selection at layers 35, 39 and 43 plus the
+block, slot-0 fusion with the trunk's hidden state, the SwiGLU and attentive
+hidden corrections, the trunk's output head per slot, stop below cumulative
+probability 0.55 (`GLM53_DFLY_MIN_P`). `blk.45` is not loaded. Drafts are
+argmax; sampled requests verify by an exact draw. New code:
+`runtime/glm53_dfly.cpp`, `glm53_dfly_cells`, `glm53_dfly_block_attn`.
+
+Served mixed corpus (nine cases, 256 tokens), streamed with tails, a fresh
+server per arm, ABBA, same build, E39 policy defaults for both arms:
+
+| | DFly2 | MTP |
+| --- | ---: | ---: |
+| Base `UD-Q3_K_XL`, greedy | 20.19 / 20.14 tok/s | 21.35 / 21.31 tok/s |
+| Base accepted | 1,227 / 1,672 (73.4%) | 1,210 / 1,589 (76.1%) |
+| Base read/token, route hits | 152 MiB, 96.2% | 129 MiB, 96.9% |
+| Bartowski IQ3_XXS, greedy | 23.28 / 23.31 tok/s | 24.65 / 24.71 tok/s |
+| Bartowski IQ3_XXS, sampled | 22.01 / 21.99 tok/s | 23.19 / 23.17 tok/s |
+| Bartowski IQ3_XXS accepted, greedy / sampled | 75.4% / 71.9% | 78.3% / 74.5% |
+| Bartowski IQ3_XXS story+roleplay accepted, greedy | 166 / 296 (56.1%) | 167 / 288 (58.0%) |
+| Bartowski IQ3_XXS read/token, route hits | 74 MiB, 97.9% | 42 MiB, 98.9% |
+
+Greedy replies identical in every arm on both models; DFly2's sampled
+replies identical to AR's (Bartowski IQ3_XXS, nine of nine, AR 14.79 tok/s). Base -5.4%
+greedy; Bartowski IQ3_XXS -5.6% greedy, -5.1% sampled. DFly2 wins only JSON on Bartowski IQ3_XXS
+(31.4 vs 29.5 greedy, 32.3 vs 28.5 sampled).
+
+Drafting is cheap (base, `GLM53_POLICY_TRACE`: 7.3 ms for one slot, +3.1 ms
+a slot, against 92-183 ms verify passes). The loss is the resident drafter:
+5.9 GB out of the expert cache more than the absent `blk.45` gives back,
+which raises the trunk's reads per token (+18% base, +76% Bartowski IQ3_XXS) and does not
+buy prose acceptance: DFly2 accepts no more than the built-in head on either
+model. Opt-in, default unchanged.
+
+## E59 — DFlash2 block drafter: +7.4% greedy, +5.1% sampled on Bartowski IQ3_XXS
+
+Gufo's `--dflash-model` (backend `dflash2`) drafts with incoai's
+GLM-5.3-Flash-DFlash2 (Anbeeld's GGUFs, architecture `dflash`: Q8_0 1.24 GB,
+Q4_K_M 0.69 GB resident) instead of `blk.45`. Five Qwen3-shaped layers over
+`[anchor, mask x 7]`, non-causal attention over a 2048-position context and
+the block, each sublayer wrapped in a two-tap grouped dynamic convolution; the
+target's head gives rows 1..7 their top 16 and the candidate selector walks
+one path through them. Context rows are `rms_norm(fc . f)` of the features
+`f`: the stream mean after trunk blocks 5, 14, 24, 33 and 42 (SGLang's
+GLM-5.3 DFlash capture, `hc_contract`). Taps run in both trunk loops; prefill
+and decode rows enter the context after the pass, verify rows after `Keep`
+(only the kept ones: a rejected row's ring slot still holds a position in the
+window). Port of Gufo's Inkling 2 Mini DFlash2 drafter: its attention, top-k
+and selector kernels unchanged (same attention shape), the GEMVs the
+Decoder's own (`runtime/glm53_dflash.cpp`, `kernels/rocm/glm53_dflash.*`).
+Greedy selector paths only; sampled requests verify them by an exact draw.
+After a restore the context starts at the restored position.
+
+Served mixed corpus (nine cases, 256 tokens), streamed Bartowski IQ3_XXS with
+tails, a fresh server per arm, same build. Two ABBA runs, DFlash2 Q8_0
+against MTP (E39 defaults), then Q4_K_M against Q8_0:
+
+| | DFlash2 Q4_K_M | DFlash2 Q8_0 | MTP |
+| --- | ---: | ---: | ---: |
+| Greedy | 26.52 / 26.53 tok/s | 25.81 / 25.89, 25.92 / 25.83 | 24.68 / 24.74 |
+| Sampled | 24.32 / 24.26 tok/s | 23.76 / 23.63, 23.61 / 23.63 | 23.14 / 23.09 |
+| Accepted, greedy | 1,237 / 1,708 | 1,236 / 1,708 | 1,146 / 1,463 |
+| Read/token, route hits | 48.6 MiB, 98.6% | 50.7 MiB, 98.5% | 42.4 MiB, 98.9% |
+
+Greedy replies identical in every arm; DFlash2's sampled replies identical to
+AR's (E58's AR arm, nine of nine). Against MTP, Q8_0: greedy +4.6%, sampled
++2.5%; Q4_K_M: +7.4%, +5.1% (Q4_K_M against Q8_0 +2.5% and +2.8% in its own
+ABBA, acceptance unchanged). Per case (Q8_0 against MTP, greedy): JSON 40.2 vs
+29.1, code edit 33.2 vs 28.3, code write 28.5 vs 25.5, math 31.9 vs 29.4,
+explain 26.2 vs 24.5; slower on roleplay 18.7 vs 20.4, translate 21.4 vs
+23.4, story 18.3 vs 18.7, summarize 26.2 vs 26.8: prose acceptance is MTP's
+(story and roleplay greedy 175 / 323 against 167 / 288), and its wider
+verify passes cost more. Base `UD-Q3_K_XL`, greedy, Q8_0, one run: 22.66
+tok/s against E58's 21.33 for MTP, replies identical.
+
+Unlike DFly2 (E58), the drafter is small: 0.69-1.24 GB out of the expert
+cache instead of 5.9 GB. Opt-in, default unchanged; the GGUF is CC BY-NC-ND
+4.0 (research and evaluation).
+
+## E60 — DFlash2 block pricing and sampled proposals: no gain
+
+Two changes to E59's DFlash2 drafting, both opt-in after this:
+
+- `GLM53_DFLASH_BLOCK_POLICY=1`: the draft policy charges a block pass once
+  per cycle and its drafts nothing, so width is priced by the verify pass
+  alone. A trace on Bartowski IQ3_XXS with the Q4_K_M drafter put the pass at 7.0 ms
+  (median) for any number of drafts, against 69-187 ms for a 1-8 row verify.
+- `GLM53_DFLASH_SAMPLED=1`: sampled requests draw each draft with their own
+  sampler from the selector's 16 candidate scores after the previous choice,
+  verified by p/q acceptance as MTP's sampled drafts (E39). The selector's
+  walk moved from the GPU to the host for this: a lattice kernel writes the
+  16 x 16 scores of each position, the host walks them. Greedy drafts are the
+  walk's first largest score, as before.
+
+Bartowski IQ3_XXS, Q4_K_M drafter, served mixed corpus, one build, ABBA (both
+changes on against both off, which is E59):
+
+| | Both on | Both off (E59) |
+| --- | ---: | ---: |
+| Greedy | 26.51 / 26.57 tok/s | 26.49 / 26.52 |
+| Sampled | 24.58 / 23.85 tok/s | 24.29 / 24.27 |
+| Accepted, greedy | 1,248 / 1,773 | 1,237 / 1,708 |
+| Accepted, sampled | 1,179 / 1,723 | 1,224 / 1,727 |
+
+Greedy replies identical in every arm. Greedy +0.2%, noise: the block
+pricing verifies more drafts (1,773 against 1,708) for 11 more accepted;
+per case it gains on code and explain and loses on JSON and math. Sampled
+inconclusive: means 24.22 against 24.28, and the two "on" arms differ by 3% on
+every case with identical replies and acceptance (the "off" arms by 0.02
+tok/s), unexplained; replies differ from E59's, so the aggregates are over
+different texts. Sampled proposals accept less (68.4% against 70.9%):
+presumably the selector's scores are not calibrated probabilities, and a draw
+from them proposes worse than its first choice verified by an exact draw.
+Next for both: acceptance against score per draft depth, which would
+calibrate the scores and fit DFlash2 an acceptance model (E49's was fitted
+on MTP drafts, so it is off for DFlash2).

@@ -31,6 +31,14 @@ const float* F32(const DeviceTensor& t) {
   return static_cast<const float*>(t.ptr);
 }
 
+// A layer's routed experts and experts per token (the drafter's differ).
+std::uint32_t NExpert(const LayerWeights& L, const Config& c) {
+  return L.n_expert != 0 ? L.n_expert : c.n_expert;
+}
+std::uint32_t NUsed(const LayerWeights& L, const Config& c) {
+  return L.n_expert_used != 0 ? L.n_expert_used : c.n_expert_used;
+}
+
 }  // namespace
 
 DecoderScratch::~DecoderScratch() {
@@ -302,6 +310,10 @@ std::unique_ptr<Decoder> Decoder::Create(
   d->max_context_ = max_context;
   d->max_chunk_ = std::max<std::uint32_t>(max_chunk, 1);
   d->mtp_enabled_ = enable_mtp && model.has_mtp();
+  d->dfly_ = enable_mtp ? model.dfly() : nullptr;
+  d->dflash_ = enable_mtp ? model.dflash() : nullptr;
+  d->spec_enabled_ =
+      d->mtp_enabled_ || d->dfly_ != nullptr || d->dflash_ != nullptr;
   if (const char* env = std::getenv("GLM53_DRAFT_MIN_P")) {
     d->draft_min_p_ = std::strtof(env, nullptr);
   }
@@ -336,7 +348,7 @@ std::unique_ptr<Decoder> Decoder::Create(
     d->scratch_ = std::move(shared_scratch);
   } else {
     d->scratch_ = DecoderScratch::Create(model, max_context, d->max_chunk_,
-                                         error, d->mtp_enabled_, slice);
+                                         error, d->spec_enabled_, slice);
     if (!d->scratch_)
       return nullptr;
   }
@@ -380,6 +392,8 @@ std::unique_ptr<Decoder> Decoder::Create(
     d->idx_gates_.push_back(
         reinterpret_cast<std::uint16_t*>(d->Alloc((max_context * ih + 1) / 2)));
     d->idx_pooled_.push_back(d->Alloc(max_pools * ih));
+  }
+  if (d->spec_enabled_) {
     d->pending_h_ = d->Alloc(dm);
     d->argmax_scratch_ = d->Alloc(512);
     d->argmax_idx_ = reinterpret_cast<std::int32_t*>(d->Alloc(1));
@@ -470,6 +484,16 @@ std::unique_ptr<Decoder> Decoder::Create(
   d->expert_plan_ = s.expert_plan;
   d->ones_ = s.ones;
   d->embed_host_.resize(T * dm);
+  if (d->dfly_ != nullptr && !d->AllocDfly()) {
+    if (error)
+      *error = "glm53: DFly2 drafter allocation failed";
+    return nullptr;
+  }
+  if (d->dflash_ != nullptr && !d->AllocDflash()) {
+    if (error)
+      *error = "glm53: DFlash2 drafter allocation failed";
+    return nullptr;
+  }
   if (d->failed_) {
     if (error)
       *error = "glm53: decoder allocation failed";
@@ -741,8 +765,9 @@ bool Decoder::Grouped(const DeviceTensor& w, const float* x, float* y, int M,
 // y [tokens][used][M]: x row t through the experts ids[t][0 .. used).
 bool Decoder::Routed(const DeviceTensor& w, const float* x,
                      const std::int32_t* ids, float* y, int M, int K,
-                     int tokens, int used) {
-  const int experts = static_cast<int>(model_.config().n_expert);
+                     int tokens, int used, int n_expert) {
+  const int experts =
+      n_expert > 0 ? n_expert : static_cast<int>(model_.config().n_expert);
   const int status =
       n_ <= kVerifyMax ? glm53_mmq_moe_vec_typed(w.type, w.ptr, x, ids, y, M, K,
                                                  tokens, experts, used, stream_)
@@ -1020,34 +1045,48 @@ bool Decoder::Mla(const LayerWeights& L, std::uint32_t slot, int il) {
                   : Grouped(L.attn_k_b, qa_, qabs_, static_cast<int>(lat),
                             static_cast<int>(hd), static_cast<int>(c.n_head)));
   Emit("q_absorbed", il, qabs_, static_cast<std::size_t>(c.n_head) * lat);
-  ok = ok && Indexer(L, slot, il);
+  // The drafter's layers attend cells it chose (ext_cells_) and run no
+  // indexer; trunk layers the drafter reads record their selection.
+  const std::int32_t* cells = cells_;
+  const std::uint32_t* n_cells = n_cells_;
+  std::uint32_t max_cells = max_cells_;
+  if (ext_cells_ != nullptr) {
+    cells = ext_cells_;
+    n_cells = ext_n_cells_;
+    max_cells = ext_max_cells_;
+  } else {
+    ok = ok && Indexer(L, slot, il);
+    if (ok)
+      TapSelection(il);
+  }
   const float scale = 1.0F / std::sqrt(static_cast<float>(hd));
   const bool v_b_out_half =
       prefill_half && !tap_ && DenseF16(L.attn_v_b.type, hd, lat) &&
       DenseF16(L.attn_output.type, c.d_model, c.n_head * hd);
   const bool dense_causal =
-      n_ > kVerifyMax &&
+      n_ > kVerifyMax && ext_cells_ == nullptr &&
       ((pos_ + n_) / c.indexer_kpool <= (c.indexer_top_k / c.indexer_kpool));
-  ok = ok &&
-       (c.n_head == 64
-            ? (dense_causal ? glm53_mla_attn_wmma_causal(
-                                  qabs_, cache_f16, n_cells_, scale, lat_,
-                                  c.n_head, n_, stream_) == 0
-               : n_ > kVerifyMax
-                   ? glm53_mla_attn_wmma(qabs_, cache_f16, cells_, n_cells_,
-                                         max_cells_, scale, lat_, c.n_head, n_,
-                                         stream_) == 0
-                   : glm53_mla_attn_wmma_splitk(
-                         qabs_, cache_f16, cells_, n_cells_, max_cells_, scale,
-                         lat_, scores_, c.n_head, n_, 10, stream_) == 0)
-            : glm53_mla_attn(qabs_, cache, cells_, n_cells_, max_cells_, scale,
-                             scores_, lat_, c.n_head, n_, stream_) == 0) &&
-       (v_b_out_half
-            ? glm53_dense_f16(L.attn_v_b.type, L.attn_v_b.ptr, lat_, vout_, hd,
-                              n_, lat, c.n_head, GLM53_DENSE_OUT_HALF,
-                              stream_) == 0
-            : Grouped(L.attn_v_b, lat_, vout_, static_cast<int>(hd),
-                      static_cast<int>(lat), static_cast<int>(c.n_head)));
+  ok =
+      ok &&
+      (c.n_head == 64
+           ? (dense_causal
+                  ? glm53_mla_attn_wmma_causal(qabs_, cache_f16, n_cells, scale,
+                                               lat_, c.n_head, n_, stream_) == 0
+              : n_ > kVerifyMax
+                  ? glm53_mla_attn_wmma(qabs_, cache_f16, cells, n_cells,
+                                        max_cells, scale, lat_, c.n_head, n_,
+                                        stream_) == 0
+                  : glm53_mla_attn_wmma_splitk(qabs_, cache_f16, cells, n_cells,
+                                               max_cells, scale, lat_, scores_,
+                                               c.n_head, n_, 10, stream_) == 0)
+           : glm53_mla_attn(qabs_, cache, cells, n_cells, max_cells, scale,
+                            scores_, lat_, c.n_head, n_, stream_) == 0) &&
+      (v_b_out_half
+           ? glm53_dense_f16(L.attn_v_b.type, L.attn_v_b.ptr, lat_, vout_, hd,
+                             n_, lat, c.n_head, GLM53_DENSE_OUT_HALF,
+                             stream_) == 0
+           : Grouped(L.attn_v_b, lat_, vout_, static_cast<int>(hd),
+                     static_cast<int>(lat), static_cast<int>(c.n_head)));
   Emit("kqv_out", il, vout_, static_cast<std::size_t>(c.n_head) * hd);
   ok = ok && (v_b_out_half
                   ? glm53_dense_f16(L.attn_output.type, L.attn_output.ptr,
@@ -1069,11 +1108,11 @@ bool Decoder::ExpertGemv(const LayerWeights& L, const void* const* tables,
                          bool wait_down) {
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
-  const std::uint32_t k = c.n_expert_used;
+  const std::uint32_t k = NUsed(L, c);
   const std::uint32_t slots = n_ * k;
-  const std::uint64_t gate_bytes = L.ffn_gate_exps.bytes / c.n_expert;
-  const std::uint64_t up_bytes = L.ffn_up_exps.bytes / c.n_expert;
-  const std::uint64_t down_bytes = L.ffn_down_exps.bytes / c.n_expert;
+  const std::uint64_t gate_bytes = L.ffn_gate_exps.bytes / NExpert(L, c);
+  const std::uint64_t up_bytes = L.ffn_up_exps.bytes / NExpert(L, c);
+  const std::uint64_t down_bytes = L.ffn_down_exps.bytes / NExpert(L, c);
   const bool fused_pair = L.ffn_gate_exps.type == L.ffn_up_exps.type;
   const bool down_gemv =
       GemvExpertType(L.ffn_down_exps.type) && c.d_ff_exp % 256 == 0;
@@ -1113,7 +1152,7 @@ bool Decoder::ExpertGemv(const LayerWeights& L, const void* const* tables,
                                 e.down_table, zero_dropped, stream_) == 0;
     }
     return Routed(L.ffn_down_exps, act_, ids, y_, idm, fe,
-                  static_cast<int>(slots), 1);
+                  static_cast<int>(slots), 1, static_cast<int>(NExpert(L, c)));
   }
   if (glm53_expert_plan(ids, slots, expert_plan_, stream_) != 0)
     return false;
@@ -1150,7 +1189,7 @@ bool Decoder::ExpertGemv(const LayerWeights& L, const void* const* tables,
                e.down_table, nullptr, zero_dropped, stream_) == 0;
   }
   return Routed(L.ffn_down_exps, act_, ids, y_, idm, fe,
-                static_cast<int>(slots), 1);
+                static_cast<int>(slots), 1, static_cast<int>(NExpert(L, c)));
 }
 
 // Batches of at least this many tokens send wide (prompt-scale)
@@ -1265,7 +1304,8 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
     Emit("ffn_out", il, out_, dm);
     return ok;
   }
-  const std::uint32_t k = c.n_expert_used;
+  const std::uint32_t k = NUsed(L, c);
+  const int experts = static_cast<int>(NExpert(L, c));
   const int fe = static_cast<int>(c.d_ff_exp);
   const int idm = static_cast<int>(dm);
   const int n = static_cast<int>(n_);
@@ -1297,8 +1337,9 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
   if (part != FfnPart::kExperts) {
     ok = ok && Matvec(L.ffn_gate_inp, xn_, router_) &&
          glm53_moe_route(router_, F32(L.exp_probs_b), ids_, weights_,
-                         c.n_expert, k, c.expert_weights_norm ? 1 : 0,
-                         c.expert_weights_scale, n_, stream_) == 0;
+                         static_cast<std::uint32_t>(experts), k,
+                         c.expert_weights_norm ? 1 : 0, c.expert_weights_scale,
+                         n_, stream_) == 0;
     if (side_sh)
       ok = ok && launch_sh();
     if (part == FfnPart::kRoute) {
@@ -1365,12 +1406,12 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
   } else {
     // MMQ reads resident experts only.
     ok = ok && tables == nullptr && (n_ <= kVerifyMax || BoundRoutedGrid()) &&
-         Routed(L.ffn_gate_exps, xn_, ids_, gate_, fe, idm, n, ik) &&
-         Routed(L.ffn_up_exps, xn_, ids_, up_, fe, idm, n, ik) &&
+         Routed(L.ffn_gate_exps, xn_, ids_, gate_, fe, idm, n, ik, experts) &&
+         Routed(L.ffn_up_exps, xn_, ids_, up_, fe, idm, n, ik, experts) &&
          glm53_swiglu(gate_, up_, act_, k * fe * n_, L.clamp_exp, stream_) ==
              0 &&
          // Each (token, slot) row is its own input with one expert.
-         Routed(L.ffn_down_exps, act_, ids_, y_, idm, fe, n * ik, 1);
+         Routed(L.ffn_down_exps, act_, ids_, y_, idm, fe, n * ik, 1, experts);
   }
   if (tap_) {
     ok = ok && glm53_moe_combine(y_, combine_w, nullptr, out_, k, dm, n_,
@@ -1482,6 +1523,7 @@ bool Decoder::RunTrunkDeviceX(std::uint32_t n, bool save_snaps) {
                                       stream_) == 0);
     flat_ready = fuse_next;
     Emit("l_out", li, h_, kHc * dm);
+    ok = ok && DflashTap(il, n_);
   }
   save_snaps_ = false;
   ok = ok && glm53_hc_mean(h_, mean_, dm, n_, stream_) == 0;
@@ -1633,6 +1675,10 @@ bool Decoder::RunTrunkSliced(std::uint32_t n) {
                                              dm, n_, c.rms_eps, stream_) == 0
                         : glm53_hc_post(out_, h_, post_, comb_, h_, dm, n_,
                                         stream_) == 0);
+    }
+    if (ok && dflash_ != nullptr && dflash_tap_of_[il] >= 0) {
+      whole();
+      ok = DflashTap(il, n);
     }
     flat_ready = fuse_next;
   }
@@ -1789,6 +1835,15 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
     if (ok && decode_graph_exec_ != nullptr) {
       ok = hipGraphLaunch(decode_graph_exec_, stream_) == hipSuccess;
       logit_rows_ = 1;
+      // The replayed graph copies the selections; its host side did not run.
+      if (dfly_ != nullptr) {
+        dfly_tap_pos0_ = pos_;
+        dfly_tap_rows_ = 1;
+      }
+      if (dflash_ != nullptr) {
+        dflash_feat_pos0_ = pos_;
+        dflash_feat_rows_ = 1;
+      }
     } else if (ok && !graph_warmed_) {
       // Warmup token: ensures MMQ pool buffers are allocated before capture.
       use_d_pos_ = true;
@@ -1879,10 +1934,13 @@ bool Decoder::Forward(const std::int32_t* tokens, std::uint32_t n) {
       }
       ok = ok && mtp(tokens, pos_ - 1, n);
     }
-    ok = ok && hipMemcpyAsync(
-                   pending_h_, xn_ + static_cast<std::size_t>(n - 1) * dm,
-                   row_bytes, hipMemcpyDeviceToDevice, stream_) == hipSuccess;
   }
+  if (ok && spec_enabled_) {
+    ok = hipMemcpyAsync(pending_h_, xn_ + static_cast<std::size_t>(n - 1) * dm,
+                        static_cast<std::size_t>(dm) * sizeof(float),
+                        hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+  }
+  ok = ok && DflashInject(pos_, n);
   ok = ok && !failed_ && hipStreamSynchronize(stream_) == hipSuccess;
   if (ok) {
     mtp_drafted_step0_ = false;
@@ -2039,7 +2097,7 @@ bool Decoder::VerifyTokens(const std::int32_t* tokens, std::size_t count,
   const std::uint32_t dm = c.d_model;
   const auto n = static_cast<std::uint32_t>(count);
   bool ok = RunTrunk(tokens, n, /*save_snaps=*/true);
-  if (ok && mtp_enabled_) {
+  if (ok && spec_enabled_) {
     ok = hipMemcpyAsync(scratch_->verify_h, xn_,
                         static_cast<std::size_t>(n) * dm * sizeof(float),
                         hipMemcpyDeviceToDevice, stream_) == hipSuccess;
@@ -2133,6 +2191,17 @@ bool Decoder::Keep(std::uint32_t kept, std::string* error) {
       }
     }
   }
+  if (spec_enabled_ && !mtp_enabled_) {
+    if (hipMemcpyAsync(
+            pending_h_,
+            scratch_->verify_h + static_cast<std::size_t>(kept - 1) * dm,
+            static_cast<std::size_t>(dm) * sizeof(float),
+            hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+      if (error)
+        *error = "glm53: frontier copy after Keep failed";
+      return false;
+    }
+  }
   if (mtp_enabled_) {
     const std::size_t row_bytes = static_cast<std::size_t>(dm) * sizeof(float);
     const bool skip_step0 = mtp_drafted_step0_ &&
@@ -2165,6 +2234,13 @@ bool Decoder::Keep(std::uint32_t kept, std::string* error) {
         *error = "glm53: MTP sync after Keep failed";
       return false;
     }
+  }
+  // The kept rows' features enter the drafter's context (the rejected rows'
+  // ring slots still hold positions inside the window).
+  if (!DflashInject(pos_, kept)) {
+    if (error)
+      *error = "glm53: DFlash2 context after Keep failed";
+    return false;
   }
   if (hipStreamSynchronize(stream_) != hipSuccess) {
     if (error)
@@ -2208,6 +2284,9 @@ bool Decoder::Reset(std::string* error) {
   pos_ = 0;
   failed_ = false;
   mtp_drafted_step0_ = false;
+  dfly_tap_rows_ = 0;
+  dflash_feat_rows_ = 0;
+  dflash_first_ = dflash_valid_ = 0;
   history_.clear();
   last_logits_.clear();
   return true;
@@ -2218,6 +2297,9 @@ std::int32_t* Decoder::BeginRestore(std::uint32_t n) {
   pos_ = n;
   failed_ = false;
   mtp_drafted_step0_ = false;
+  dfly_tap_rows_ = 0;
+  dflash_feat_rows_ = 0;
+  dflash_first_ = dflash_valid_ = 0;
   return history_.data();
 }
 

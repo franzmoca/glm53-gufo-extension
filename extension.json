@@ -26,7 +26,8 @@
         "GLM 5.3 Flash"
       ],
       "speculative": [
-        "mtp"
+        "mtp",
+        "dflash2"
       ],
       "target": "gufo_glm53flash_text",
       "entry": "glm53flash_provider_register"
@@ -43,6 +44,19 @@
         "glm53"
       ],
       "help": "Most tokens embedded MTP (blk.45) drafts per step, 1 to 7 (default 2)"
+    },
+    {
+      "name": "--dfly-model",
+      "type": "path",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "glm53"
+      ],
+      "help": "DFly2 drafter GGUF (architecture dfly2) to draft with instead of blk.45"
     },
     {
       "name": "--stream-experts",
