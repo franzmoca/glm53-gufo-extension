@@ -2098,3 +2098,38 @@ zero acceptance loss from the 2-bit WMMA screening head). Against MTP:
 greedy +7.1%, sampled +7.9% (faster than MTP on 8/9 sampled cases,
 including story 19.5 vs 19.4 and roleplay 19.0 vs 18.3). Kept as default
 for DFlash2.
+
+## E62 — Wider host prefetch stage (256 rows) and multi-slice incremental prefill prefetch: +1.46% prefill
+
+E56's host-staged wide prefetch still hit two prefill cliffs in a `rocprofv3`
+trace of a 13,958-token real-text prompt on streamed Bartowski `IQ3_XXS` (DFlash2
+Q4_K_M, `GUFO_EXPERT_PREPARE_LOG=1`, two passes of 8,192 + 5,763 tokens):
+
+- `host_stage` shared `prefetch_stage_rows = 96` (48 experts per parity half),
+  so layers with >48 misses (`L8` 145, `L30` 81, `L33` 79, `L38` 66, `L40` 59)
+  finished all 288 prefetch tasks early and stalled on demand reads for the
+  remainder (up to 74.3 ms eager wait on `L8`).
+- `RunTrunkSliced` called `PredictRoutes` only on `off == 0`, leaving experts
+  first routed in slices 1..2 as unpredicted demand reads at `PrepareExperts`.
+
+Gufo fork `04b92d0af`: when host staging is enabled (`prefetch_stage_rows >=
+64`), `host_stage` now allocates up to 256 rows (128/half) while `stage[1]`
+(decode-only device prefetch) shrinks to 32 rows (16/half, limiting net cache
+grant delta to ~1 GB), and `SubmitPrefetch` merges same-window wide
+predictions into the active/pending `PrefetchJob` instead of orphaning it
+(copying `ReadTask` by value in `Work()` so `tasks` can grow safely).
+`Decoder::RunTrunkSliced` calls `PredictRoutes(li, off)` on every slice before
+the last (`off + slice_ < n`), using a 4-event ring (`pred_slice_events_`)
+into per-slice offsets of `pred_pinned_`.
+
+Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release `result/bin/gufo`,
+13,958-token real-text prompt then 128 greedy tokens (`--think off`), fresh
+process per arm, ABBA:
+
+| | Baseline (E61, `6c936f1`) | E62 (`04b92d0`) | Delta |
+| --- | ---: | ---: | ---: |
+| Prefill (13,958 tok) | 490.22 / 486.15 (488.18 tok/s) | 496.08 / 494.55 (495.31 tok/s) | **+1.46%** |
+| Decode (128 tok, DFlash2) | 21.99 / 22.32 (22.15 tok/s) | 21.88 / 22.22 (22.05 tok/s) | -0.46% (noise) |
+
+Greedy replies and speculation (`74/99`, 53 cycles) identical across all 4 arms;
+9/9 `glm53flash.*` tests green. Kept.

@@ -291,7 +291,7 @@ private:
   enum class FfnPart { kAll, kRoute, kExperts };
   bool Ffn(const LayerWeights& L, int il, FfnPart part = FfnPart::kAll);
   bool PrepareExperts(int il);
-  void PredictRoutes(int il);
+  void PredictRoutes(int il, std::uint32_t off);
   bool ExpertGemv(const LayerWeights& L, const void* const* tables,
                   const std::int32_t* ids, int zero_dropped,
                   bool wait_down = false);
@@ -405,6 +405,8 @@ private:
   float* pred_w_ = nullptr;           // device [max_chunk][k]
   std::int32_t* pred_pinned_ = nullptr;  // pinned [moe layers][max_chunk][k]
   std::vector<hipEvent_t> pred_events_;  // per store layer
+  static constexpr std::size_t kPredSliceSlots = 4;
+  std::array<hipEvent_t, kPredSliceSlots> pred_slice_events_{};
   WriteHook write_hook_ = nullptr;
   void* write_hook_data_ = nullptr;
 

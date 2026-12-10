@@ -247,6 +247,9 @@ Decoder::~Decoder() {
   }
   for (hipEvent_t event : pred_events_)
     (void)hipEventDestroy(event);
+  for (hipEvent_t event : pred_slice_events_)
+    if (event != nullptr)
+      (void)hipEventDestroy(event);
   if (decode_graph_exec_ != nullptr)
     (void)hipGraphExecDestroy(decode_graph_exec_);
   for (void* p : owned_)
@@ -340,6 +343,10 @@ std::unique_ptr<Decoder> Decoder::Create(
       ok = hipEventCreateWithFlags(&event, hipEventDisableTiming) == hipSuccess;
       if (ok)
         d->pred_events_.push_back(event);
+    }
+    for (std::size_t s = 0; ok && s < kPredSliceSlots; ++s) {
+      ok = hipEventCreateWithFlags(&d->pred_slice_events_[s],
+                                   hipEventDisableTiming) == hipSuccess;
     }
     d->predict_ = ok;  // without its buffers the cache only reads on demand
   }
@@ -1537,15 +1544,18 @@ bool Decoder::RunTrunkDeviceX(std::uint32_t n, bool save_snaps) {
 // Records the current slice's routes of block il as the prediction of the
 // pass's Prepare for it: a sliced pass knows its first slice's true routes
 // while the later slices' attention runs.
-void Decoder::PredictRoutes(int il) {
+void Decoder::PredictRoutes(int il, std::uint32_t off) {
   const int el = model_.expert_layer(il);
   if (el < 0)
     return;
   const Config& c = model_.config();
   const std::size_t rows = static_cast<std::size_t>(n_) * c.n_expert_used;
-  std::int32_t* host = pred_pinned_ + static_cast<std::size_t>(el) *
-                                          max_chunk_ * c.n_expert_used;
-  const auto event = pred_events_[static_cast<std::size_t>(el)];
+  std::int32_t* host =
+      pred_pinned_ +
+      (static_cast<std::size_t>(el) * max_chunk_ + off) * c.n_expert_used;
+  const std::size_t slot =
+      slice_ ? (static_cast<std::size_t>(off / slice_) % kPredSliceSlots) : 0;
+  const auto event = pred_slice_events_[slot];
   if (hipMemcpyAsync(host, ids_, rows * sizeof(std::int32_t),
                      hipMemcpyDeviceToHost, stream_) != hipSuccess ||
       hipEventRecord(event, stream_) != hipSuccess) {
@@ -1650,12 +1660,12 @@ bool Decoder::RunTrunkSliced(std::uint32_t n) {
            HcPre(L.hc_ffn_fn, L.hc_ffn_scale, L.hc_ffn_base, L.ffn_norm, li,
                  "hc_ffn_pre", "ffn_norm", true, ffn_need_xn) &&
            (L.is_dense_ffn || Ffn(L, li, FfnPart::kRoute));
-      // The first slice's routes predict the pass's reads of the block
-      // (instead of routing it on the previous block's FFN input): prefill
-      // of 8,458 tokens 363.5 -> 373.2 tok/s, E20.
-      if (ok && off == 0 && !L.is_dense_ffn && predict_ &&
+      // Predict the pass's reads incrementally from every slice before the
+      // last: slice 0 starts the prefetch job and subsequent slices append
+      // newly seen misses while later slices' attention runs (E20, E62).
+      if (ok && off + slice_ < n && !L.is_dense_ffn && predict_ &&
           n >= kPrefillPredictTokens)
-        PredictRoutes(li);
+        PredictRoutes(li, off);
     }
     whole();
     ok = ok && (L.is_dense_ffn || PrepareExperts(li));
