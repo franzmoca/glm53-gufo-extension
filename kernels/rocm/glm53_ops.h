@@ -36,6 +36,22 @@ int glm53_matvec_grouped_bf16(const void* W, const float* x, float* out,
                               uint32_t M, uint32_t K, uint32_t n,
                               uint32_t groups, hipStream_t stream);
 
+// Fused 3-matrix BF16 matvec sharing input x (e.g. KDA ssm_f_a, ssm_g_a,
+// ssm_beta in decode/verify). Bit-identical to three glm53_matvec_grouped_bf16
+// calls.
+int glm53_matvec_bf16_triple(const void* W0, float* out0, uint32_t M0,
+                             const void* W1, float* out1, uint32_t M1,
+                             const void* W2, float* out2, uint32_t M2,
+                             const float* x, uint32_t K, uint32_t n,
+                             hipStream_t stream);
+
+// Fused 2-matrix BF16 matvec with separate inputs x0, x1 of the same (M, K)
+// (e.g. KDA ssm_f_b and ssm_g_b in decode/verify).
+int glm53_matvec_bf16_dual(const void* W0, const float* x0, float* out0,
+                           const void* W1, const float* x1, float* out1,
+                           uint32_t M, uint32_t K, uint32_t n,
+                           hipStream_t stream);
+
 // Narrow-M (M <= 32, K % 16 == 0) exact FP32 GEMM (32x32x16 double-buffered
 // tile) for F32 weights (e.g. hc_*_fn, indexer.proj). When x_half != 0, x is
 // FP16 (uint16_t*) unpacked to FP32 on load.

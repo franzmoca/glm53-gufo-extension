@@ -891,11 +891,34 @@ bool Decoder::Kda(const LayerWeights& L, std::uint32_t slot, int il) {
   Emit("kda_q_conv", il, qc_, di);
   Emit("kda_k_conv", il, kc_, di);
   Emit("kda_v_conv", il, vc_, di);
-  ok = ok && (side_lr ? hipStreamWaitEvent(stream_, ev_shexp_, 0) == hipSuccess
-                      : low_rank());
   if (n_ <= kVerifyMax && !tap_) {
-    ok = ok && MatvecHalf(L.ssm_g_a, x_half_, xn_, lr_) &&
-         Matvec(L.ssm_g_b, lr_, g2_) &&
+    const bool fused_bf16 =
+        !side_lr && L.ssm_f_a.type == kTypeBF16 &&
+        L.ssm_g_a.type == kTypeBF16 && L.ssm_beta.type == kTypeBF16 &&
+        L.ssm_f_b.type == kTypeBF16 && L.ssm_g_b.type == kTypeBF16 &&
+        L.ssm_f_a.dims[0] == c.d_model && L.ssm_g_a.dims[0] == c.d_model &&
+        L.ssm_beta.dims[0] == c.d_model && L.ssm_f_b.dims[1] == di &&
+        L.ssm_g_b.dims[1] == di && L.ssm_f_b.dims[0] == L.ssm_g_b.dims[0];
+    if (fused_bf16) {
+      const auto m_f_a = static_cast<std::uint32_t>(L.ssm_f_a.dims[1]);
+      const auto m_g_a = static_cast<std::uint32_t>(L.ssm_g_a.dims[1]);
+      const auto m_beta = static_cast<std::uint32_t>(L.ssm_beta.dims[1]);
+      float* const lr_g_dec = lr_ + static_cast<std::size_t>(n_) * m_f_a;
+      ok = ok &&
+           glm53_matvec_bf16_triple(L.ssm_f_a.ptr, lr_, m_f_a, L.ssm_g_a.ptr,
+                                    lr_g_dec, m_g_a, L.ssm_beta.ptr, beta_,
+                                    m_beta, xn_, c.d_model, n_, stream_) == 0 &&
+           glm53_matvec_bf16_dual(
+               L.ssm_f_b.ptr, lr_, f_, L.ssm_g_b.ptr, lr_g_dec, g2_, di,
+               static_cast<std::uint32_t>(L.ssm_f_b.dims[0]), n_, stream_) == 0;
+    } else {
+      ok = ok &&
+           (side_lr ? hipStreamWaitEvent(stream_, ev_shexp_, 0) == hipSuccess
+                    : low_rank()) &&
+           MatvecHalf(L.ssm_g_a, x_half_, xn_, lr_) &&
+           Matvec(L.ssm_g_b, lr_, g2_);
+    }
+    ok = ok &&
          glm53_kda_fused_decode_snaps(
              kda_state_[slot],
              snap ? scratch_->kda_state_snaps[slot].data() : nullptr,
@@ -905,6 +928,8 @@ bool Decoder::Kda(const LayerWeights& L, std::uint32_t slot, int il) {
          Matvec(L.attn_output, gated_, out_);
   } else {
     ok = ok &&
+         (side_lr ? hipStreamWaitEvent(stream_, ev_shexp_, 0) == hipSuccess
+                  : low_rank()) &&
          glm53_kda_prep(qc_, kc_, f_, F32(L.ssm_dt_b), F32(L.ssm_a), g_, beta_,
                         c.n_head, n_, c.kda_gate_lower_bound, stream_) == 0;
     Emit("kda_g1", il, g_, di);

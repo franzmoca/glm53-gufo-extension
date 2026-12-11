@@ -2305,3 +2305,34 @@ lose to `glm53_gemv`. Not kept; however, the microbenchmark exposed a sharp
 bandwidth cliff in `glm53_gemv.hip.cpp`'s own `split_gemv_kernel` for Q8_0 at
 `n >= 4` (213–222 GB/s at `n=3` dropping to 104–124 GB/s at `n=4..8`),
 tested next in E69.
+
+## E69 — Fused KDA low-rank BF16 gate projections (`triple` + `dual`): +1.09% decode
+
+First confirmed that `glm53_gemv.hip.cpp`'s `split_gemv_kernel` has no cliff
+once E66's reverted non-temporal weight loads are cleared (`220–230 GB/s` on
+`8192×4096` Q8_0 at `n=4..8`, outperforming `gemv_kernel`).
+
+In `Decoder::Kda` during decode/verify (`n <= kVerifyMax`), the five BF16
+low-rank gate projections (`ssm_f_a`, `ssm_f_b`, `ssm_beta`, `ssm_g_a`,
+`ssm_g_b`) ran as 5 separate serial launches per layer × 34 KDA layers (170
+launches/step, under-utilizing 40 CUs on `M=64..128` matrices and paying
+inter-kernel gaps). Added two bit-identical fused BF16 matvec kernels in
+`kernels/rocm/glm53_ops.{h,hip.cpp}` and wired them into `Decoder::Kda`:
+
+- `glm53_matvec_bf16_triple` (`MatvecBF16TripleBatchKernel`): fuses `ssm_f_a`
+  (128), `ssm_g_a` (128), and `ssm_beta` (64) sharing `xn_` into one 320-block
+  launch.
+- `glm53_matvec_bf16_dual` (`MatvecBF16DualWaveKernel`): fuses `ssm_f_b` and
+  `ssm_g_b` (`8192×128`) into one 2D-grid launch, using `XorLaneOps` DPP
+  reductions (also applied to `MatvecBF16WaveKernel`).
+
+Cuts 102 kernel launches/step (170 -> 68). Streamed Bartowski `IQ3_XXS` with tails
++ DFlash2 Q4_K_M, release `result/bin/gufo`, 384 greedy story tokens (`--think
+off`), fresh process per arm, ABBA:
+
+| | Baseline (E66) | E69 (fused KDA BF16 gates) | Delta |
+| --- | ---: | ---: | ---: |
+| Decode (384 tok, DFlash2) | 18.65 / 18.80 (18.73 tok/s) | 18.92 / 18.94 (18.93 tok/s) | **+1.09%** |
+
+Greedy replies and speculation (`170/323`, 200 cycles) bit-identical across all
+4 arms; 9/9 `glm53flash.*` tests green. Kept.

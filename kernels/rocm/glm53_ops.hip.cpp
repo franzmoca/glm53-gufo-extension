@@ -2185,13 +2185,128 @@ __global__ void __launch_bounds__(256)
     if (t >= static_cast<int>(n))
       break;
     float s = acc[t];
-    s += __shfl_xor(s, 16, 32);
-    s += __shfl_xor(s, 8, 32);
-    s += __shfl_xor(s, 4, 32);
-    s += __shfl_xor(s, 2, 32);
-    s += __shfl_xor(s, 1, 32);
+    s += XorLaneOps(s, 16);
+    s += XorLaneOps(s, 8);
+    s += XorLaneOps(s, 4);
+    s += XorLaneOps(s, 2);
+    s += XorLaneOps(s, 1);
     if (lane == 0U)
       yg[static_cast<size_t>(t) * y_stride + r] = s;
+  }
+}
+
+template<int kN>
+__global__ void __launch_bounds__(256) MatvecBF16TripleBatchKernel(
+    const uint16_t* __restrict__ w0, float* __restrict__ out0, uint32_t m0,
+    const uint16_t* __restrict__ w1, float* __restrict__ out1, uint32_t m1,
+    const uint16_t* __restrict__ w2, float* __restrict__ out2, uint32_t m2,
+    const float* __restrict__ x, uint32_t k, uint32_t n) {
+  __shared__ float red[32];
+  uint32_t r = blockIdx.x;
+  const uint16_t* w;
+  float* out;
+  uint32_t m;
+  if (r < m0) {
+    w = w0;
+    out = out0;
+    m = m0;
+  } else if (r < m0 + m1) {
+    r -= m0;
+    w = w1;
+    out = out1;
+    m = m1;
+  } else {
+    r -= (m0 + m1);
+    if (r >= m2)
+      return;
+    w = w2;
+    out = out2;
+    m = m2;
+  }
+  const uint32_t k4 = k >> 2;
+  const uint2* wr = reinterpret_cast<const uint2*>(
+      w + static_cast<size_t>(r) * static_cast<size_t>(k));
+  float acc[kN] = {};
+  for (uint32_t c = threadIdx.x; c < k4; c += blockDim.x) {
+    const float4 wv = UnpackBF16x4(wr[c]);
+#pragma unroll
+    for (int t = 0; t < kN; ++t) {
+      if (t >= static_cast<int>(n))
+        break;
+      const float4 xv = reinterpret_cast<const float4*>(
+          x + static_cast<size_t>(t) * static_cast<size_t>(k))[c];
+      acc[t] = fmaf(wv.x, xv.x, acc[t]);
+      acc[t] = fmaf(wv.y, xv.y, acc[t]);
+      acc[t] = fmaf(wv.z, xv.z, acc[t]);
+      acc[t] = fmaf(wv.w, xv.w, acc[t]);
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < kN; ++t) {
+    if (t >= static_cast<int>(n))
+      break;
+    const float sum = BlockSum(acc[t], red);
+    if (threadIdx.x == 0)
+      out[static_cast<size_t>(t) * static_cast<size_t>(m) + r] = sum;
+    __syncthreads();
+  }
+}
+
+template<int kN>
+__global__ void __launch_bounds__(256)
+    MatvecBF16DualWaveKernel(const uint16_t* __restrict__ w0,
+                             const float* __restrict__ x0,
+                             float* __restrict__ out0,
+                             const uint16_t* __restrict__ w1,
+                             const float* __restrict__ x1,
+                             float* __restrict__ out1, uint32_t m, uint32_t k,
+                             uint32_t n) {
+  const uint32_t lane = threadIdx.x & 31U;
+  const uint32_t r = blockIdx.x * 8U + (threadIdx.x >> 5);
+  if (r >= m)
+    return;
+  const bool second = blockIdx.y != 0U;
+  const uint16_t* w = second ? w1 : w0;
+  const float* x = second ? x1 : x0;
+  float* out = second ? out1 : out0;
+  const uint16_t* wr = w + static_cast<size_t>(r) * static_cast<size_t>(k);
+  float acc[kN] = {};
+  const uint32_t k8 = k >> 3;
+  const uint4* wr8 = reinterpret_cast<const uint4*>(wr);
+  for (uint32_t c = lane; c < k8; c += 32U) {
+    const uint4 v = wr8[c];
+    const float4 fv0 = UnpackBF16x4(make_uint2(v.x, v.y));
+    const float4 fv1 = UnpackBF16x4(make_uint2(v.z, v.w));
+#pragma unroll
+    for (int t = 0; t < kN; ++t) {
+      if (t >= static_cast<int>(n))
+        break;
+      const float4* xt = reinterpret_cast<const float4*>(
+          x + static_cast<size_t>(t) * static_cast<size_t>(k));
+      const float4 xv0 = xt[2 * c];
+      const float4 xv1 = xt[2 * c + 1];
+      acc[t] = fmaf(fv0.x, xv0.x, acc[t]);
+      acc[t] = fmaf(fv0.y, xv0.y, acc[t]);
+      acc[t] = fmaf(fv0.z, xv0.z, acc[t]);
+      acc[t] = fmaf(fv0.w, xv0.w, acc[t]);
+      acc[t] = fmaf(fv1.x, xv1.x, acc[t]);
+      acc[t] = fmaf(fv1.y, xv1.y, acc[t]);
+      acc[t] = fmaf(fv1.z, xv1.z, acc[t]);
+      acc[t] = fmaf(fv1.w, xv1.w, acc[t]);
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < kN; ++t) {
+    if (t >= static_cast<int>(n))
+      break;
+    float s = acc[t];
+    s += XorLaneOps(s, 16);
+    s += XorLaneOps(s, 8);
+    s += XorLaneOps(s, 4);
+    s += XorLaneOps(s, 2);
+    s += XorLaneOps(s, 1);
+    if (lane == 0U)
+      out[static_cast<size_t>(t) * static_cast<size_t>(m) + r] = s;
   }
 }
 
@@ -3410,6 +3525,72 @@ int glm53_matvec_grouped_bf16(const void* W, const float* x, float* out,
     return LaunchStatus();
   }
   return 1;
+}
+
+int glm53_matvec_bf16_triple(const void* W0, float* out0, uint32_t M0,
+                             const void* W1, float* out1, uint32_t M1,
+                             const void* W2, float* out2, uint32_t M2,
+                             const float* x, uint32_t K, uint32_t n,
+                             hipStream_t stream) {
+  if (n == 0 || n > 16 || K % 4 != 0)
+    return 1;
+  const uint32_t total = M0 + M1 + M2;
+  if (total == 0)
+    return 0;
+  const auto* w0 = static_cast<const uint16_t*>(W0);
+  const auto* w1 = static_cast<const uint16_t*>(W1);
+  const auto* w2 = static_cast<const uint16_t*>(W2);
+  if (n == 1)
+    MatvecBF16TripleBatchKernel<1><<<total, kBlock, 0, stream>>>(
+        w0, out0, M0, w1, out1, M1, w2, out2, M2, x, K, 1);
+  else if (n == 2)
+    MatvecBF16TripleBatchKernel<2><<<total, kBlock, 0, stream>>>(
+        w0, out0, M0, w1, out1, M1, w2, out2, M2, x, K, 2);
+  else if (n == 3)
+    MatvecBF16TripleBatchKernel<3><<<total, kBlock, 0, stream>>>(
+        w0, out0, M0, w1, out1, M1, w2, out2, M2, x, K, 3);
+  else if (n == 4)
+    MatvecBF16TripleBatchKernel<4><<<total, kBlock, 0, stream>>>(
+        w0, out0, M0, w1, out1, M1, w2, out2, M2, x, K, 4);
+  else if (n <= 8)
+    MatvecBF16TripleBatchKernel<8><<<total, kBlock, 0, stream>>>(
+        w0, out0, M0, w1, out1, M1, w2, out2, M2, x, K, n);
+  else
+    MatvecBF16TripleBatchKernel<16><<<total, kBlock, 0, stream>>>(
+        w0, out0, M0, w1, out1, M1, w2, out2, M2, x, K, n);
+  return LaunchStatus();
+}
+
+int glm53_matvec_bf16_dual(const void* W0, const float* x0, float* out0,
+                           const void* W1, const float* x1, float* out1,
+                           uint32_t M, uint32_t K, uint32_t n,
+                           hipStream_t stream) {
+  if (n == 0 || n > 16 || K % 8 != 0)
+    return 1;
+  if (M == 0)
+    return 0;
+  const dim3 grid((M + 7U) / 8U, 2U);
+  const auto* w0 = static_cast<const uint16_t*>(W0);
+  const auto* w1 = static_cast<const uint16_t*>(W1);
+  if (n == 1)
+    MatvecBF16DualWaveKernel<1>
+        <<<grid, kBlock, 0, stream>>>(w0, x0, out0, w1, x1, out1, M, K, 1);
+  else if (n == 2)
+    MatvecBF16DualWaveKernel<2>
+        <<<grid, kBlock, 0, stream>>>(w0, x0, out0, w1, x1, out1, M, K, 2);
+  else if (n == 3)
+    MatvecBF16DualWaveKernel<3>
+        <<<grid, kBlock, 0, stream>>>(w0, x0, out0, w1, x1, out1, M, K, 3);
+  else if (n == 4)
+    MatvecBF16DualWaveKernel<4>
+        <<<grid, kBlock, 0, stream>>>(w0, x0, out0, w1, x1, out1, M, K, 4);
+  else if (n <= 8)
+    MatvecBF16DualWaveKernel<8>
+        <<<grid, kBlock, 0, stream>>>(w0, x0, out0, w1, x1, out1, M, K, n);
+  else
+    MatvecBF16DualWaveKernel<16>
+        <<<grid, kBlock, 0, stream>>>(w0, x0, out0, w1, x1, out1, M, K, n);
+  return LaunchStatus();
 }
 
 int glm53_gemm_f32_narrow(const float* W, const void* x, float* out, uint32_t M,
