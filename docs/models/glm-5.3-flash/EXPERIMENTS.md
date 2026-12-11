@@ -2281,3 +2281,27 @@ Per-32-element FP32 rescaling (`itof + fmul + fmaf` every 2 INT8 WMMAs),
 34-byte unaligned Q8_0 LDS staging, and the activation quant pass erase the 2×
 raw INT8 WMMA throughput advantage over `dense_f16`'s 256×128 FP16 kernel,
 while dropping activations from 11-bit FP16 to 8-bit Q8_1. Not kept.
+
+## E68 — Unpacked, ungrouped Split-FP16 `WmmaGemv` for decode/verify: -2.2% prose, -5.0% code (not kept)
+
+Ported `gemma4-gufo-extension`'s width-invariant Split-FP16 `WmmaGemv`
+(`PackKernel` + `LaunchWmmaGemv`, `grouped=false`, `packed=false`) into
+`glm53_gemv` and `glm53_gemv_pair` for Q8_0 (`n=1..16`), Q6_K (`n=1..16`), and
+Q4_K (`n>=6`). In a hot-LLC microbenchmark on `8192×4096` and `4096×8192` Q8_0,
+it outperformed `glm53_gemv`'s `split_gemv_kernel` by 2–3× at `n=4..8`.
+
+However, on cold-DRAM streamed Bartowski `IQ3_XXS` + DFlash2 Q4_K_M (`result/bin/gufo`,
+384 greedy tokens, ABBA):
+
+| Workload | Baseline (E66) | E68 (`WmmaGemv`) | Delta |
+| --- | ---: | ---: | ---: |
+| Story prose (384 tok, mean width 2.6) | 18.71 / 18.79 (18.75 tok/s) | 18.29 / 18.37 (18.33 tok/s) | -2.24% |
+| C++20 code (384 tok, mean width 3.7) | 26.79 / 26.85 (26.82 tok/s) | 25.42 / 25.54 (25.48 tok/s) | -5.01% |
+
+Without `gemma4`'s `GroupWeights` 128-row layout reordering (which would
+conflict with `dense_f16` prefill) and without fusing `PackStaged` into every
+norm/conv producer, the ~150 extra `PackKernel` launches and strided Q8_0 reads
+lose to `glm53_gemv`. Not kept; however, the microbenchmark exposed a sharp
+bandwidth cliff in `glm53_gemv.hip.cpp`'s own `split_gemv_kernel` for Q8_0 at
+`n >= 4` (213–222 GB/s at `n=3` dropping to 104–124 GB/s at `n=4..8`),
+tested next in E69.
