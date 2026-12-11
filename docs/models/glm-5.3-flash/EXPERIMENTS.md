@@ -2232,3 +2232,29 @@ The two E65 arms produce identical replies (`spec=73/102`, 54 cycles); against
 E64, the 1-ULP tree-vs-sequential FP32 reduction order flips one near-tied
 token at position 35 after 13,958 prompt tokens (both coherent, well within
 FP32 precision). All 9 `glm53flash.*` tests green. Kept.
+
+## E66 — RDNA 3.5 DPP `XorLane` reductions and non-temporal KDA state stores: +0.70% decode
+
+Replaced `__shfl_xor` (`ds_bpermute` LDS crossbar round-trips) with RDNA 3.5
+register-only DPP `row_xmask` (`__builtin_amdgcn_update_dpp`) and
+`__builtin_amdgcn_permlanex16` in `glm53_gemv.hip.cpp`,
+`glm53_expert_gemv.hip.cpp`, and `glm53_ops.hip.cpp` (`ReadKdaStateCoalesced`,
+`WriteKdaStateCoalesced`, `KdaFusedDecodeKernel`), and switched KDA state and
+rollback snapshot writes in `WriteKdaStateCoalesced` to
+`__builtin_nontemporal_store`.
+
+A first trial that also added `__builtin_nontemporal_load` to Q8_0
+(`Format<8>::LoadSplit`) and IQ4_XS (`Format<23>::Load`) weight loads regressed
+decode by **-4.23%** (`18.64 / 18.71` -> `17.86 / 17.91 tok/s`, identical
+replies) because bypassing L1/L2 destroys cache-line coalescing across adjacent
+tasks of strided weight blocks; those NT loads were reverted.
+
+Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release `result/bin/gufo`,
+384 greedy story tokens (`--think off`), fresh process per arm, ABBA:
+
+| | Baseline (E65) | E66 (DPP + KDA NT stores) | Delta |
+| --- | ---: | ---: | ---: |
+| Decode (384 tok, DFlash2) | 18.62 / 18.73 (18.68 tok/s) | 18.80 / 18.82 (18.81 tok/s) | **+0.70%** |
+
+Greedy replies and speculation (`170/323`, 200 cycles) bit-identical across all
+4 arms; 9/9 `glm53flash.*` tests green. Kept.

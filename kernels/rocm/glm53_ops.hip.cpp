@@ -624,6 +624,31 @@ __global__ void ConvQkvKernel(
   state[2 * channels + c] = s2;
 }
 
+__device__ __forceinline__ float XorLaneOps(float v, int offset) {
+#if defined(__gfx1150__) || defined(__gfx1151__)
+  int iv = __builtin_bit_cast(int, v);
+  switch (offset) {
+    case 1:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, iv, 0x161, 0xF, 0xF, false));
+    case 2:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, iv, 0x162, 0xF, 0xF, false));
+    case 4:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, iv, 0x164, 0xF, 0xF, false));
+    case 8:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, iv, 0x168, 0xF, 0xF, false));
+    case 16:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_permlanex16(iv, iv, 0x76543210, 0xfedcba98,
+                                              false, false));
+  }
+#endif
+  return __shfl_xor(v, offset);
+}
+
 __device__ __forceinline__ void ReadKdaStateCoalesced(const float* s_matrix,
                                                       uint32_t tid,
                                                       float4 (&resident)[32]) {
@@ -648,7 +673,7 @@ __device__ __forceinline__ void ReadKdaStateCoalesced(const float* s_matrix,
                  : "memory");
     const auto xchg = [&](float& l, float& r, unsigned bit) {
       const bool other = (tid & bit) != 0;
-      const float got = __shfl_xor(other ? l : r, bit);
+      const float got = XorLaneOps(other ? l : r, static_cast<int>(bit));
       l = other ? got : l;
       r = other ? r : got;
     };
@@ -676,6 +701,13 @@ __device__ __forceinline__ void ReadKdaStateCoalesced(const float* s_matrix,
   }
 }
 
+__device__ __forceinline__ void StoreFloat4NT(float4* dst, float4 v) {
+  __builtin_nontemporal_store(v.x, &dst->x);
+  __builtin_nontemporal_store(v.y, &dst->y);
+  __builtin_nontemporal_store(v.z, &dst->z);
+  __builtin_nontemporal_store(v.w, &dst->w);
+}
+
 __device__ __forceinline__ void WriteKdaStateCoalesced(
     float* s_matrix, uint32_t tid, const float4 (&resident)[32]) {
   const uint32_t peer = tid & 3U;
@@ -699,7 +731,7 @@ __device__ __forceinline__ void WriteKdaStateCoalesced(
                  : "memory");
     const auto xchg = [&](float& l, float& r, unsigned bit) {
       const bool other = (tid & bit) != 0;
-      const float got = __shfl_xor(other ? l : r, bit);
+      const float got = XorLaneOps(other ? l : r, static_cast<int>(bit));
       l = other ? got : l;
       r = other ? r : got;
     };
@@ -719,10 +751,10 @@ __device__ __forceinline__ void WriteKdaStateCoalesced(
     xchg(by, dy, 2);
     xchg(bz, dz, 2);
     xchg(bw, dw, 2);
-    dst4[vi + peer] = float4{ax, ay, az, aw};
-    dst4[32 + vi + peer] = float4{bx, by, bz, bw};
-    dst4[64 + vi + peer] = float4{cx, cy, cz, cw};
-    dst4[96 + vi + peer] = float4{dx, dy, dz, dw};
+    StoreFloat4NT(&dst4[vi + peer], float4{ax, ay, az, aw});
+    StoreFloat4NT(&dst4[32 + vi + peer], float4{bx, by, bz, bw});
+    StoreFloat4NT(&dst4[64 + vi + peer], float4{cx, cy, cz, cw});
+    StoreFloat4NT(&dst4[96 + vi + peer], float4{dx, dy, dz, dw});
     asm volatile("" ::: "memory");
   }
 }
@@ -830,7 +862,7 @@ __launch_bounds__(128, 1) __global__ void KdaFusedDecodeKernel(
     // 4. Per-head RMSNorm * sigmoid(g2)
     float os = o_col * o_col;
     for (int off = 16; off > 0; off >>= 1)
-      os += __shfl_xor(os, off);
+      os += XorLaneOps(os, off);
     if (lane == 0)
       w_o[warp] = os;
     __syncthreads();
