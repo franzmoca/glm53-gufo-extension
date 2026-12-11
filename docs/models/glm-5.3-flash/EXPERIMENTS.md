@@ -2258,3 +2258,26 @@ Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release `result/bin/gu
 
 Greedy replies and speculation (`170/323`, 200 cycles) bit-identical across all
 4 arms; 9/9 `glm53flash.*` tests green. Kept.
+
+## E67 — Wave64 128×128 INT8 WMMA for Q8_0 dense prefill: 0.82–1.02× of `dense_f16` (not kept)
+
+Ported upstream Gufo's `WKQuantA8BlockedWmmaGEMMKernel<128,128,2,4,1,Q8_0,64>`
+(`wmma_i32_16x16x16_iu8_w64`, 107 TOPS ceiling, compiled with
+`-mwavefrontsize64 -fno-slp-vectorize`, 184 VGPRs and 0 B scratch) paired with
+a tiled Q8_1 activation quantizer (`QuantizeHalfToTiledQ8Kernel`), targeting
+the 5.65 s (19.8%) of Q8_0 dense prefill in `dense_f16_kernel`.
+
+Standalone microbenchmark at `N=2048` on GLM-5.3's four Q8_0 shapes (10-run
+averages, `hipEventElapsedTime`, accuracy `rel_l2=3.78e-3` against `dense_f16`):
+
+| Shape | `dense_f16` (FP16 WMMA) | `w8a8_wave64` (INT8 WMMA + quant) | Speedup |
+| --- | ---: | ---: | ---: |
+| KDA q/k/v (`8192×4096`) | 3.88 ms (35.4 TF) | 3.96 ms (34.7 TF) | 0.98× |
+| KDA out (`4096×8192`) | 4.01 ms (34.2 TF) | 4.19 ms (32.8 TF) | 0.96× |
+| MLA q_b (`16384×1536`) | 2.96 ms (34.9 TF) | 3.61 ms (28.5 TF) | 0.82× |
+| Dense FFN (`12288×4096`) | 6.02 ms (34.3 TF) | 5.91 ms (34.9 TF) | 1.02× |
+
+Per-32-element FP32 rescaling (`itof + fmul + fmaf` every 2 INT8 WMMAs),
+34-byte unaligned Q8_0 LDS staging, and the activation quant pass erase the 2×
+raw INT8 WMMA throughput advantage over `dense_f16`'s 256×128 FP16 kernel,
+while dropping activations from 11-bit FP16 to 8-bit Q8_1. Not kept.
