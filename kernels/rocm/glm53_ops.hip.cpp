@@ -2417,6 +2417,276 @@ __global__ void __launch_bounds__(64)
   }
 }
 
+// Split-precision WMMA GEMMs for FP32 weights (E65, after ds41's 3-part BF16
+// split WMMA). Uses native gfx1151 FP16/BF16 WMMA while preserving FP32
+// mantissa accuracy.
+using WmmaBf16x16 = short __attribute__((ext_vector_type(16)));
+using WmmaF16x16 = __fp16 __attribute__((ext_vector_type(16)));
+using WmmaF32x8 = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ uint32_t SplitBf16RnBits(float x) {
+  const uint32_t u = __float_as_uint(x);
+  return (u + 0x7fffU + ((u >> 16) & 1U)) >> 16;
+}
+
+__device__ __forceinline__ uint16_t SplitF16Bits(float x) {
+  const _Float16 h =
+      static_cast<_Float16>(fminf(fmaxf(x, -65504.0F), 65504.0F));
+  return __builtin_bit_cast(uint16_t, h);
+}
+
+__device__ __forceinline__ WmmaBf16x16 LoadBf16Frag(const uint16_t* rows,
+                                                    uint32_t pitch,
+                                                    uint32_t lane) {
+  const uint4 own = *reinterpret_cast<const uint4*>(
+      rows + (lane & 15U) * pitch + 8U * (lane >> 4));
+  uint32_t v[8] = {own.x, own.y, own.z, own.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    v[4 + i] = __builtin_amdgcn_permlanex16(v[i], v[i], 0x76543210U,
+                                            0xfedcba98U, true, true);
+  }
+  return __builtin_bit_cast(WmmaBf16x16, v);
+}
+
+__device__ __forceinline__ WmmaF16x16 LoadF16Frag(const uint16_t* rows,
+                                                  uint32_t pitch,
+                                                  uint32_t lane) {
+  const uint4 own = *reinterpret_cast<const uint4*>(
+      rows + (lane & 15U) * pitch + 8U * (lane >> 4));
+  uint32_t v[8] = {own.x, own.y, own.z, own.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    v[4 + i] = __builtin_amdgcn_permlanex16(v[i], v[i], 0x76543210U,
+                                            0xfedcba98U, true, true);
+  }
+  return __builtin_bit_cast(WmmaF16x16, v);
+}
+
+// Narrow F32 weight x FP16 activation GEMM (e.g. hc_*_fn: M=24, K=16384):
+// splits F32 W into (hi, lo) FP16 (22-bit mantissa) and runs 2 FP16 WMMAs per
+// K=16 step. Tile: 32 rows x 64 tokens x 32 K, 256 threads (8 waves).
+__global__ void __launch_bounds__(256)
+    GemmF32NarrowHalfWmmaKernel(const float* __restrict__ w,
+                                const uint16_t* __restrict__ x,
+                                float* __restrict__ out, uint32_t m, uint32_t k,
+                                uint32_t n) {
+  constexpr uint32_t kBM = 32;
+  constexpr uint32_t kBN = 64;
+  constexpr uint32_t kBK = 32;
+  constexpr uint32_t kPitch = kBK + 8;
+
+  __shared__ __attribute__((aligned(16))) uint16_t w_sh[2][kBM * kPitch];
+  __shared__ __attribute__((aligned(16))) uint16_t x_sh[kBN * kPitch];
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t wave = tid >> 5;
+  const uint32_t lane = tid & 31U;
+  const uint32_t r0 = blockIdx.x * kBM;
+  const uint32_t t0 = blockIdx.y * kBN;
+  const uint32_t wr = (wave & 1U) * 16U;
+  const uint32_t wt = (wave >> 1) * 16U;
+
+  float s[8] = {};
+  for (uint32_t k0 = 0; k0 < k; k0 += kBK) {
+    // Load 32x32 F32 W (256 threads x 4 floats each) and split to hi + lo FP16.
+    {
+      const uint32_t r = tid >> 3;         // 0..31
+      const uint32_t c = (tid & 7U) * 4U;  // 0,4,..,28
+      const uint32_t gr = r0 + r;
+      const float4 vw = gr < m ? *reinterpret_cast<const float4*>(
+                                     w + static_cast<size_t>(gr) * k + k0 + c)
+                               : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      const float in[4] = {vw.x, vw.y, vw.z, vw.w};
+      uint16_t hi[4], lo[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        hi[e] = SplitF16Bits(in[e]);
+        const float h_val =
+            static_cast<float>(__builtin_bit_cast(_Float16, hi[e]));
+        lo[e] = SplitF16Bits(in[e] - h_val);
+      }
+      *reinterpret_cast<uint2*>(&w_sh[0][r * kPitch + c]) = make_uint2(
+          static_cast<uint32_t>(hi[0]) | (static_cast<uint32_t>(hi[1]) << 16),
+          static_cast<uint32_t>(hi[2]) | (static_cast<uint32_t>(hi[3]) << 16));
+      *reinterpret_cast<uint2*>(&w_sh[1][r * kPitch + c]) = make_uint2(
+          static_cast<uint32_t>(lo[0]) | (static_cast<uint32_t>(lo[1]) << 16),
+          static_cast<uint32_t>(lo[2]) | (static_cast<uint32_t>(lo[3]) << 16));
+    }
+    // Load 64x32 FP16 X (256 threads x 8 halfs = 1 uint4 each).
+    {
+      const uint32_t t = tid >> 2;         // 0..63
+      const uint32_t c = (tid & 3U) * 8U;  // 0,8,16,24
+      const uint32_t gt = t0 + t;
+      *reinterpret_cast<uint4*>(&x_sh[t * kPitch + c]) =
+          gt < n ? *reinterpret_cast<const uint4*>(
+                       x + static_cast<size_t>(gt) * k + k0 + c)
+                 : make_uint4(0U, 0U, 0U, 0U);
+    }
+    __syncthreads();
+
+    WmmaF32x8 acc = {};
+#pragma unroll
+    for (uint32_t kk = 0; kk < kBK; kk += 16U) {
+      const WmmaF16x16 b = LoadF16Frag(x_sh + wt * kPitch + kk, kPitch, lane);
+      const WmmaF16x16 a_lo =
+          LoadF16Frag(w_sh[1] + wr * kPitch + kk, kPitch, lane);
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_lo, b, acc);
+      const WmmaF16x16 a_hi =
+          LoadF16Frag(w_sh[0] + wr * kPitch + kk, kPitch, lane);
+      acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_hi, b, acc);
+    }
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+      s[e] += acc[e];
+    __syncthreads();
+  }
+
+  const uint32_t gt = t0 + wt + (lane & 15U);
+  if (gt < n) {
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const uint32_t gr = r0 + wr + 2U * static_cast<uint32_t>(e) + (lane >> 4);
+      if (gr < m)
+        out[static_cast<size_t>(gt) * m + gr] = s[e];
+    }
+  }
+}
+
+// General F32 weight x F32 activation WMMA GEMM (router, indexer):
+// splits W into (hi, mid) BF16 and X into (hi, mid, lo) BF16, running 4 BF16
+// WMMAs per K=16 step (W_hi*X_lo + W_mid*X_hi + W_hi*X_mid + W_hi*X_hi).
+// Exact 24-bit mantissa when W is BF16-rounded F32, ~16-bit for general F32.
+// Tile: 64 rows x 64 tokens x 32 K, 256 threads (8 waves, 2 token frags/wave).
+__global__ void __launch_bounds__(256)
+    GemmF32TiledBf16WmmaKernel(const float* __restrict__ w,
+                               const float* __restrict__ x,
+                               float* __restrict__ out, uint32_t m, uint32_t k,
+                               uint32_t n) {
+  constexpr uint32_t kBM = 64;
+  constexpr uint32_t kBN = 64;
+  constexpr uint32_t kBK = 32;
+  constexpr uint32_t kPitch = kBK + 8;
+
+  __shared__ __attribute__((aligned(16))) uint16_t w_sh[3][kBM * kPitch];
+  __shared__ __attribute__((aligned(16))) uint16_t x_sh[3][kBN * kPitch];
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t wave = tid >> 5;
+  const uint32_t lane = tid & 31U;
+  const uint32_t r0 = blockIdx.x * kBM;
+  const uint32_t t0 = blockIdx.y * kBN;
+  const uint32_t wr = (wave & 3U) * 16U;
+  const uint32_t wt = (wave >> 2) * 32U;
+
+  float s[2][8] = {};
+  for (uint32_t k0 = 0; k0 < k; k0 += kBK) {
+    // Load 64x32 F32 W -> hi + mid + lo BF16 (2 float4s per thread).
+#pragma unroll
+    for (uint32_t i = tid; i < kBM * kBK / 4U; i += 256U) {
+      const uint32_t r = i >> 3;
+      const uint32_t c = (i & 7U) * 4U;
+      const uint32_t gr = r0 + r;
+      const float4 vw = gr < m ? *reinterpret_cast<const float4*>(
+                                     w + static_cast<size_t>(gr) * k + k0 + c)
+                               : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      const float in[4] = {vw.x, vw.y, vw.z, vw.w};
+      uint32_t hi[4], mid[4], lo[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        hi[e] = SplitBf16RnBits(in[e]);
+        const float r1 = in[e] - __uint_as_float(hi[e] << 16);
+        mid[e] = SplitBf16RnBits(r1);
+        lo[e] = SplitBf16RnBits(r1 - __uint_as_float(mid[e] << 16));
+      }
+      *reinterpret_cast<uint2*>(&w_sh[0][r * kPitch + c]) =
+          make_uint2(hi[0] | (hi[1] << 16), hi[2] | (hi[3] << 16));
+      *reinterpret_cast<uint2*>(&w_sh[1][r * kPitch + c]) =
+          make_uint2(mid[0] | (mid[1] << 16), mid[2] | (mid[3] << 16));
+      *reinterpret_cast<uint2*>(&w_sh[2][r * kPitch + c]) =
+          make_uint2(lo[0] | (lo[1] << 16), lo[2] | (lo[3] << 16));
+    }
+    // Load 64x32 F32 X -> hi + mid + lo BF16 (2 float4s per thread).
+#pragma unroll
+    for (uint32_t i = tid; i < kBN * kBK / 4U; i += 256U) {
+      const uint32_t t = i >> 3;
+      const uint32_t c = (i & 7U) * 4U;
+      const uint32_t gt = t0 + t;
+      const float4 vx = gt < n ? *reinterpret_cast<const float4*>(
+                                     x + static_cast<size_t>(gt) * k + k0 + c)
+                               : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      const float in[4] = {vx.x, vx.y, vx.z, vx.w};
+      uint32_t hi[4], mid[4], lo[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        hi[e] = SplitBf16RnBits(in[e]);
+        const float r1 = in[e] - __uint_as_float(hi[e] << 16);
+        mid[e] = SplitBf16RnBits(r1);
+        lo[e] = SplitBf16RnBits(r1 - __uint_as_float(mid[e] << 16));
+      }
+      *reinterpret_cast<uint2*>(&x_sh[0][t * kPitch + c]) =
+          make_uint2(hi[0] | (hi[1] << 16), hi[2] | (hi[3] << 16));
+      *reinterpret_cast<uint2*>(&x_sh[1][t * kPitch + c]) =
+          make_uint2(mid[0] | (mid[1] << 16), mid[2] | (mid[3] << 16));
+      *reinterpret_cast<uint2*>(&x_sh[2][t * kPitch + c]) =
+          make_uint2(lo[0] | (lo[1] << 16), lo[2] | (lo[3] << 16));
+    }
+    __syncthreads();
+
+    WmmaF32x8 acc[2] = {{}, {}};
+#pragma unroll
+    for (uint32_t kk = 0; kk < kBK; kk += 16U) {
+      const WmmaBf16x16 a_hi =
+          LoadBf16Frag(w_sh[0] + wr * kPitch + kk, kPitch, lane);
+      const WmmaBf16x16 a_mid =
+          LoadBf16Frag(w_sh[1] + wr * kPitch + kk, kPitch, lane);
+      const WmmaBf16x16 a_lo =
+          LoadBf16Frag(w_sh[2] + wr * kPitch + kk, kPitch, lane);
+#pragma unroll
+      for (int f = 0; f < 2; ++f) {
+        const uint32_t toff =
+            (wt + 16U * static_cast<uint32_t>(f)) * kPitch + kk;
+        const WmmaBf16x16 b_lo = LoadBf16Frag(x_sh[2] + toff, kPitch, lane);
+        acc[f] =
+            __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_hi, b_lo, acc[f]);
+        const WmmaBf16x16 b_mid = LoadBf16Frag(x_sh[1] + toff, kPitch, lane);
+        acc[f] =
+            __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_mid, b_mid, acc[f]);
+        acc[f] =
+            __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_hi, b_mid, acc[f]);
+        const WmmaBf16x16 b_hi = LoadBf16Frag(x_sh[0] + toff, kPitch, lane);
+        acc[f] =
+            __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_lo, b_hi, acc[f]);
+        acc[f] =
+            __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_mid, b_hi, acc[f]);
+        acc[f] =
+            __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_hi, b_hi, acc[f]);
+      }
+    }
+#pragma unroll
+    for (int f = 0; f < 2; ++f) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        s[f][e] += acc[f][e];
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int f = 0; f < 2; ++f) {
+    const uint32_t gt = t0 + wt + 16U * static_cast<uint32_t>(f) + (lane & 15U);
+    if (gt < n) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const uint32_t gr =
+            r0 + wr + 2U * static_cast<uint32_t>(e) + (lane >> 4);
+        if (gr < m)
+          out[static_cast<size_t>(gt) * m + gr] = s[f][e];
+      }
+    }
+  }
+}
+
 }  // namespace
 
 // ---- Draft screening head (E43, after ds41 E139) ----------------------------
@@ -3117,6 +3387,12 @@ int glm53_gemm_f32_narrow(const float* W, const void* x, float* out, uint32_t M,
     return 0;
   if (K % 16 != 0)
     return 1;
+  if (x_half && n >= 32 && K % 32 == 0) {
+    const dim3 grid((M + 31U) / 32U, (n + 63U) / 64U);
+    GemmF32NarrowHalfWmmaKernel<<<grid, 256, 0, stream>>>(
+        W, static_cast<const uint16_t*>(x), out, M, K, n);
+    return LaunchStatus();
+  }
   const dim3 grid((M + 31U) / 32U, (n + 31U) / 32U);
   if (x_half)
     GemmF32NarrowKernel<true><<<grid, 64, 0, stream>>>(W, x, out, M, K, n);
@@ -3160,6 +3436,12 @@ int glm53_matvec_small(int type, const void* W, const float* x, float* out,
   if (type == 0 && n > 16 && M <= 32 && K % 16 == 0) {
     return glm53_gemm_f32_narrow(static_cast<const float*>(W), x, out, M, K, n,
                                  0, stream);
+  }
+  if (type == 0 && n >= 32 && K % 32 == 0) {
+    const dim3 grid((M + 63U) / 64U, (n + 63U) / 64U);
+    GemmF32TiledBf16WmmaKernel<<<grid, 256, 0, stream>>>(
+        static_cast<const float*>(W), x, out, M, K, n);
+    return LaunchStatus();
   }
   if (type == 0 && n > 16 && K % 16 == 0) {
     const dim3 grid((M + 63U) / 64U, (n + 63U) / 64U);

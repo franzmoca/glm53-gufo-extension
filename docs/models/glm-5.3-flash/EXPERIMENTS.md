@@ -2199,3 +2199,36 @@ process per arm, ABBA:
 
 Greedy replies and speculation (`74/99`, 53 cycles) identical across all 4 arms;
 `glm53flash_mla_wmma_test` green (`max_abs=2.98e-08` on `causal2q`). Kept.
+
+## E65 — Split-precision FP16/BF16 WMMA for FP32 prefill GEMMs: +3.47% prefill
+
+In the `rocprofv3` 13,958-token Bartowski IQ3_XXS prefill trace, scalar VALU FP32 GEMMs took
+1,989 ms (7.0% of prefill): `GemmF32NarrowKernel<true>` (`hc_attn_fn` /
+`hc_ffn_fn`, `M=24, K=16384`, FP16 activations) 1,433 ms (5.0%) and
+`GemmF32TiledKernel` (router `ffn_gate_inp` and indexer, F32 activations) 557 ms
+(1.9%).
+
+Added two split-precision WMMA kernels in `kernels/rocm/glm53_ops.hip.cpp`
+(after `ds41`'s 3-part BF16 split WMMA):
+
+- `GemmF32NarrowHalfWmmaKernel` (`x_half=1, n>=32, K%32==0`): splits F32 `W`
+  into `(hi, lo)` FP16 (22-bit mantissa) in LDS and runs 2 FP16 WMMAs per K=16
+  step against the exact FP16 activations. Verified against CPU FP64 on
+  `M=24, K=1024, N=130`: `max_err=6.59e-7, rel=2.34e-7`.
+- `GemmF32TiledBf16WmmaKernel` (`type=0, n>=32, K%32==0`): splits both F32 `W`
+  and `X` into 3 BF16 parts `(hi, mid, lo)` (full 24-bit FP32 mantissa) and
+  runs 6 BF16 WMMAs per K=16 step. Verified against CPU FP64 on
+  `M=288, K=1024, N=130`: `max_err=1.20e-6, rel=4.05e-7`.
+
+Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release `result/bin/gufo`,
+13,958-token real-text prompt then 128 greedy tokens (`--think off`), fresh
+process per arm, ABBA:
+
+| | Baseline (E64) | E65 | Delta |
+| --- | ---: | ---: | ---: |
+| Prefill (13,958 tok) | 500.67 / 495.86 (498.27 tok/s) | 514.33 / 516.76 (515.55 tok/s) | **+3.47%** |
+
+The two E65 arms produce identical replies (`spec=73/102`, 54 cycles); against
+E64, the 1-ULP tree-vs-sequential FP32 reduction order flips one near-tied
+token at position 35 after 13,958 prompt tokens (both coherent, well within
+FP32 precision). All 9 `glm53flash.*` tests green. Kept.
