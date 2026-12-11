@@ -60,8 +60,12 @@ public:
   /// SHA-256 of the whole sidecar, computed once.
   [[nodiscard]] const std::string& identity() const;
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
+  /// Device bytes needed when uploaded (weight slab plus GEMM workspace).
+  [[nodiscard]] std::size_t WeightBytes() const noexcept;
   /// Upload the weights now instead of in the first Encode.
   void Upload();
+  /// Release device weights and GEMM workspace while keeping tuned plans.
+  void Unload();
   /// The layout of an image of this size under the sidecar's pixel budget.
   [[nodiscard]] Layout LayoutOf(std::uint32_t width,
                                 std::uint32_t height) const;

@@ -43,6 +43,29 @@ __global__ void Bf16ToHalf(std::uint16_t* data, std::size_t count) {
   data[i] = __builtin_bit_cast(std::uint16_t, ToAct(v));
 }
 
+/// dst[i] += src[i].
+__global__ void AddInPlace(float* dst, const float* src, std::size_t count) {
+  const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  if (i < count)
+    dst[i] += src[i];
+}
+
+/// Transpose the F32 merger [o][c][dy*2+dx] into binary16
+/// [o][(dy*2+dx)*1024+c].
+__global__ void TransposeMergerToHalf(const float* src, _Float16* dst,
+                                      std::uint32_t width) {
+  constexpr std::size_t kPatches = kMerge * kMerge;
+  const std::size_t total = std::size_t{width} * kHidden * kPatches;
+  const std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  if (i >= total)
+    return;
+  const std::size_t o = i / (kHidden * kPatches);
+  const std::size_t rem = i % (kHidden * kPatches);
+  const std::size_t p = rem / kHidden;
+  const std::size_t c = rem % kHidden;
+  dst[i] = ToAct(src[(o * kHidden + c) * kPatches + p]);
+}
+
 constexpr unsigned kThreads = 256;
 constexpr unsigned kQkv = 3 * kHidden;
 constexpr unsigned kGateUp = 2 * kFfn;
@@ -86,7 +109,8 @@ struct Allocation {
   void* data{nullptr};
   Allocation() = default;
   explicit Allocation(std::size_t bytes) {
-    Check(hip::AllocateDevice(&data, bytes));
+    if (bytes > 0)
+      Check(hip::AllocateDevice(&data, bytes));
   }
   ~Allocation() {
     if (data != nullptr)
@@ -130,6 +154,8 @@ public:
       (void)hipblasLtDestroy(handle_);
   }
 
+  static constexpr std::size_t kWorkspaceBytes = std::size_t{32} << 20;
+
   /// Picks the solutions on a representative shape; false when hipBLASLt
   /// is unusable, and Run then always returns false.
   bool Tune(hipStream_t stream) {
@@ -141,7 +167,20 @@ public:
     bool any = false;
     for (const Kind kind : {Kind{HIP_R_32F, false}, Kind{HIP_R_16F, true}})
       any = Tune(stream, kind) || any;
+    if (!any)
+      workspace_ = {};
     return any;
+  }
+
+  void EnsureWorkspace() {
+    if (workspace_.data == nullptr)
+      workspace_ = Allocation(kWorkspaceBytes);
+  }
+
+  void ReleaseWorkspace() { workspace_ = {}; }
+
+  [[nodiscard]] std::size_t WorkspaceBytes() const noexcept {
+    return workspace_.data != nullptr ? kWorkspaceBytes : 0;
   }
 
   /// y of type `type` (FP32 or binary16); `bias` may be null. False when no
@@ -173,7 +212,6 @@ public:
   }
 
 private:
-  static constexpr std::size_t kWorkspaceBytes = std::size_t{32} << 20;
   static constexpr int kCandidates = 16;
 
   struct Kind {
@@ -680,24 +718,41 @@ __global__ void LayerNormGeluHalf(const float* x, const float* weight,
 }  // namespace
 
 struct Encoder::Impl {
+  static constexpr std::size_t kSlabAlign = 256;
+
+  static std::size_t AlignUp(std::size_t n) noexcept {
+    return (n + kSlabAlign - 1) & ~(kSlabAlign - 1);
+  }
+
   struct Layer {
-    Allocation qkv, out, gate_up, down;
-    Allocation ln1, qkv_bias, q_norm, k_norm, out_bias, ln2, gate_up_bias,
-        down_bias;
+    _Float16 *qkv{nullptr}, *out{nullptr}, *gate_up{nullptr}, *down{nullptr};
+    float *ln1{nullptr}, *qkv_bias{nullptr}, *q_norm{nullptr}, *k_norm{nullptr},
+        *out_bias{nullptr}, *ln2{nullptr}, *gate_up_bias{nullptr},
+        *down_bias{nullptr};
   };
 
   std::unique_ptr<core::GgufReader> reader;
   Weights weights;
+  std::size_t slab_bytes{0};
   std::string identity;
   std::once_flag identity_once;
   std::atomic<std::size_t> resident_bytes{0};
   hipStream_t stream{nullptr};
   hipblasHandle_t blas{nullptr};
   std::unique_ptr<LtGemm> lt;
+  bool lt_tuned{false};
   bool uploaded{false};
-  std::size_t uploaded_bytes{0};
-  Allocation patch, patch_bias, post_ln, merger, merger_bias, fc, post_norm,
-      post_norm_bias, gate_up, down;
+  Allocation weights_slab;
+  float* patch{nullptr};
+  float* patch_bias{nullptr};
+  float* post_ln{nullptr};
+  _Float16* merger{nullptr};
+  float* merger_bias{nullptr};
+  _Float16* fc{nullptr};
+  float* post_norm{nullptr};
+  float* post_norm_bias{nullptr};
+  _Float16* gate_up{nullptr};
+  _Float16* down{nullptr};
   std::vector<Layer> layers;
 
   static std::unique_ptr<core::GgufReader> OpenReader(
@@ -709,13 +764,55 @@ struct Encoder::Impl {
     return reader;
   }
 
+  static std::size_t ComputeSlabBytes(const Weights& W) noexcept {
+    std::size_t offset = 0;
+    const auto add = [&](std::size_t bytes) {
+      offset = AlignUp(offset + bytes);
+    };
+    // Contiguous BF16 -> binary16 group (converted with one Bf16ToHalf launch).
+    for (unsigned l = 0; l < kLayers; ++l) {
+      const LayerTensors& T = W.layers[l];
+      add(T.qkv->size_bytes);
+      add(T.out->size_bytes);
+      add(T.gate->size_bytes + T.up->size_bytes);
+      add(T.down->size_bytes);
+    }
+    add(W.fc->size_bytes);
+    add(W.gate->size_bytes + W.up->size_bytes);
+    add(W.down->size_bytes);
+    // F32 weights/biases and transposed FP16 merger.
+    add(W.patch0->size_bytes);
+    add(W.patch_bias->size_bytes);
+    for (unsigned l = 0; l < kLayers; ++l) {
+      const LayerTensors& T = W.layers[l];
+      add(T.ln1->size_bytes);
+      add(T.qkv_bias->size_bytes);
+      add(T.q_norm->size_bytes);
+      add(T.k_norm->size_bytes);
+      add(T.out_bias->size_bytes);
+      add(T.ln2->size_bytes);
+      add(T.gate_bias->size_bytes + T.up_bias->size_bytes);
+      add(T.down_bias->size_bytes);
+    }
+    add(W.post_ln->size_bytes);
+    add(std::size_t{W.output_width} * kMerge * kMerge * kHidden *
+        sizeof(_Float16));
+    add(W.merger_bias->size_bytes);
+    add(W.post_norm->size_bytes);
+    add(W.post_norm_bias->size_bytes);
+    return offset;
+  }
+
   Impl(const std::filesystem::path& path, std::uint32_t width)
-      : reader(OpenReader(path)), weights(Weights::Resolve(*reader, width)) {}
+      : reader(OpenReader(path)),
+        weights(Weights::Resolve(*reader, width)),
+        slab_bytes(ComputeSlabBytes(weights)) {}
 
   ~Impl() {
     if (stream != nullptr)
       (void)hipStreamSynchronize(stream);
     layers.clear();
+    weights_slab = {};
     lt.reset();
     if (blas != nullptr)
       (void)hipblasDestroy(blas);
@@ -723,42 +820,31 @@ struct Encoder::Impl {
       (void)hipStreamDestroy(stream);
   }
 
-  /// Host bytes to a new device buffer (synchronously: `bytes` may die).
-  Allocation UploadBytes(const void* data, std::size_t bytes) {
-    Allocation buffer(bytes);
-    Check(hipMemcpyAsync(buffer.data, data, bytes, hipMemcpyHostToDevice,
-                         stream));
-    Check(hipStreamSynchronize(stream));
-    uploaded_bytes += bytes;
-    return buffer;
+  void ClearPointers() {
+    layers.clear();
+    patch = nullptr;
+    patch_bias = nullptr;
+    post_ln = nullptr;
+    merger = nullptr;
+    merger_bias = nullptr;
+    fc = nullptr;
+    post_norm = nullptr;
+    post_norm_bias = nullptr;
+    gate_up = nullptr;
+    down = nullptr;
   }
 
-  Allocation Upload(std::initializer_list<const core::GgufTensorInfo*> parts) {
-    std::size_t bytes = 0;
-    for (const auto* part : parts)
-      bytes += part->size_bytes;
-    Allocation buffer(bytes);
-    std::size_t offset = 0;
-    for (const auto* part : parts) {
-      Check(hipMemcpyAsync(static_cast<char*>(buffer.data) + offset, part->data,
-                           part->size_bytes, hipMemcpyHostToDevice, stream));
-      offset += part->size_bytes;
-    }
-    uploaded_bytes += bytes;
-    return buffer;
-  }
-
-  /// BF16 GEMM weights, uploaded back to back and converted to binary16.
-  Allocation UploadHalf(
-      std::initializer_list<const core::GgufTensorInfo*> parts) {
-    std::size_t bytes = 0;
-    for (const auto* part : parts)
-      bytes += part->size_bytes;
-    Allocation buffer = Upload(parts);
-    const std::size_t count = bytes / 2;
-    Bf16ToHalf<<<Blocks(count), kThreads, 0, stream>>>(
-        static_cast<std::uint16_t*>(buffer.data), count);
-    return buffer;
+  void UnloadWeights() {
+    if (!uploaded)
+      return;
+    if (stream != nullptr)
+      Check(hipStreamSynchronize(stream));
+    ClearPointers();
+    weights_slab = {};
+    if (lt != nullptr)
+      lt->ReleaseWorkspace();
+    resident_bytes.store(0);
+    uploaded = false;
   }
 
   void UploadWeights() {
@@ -769,66 +855,100 @@ struct Encoder::Impl {
     if (blas == nullptr)
       CheckBlas(hipblasCreate(&blas));
     CheckBlas(hipblasSetStream(blas, stream));
-    if (lt == nullptr) {
+    if (!lt_tuned) {
       lt = std::make_unique<LtGemm>();
       if (!lt->Tune(stream))
         lt.reset();
+      lt_tuned = true;
+    } else if (lt != nullptr) {
+      lt->EnsureWorkspace();
     }
-    uploaded_bytes = 0;
     const Weights& W = weights;
-    // The two frames of a still image see the same pixels: one kernel.
-    {
-      std::vector<float> sum(std::size_t{kHidden} * kPatchValues);
-      const auto* a = static_cast<const float*>(W.patch0->data);
-      const auto* b = static_cast<const float*>(W.patch1->data);
-      for (std::size_t i = 0; i < sum.size(); ++i)
-        sum[i] = a[i] + b[i];
-      patch = UploadBytes(sum.data(), sum.size() * sizeof(float));
-    }
-    patch_bias = Upload({W.patch_bias});
+    Allocation slab(slab_bytes);
+    char* const base = slab.As<char>();
+    std::size_t offset = 0;
+    const auto alloc = [&](std::size_t bytes) -> char* {
+      char* ptr = base + offset;
+      offset = AlignUp(offset + bytes);
+      return ptr;
+    };
+    const auto copy_parts =
+        [&](std::initializer_list<const core::GgufTensorInfo*> parts) -> char* {
+      std::size_t bytes = 0;
+      for (const auto* part : parts)
+        bytes += part->size_bytes;
+      char* dst = alloc(bytes);
+      std::size_t pos = 0;
+      for (const auto* part : parts) {
+        Check(hipMemcpyAsync(dst + pos, part->data, part->size_bytes,
+                             hipMemcpyHostToDevice, stream));
+        pos += part->size_bytes;
+      }
+      return dst;
+    };
+
     layers.clear();
     layers.resize(kLayers);
+
+    // 1. Upload all BF16 linear weights contiguously and convert in one pass.
+    const std::size_t bf16_begin = offset;
     for (unsigned l = 0; l < kLayers; ++l) {
       const LayerTensors& T = W.layers[l];
       Layer& L = layers[l];
-      L.qkv = UploadHalf({T.qkv});
-      L.out = UploadHalf({T.out});
-      L.gate_up = UploadHalf({T.gate, T.up});
-      L.down = UploadHalf({T.down});
-      L.ln1 = Upload({T.ln1});
-      L.qkv_bias = Upload({T.qkv_bias});
-      L.q_norm = Upload({T.q_norm});
-      L.k_norm = Upload({T.k_norm});
-      L.out_bias = Upload({T.out_bias});
-      L.ln2 = Upload({T.ln2});
-      L.gate_up_bias = Upload({T.gate_bias, T.up_bias});
-      L.down_bias = Upload({T.down_bias});
+      L.qkv = reinterpret_cast<_Float16*>(copy_parts({T.qkv}));
+      L.out = reinterpret_cast<_Float16*>(copy_parts({T.out}));
+      L.gate_up = reinterpret_cast<_Float16*>(copy_parts({T.gate, T.up}));
+      L.down = reinterpret_cast<_Float16*>(copy_parts({T.down}));
     }
-    post_ln = Upload({W.post_ln});
-    // The merger [o][c][dy][dx] as a GEMM over a block's four patches,
-    // [o][(dy * 2 + dx) * 1024 + c], in binary16.
-    {
-      const std::size_t width = W.output_width;
-      constexpr std::size_t kIn = kMerge * kMerge * kHidden;
-      std::vector<_Float16> half(width * kIn);
-      const auto* m = static_cast<const float*>(W.merger->data);
-      for (std::size_t o = 0; o < width; ++o)
-        for (std::size_t c = 0; c < kHidden; ++c)
-          for (std::size_t p = 0; p < kMerge * kMerge; ++p) {
-            const float v = m[(o * kHidden + c) * kMerge * kMerge + p];
-            half[o * kIn + p * kHidden + c] =
-                static_cast<_Float16>(std::clamp(v, -65504.0F, 65504.0F));
-          }
-      merger = UploadBytes(half.data(), half.size() * sizeof(_Float16));
+    fc = reinterpret_cast<_Float16*>(copy_parts({W.fc}));
+    gate_up = reinterpret_cast<_Float16*>(copy_parts({W.gate, W.up}));
+    down = reinterpret_cast<_Float16*>(copy_parts({W.down}));
+    const std::size_t bf16_end = offset;
+    const std::size_t bf16_count = (bf16_end - bf16_begin) / 2;
+    Bf16ToHalf<<<Blocks(bf16_count), kThreads, 0, stream>>>(
+        reinterpret_cast<std::uint16_t*>(base + bf16_begin), bf16_count);
+
+    // 2. Patch embedding (sum of the two still-image temporal kernels),
+    // F32 norms/biases, and transposed binary16 merger.
+    Allocation staging(std::max(W.merger->size_bytes, W.patch1->size_bytes));
+    patch = reinterpret_cast<float*>(copy_parts({W.patch0}));
+    Check(hipMemcpyAsync(staging.data, W.patch1->data, W.patch1->size_bytes,
+                         hipMemcpyHostToDevice, stream));
+    const std::size_t patch_elems = std::size_t{kHidden} * kPatchValues;
+    AddInPlace<<<Blocks(patch_elems), kThreads, 0, stream>>>(
+        patch, staging.As<float>(), patch_elems);
+    patch_bias = reinterpret_cast<float*>(copy_parts({W.patch_bias}));
+    for (unsigned l = 0; l < kLayers; ++l) {
+      const LayerTensors& T = W.layers[l];
+      Layer& L = layers[l];
+      L.ln1 = reinterpret_cast<float*>(copy_parts({T.ln1}));
+      L.qkv_bias = reinterpret_cast<float*>(copy_parts({T.qkv_bias}));
+      L.q_norm = reinterpret_cast<float*>(copy_parts({T.q_norm}));
+      L.k_norm = reinterpret_cast<float*>(copy_parts({T.k_norm}));
+      L.out_bias = reinterpret_cast<float*>(copy_parts({T.out_bias}));
+      L.ln2 = reinterpret_cast<float*>(copy_parts({T.ln2}));
+      L.gate_up_bias =
+          reinterpret_cast<float*>(copy_parts({T.gate_bias, T.up_bias}));
+      L.down_bias = reinterpret_cast<float*>(copy_parts({T.down_bias}));
     }
-    merger_bias = Upload({W.merger_bias});
-    fc = UploadHalf({W.fc});
-    post_norm = Upload({W.post_norm});
-    post_norm_bias = Upload({W.post_norm_bias});
-    gate_up = UploadHalf({W.gate, W.up});
-    down = UploadHalf({W.down});
+    post_ln = reinterpret_cast<float*>(copy_parts({W.post_ln}));
+    const std::size_t merger_elems =
+        std::size_t{W.output_width} * kMerge * kMerge * kHidden;
+    merger =
+        reinterpret_cast<_Float16*>(alloc(merger_elems * sizeof(_Float16)));
+    Check(hipMemcpyAsync(staging.data, W.merger->data, W.merger->size_bytes,
+                         hipMemcpyHostToDevice, stream));
+    TransposeMergerToHalf<<<Blocks(merger_elems), kThreads, 0, stream>>>(
+        staging.As<float>(), merger, W.output_width);
+    merger_bias = reinterpret_cast<float*>(copy_parts({W.merger_bias}));
+    post_norm = reinterpret_cast<float*>(copy_parts({W.post_norm}));
+    post_norm_bias = reinterpret_cast<float*>(copy_parts({W.post_norm_bias}));
+
+    Check(hipGetLastError());
     Check(hipStreamSynchronize(stream));
-    resident_bytes.store(uploaded_bytes);
+    weights_slab = std::move(slab);
+    resident_bytes.store(slab_bytes +
+                         (lt != nullptr ? lt->WorkspaceBytes() : 0));
     uploaded = true;
   }
 
@@ -837,17 +957,16 @@ struct Encoder::Impl {
   /// GEMM added it (in FP32, before rounding y); false leaves it to the
   /// caller.
   template<class Out>
-  bool Gemm(const Allocation& w, const Act* x, Out* y, unsigned rows,
-            unsigned out, unsigned in, const float* bias = nullptr) {
+  bool Gemm(const void* w, const Act* x, Out* y, unsigned rows, unsigned out,
+            unsigned in, const float* bias = nullptr) {
     const hipDataType type = std::is_same_v<Out, float> ? HIP_R_32F : HIP_R_16F;
-    if (lt != nullptr &&
-        lt->Run(w.data, x, y, type, bias, rows, out, in, stream)) {
+    if (lt != nullptr && lt->Run(w, x, y, type, bias, rows, out, in, stream)) {
       return bias != nullptr;
     }
     constexpr float alpha = 1, beta = 0;
     CheckBlas(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, out, rows, in,
-                            &alpha, w.data, HIP_R_16F, in, x, HIP_R_16F, in,
-                            &beta, y, type, out, HIPBLAS_COMPUTE_32F,
+                            &alpha, w, HIP_R_16F, in, x, HIP_R_16F, in, &beta,
+                            y, type, out, HIPBLAS_COMPUTE_32F,
                             HIPBLAS_GEMM_DEFAULT));
     return false;
   }
@@ -891,8 +1010,16 @@ std::size_t Encoder::ResidentBytes() const noexcept {
   return impl_->resident_bytes.load();
 }
 
+std::size_t Encoder::WeightBytes() const noexcept {
+  return impl_->slab_bytes + LtGemm::kWorkspaceBytes;
+}
+
 void Encoder::Upload() {
   impl_->UploadWeights();
+}
+
+void Encoder::Unload() {
+  impl_->UnloadWeights();
 }
 
 Layout Encoder::LayoutOf(std::uint32_t width, std::uint32_t height) const {
@@ -1005,12 +1132,11 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
       norm);
   constexpr float one = 1, zero = 0;
   CheckBlas(hipblasSgemm(I.blas, HIPBLAS_OP_T, HIPBLAS_OP_N, kHidden, count,
-                         kPatchValues, &one, I.patch.As<float>(), kPatchValues,
+                         kPatchValues, &one, I.patch, kPatchValues,
                          work.As<float>(), kPatchValues, &zero,
                          hidden.As<float>(), kHidden));
   AddBias<<<Blocks(std::size_t{count} * kHidden), kThreads, 0, stream>>>(
-      hidden.As<float>(), I.patch_bias.As<float>(), kHidden,
-      std::size_t{count} * kHidden);
+      hidden.As<float>(), I.patch_bias, kHidden, std::size_t{count} * kHidden);
   observe("patch_bias", hidden.As<float>(), std::size_t{count} * kHidden);
 
   auto* q = qkv.As<_Float16>();
@@ -1024,30 +1150,26 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     check_cancelled();
     const Impl::Layer& L = I.layers[l];
     RmsNormHalf<<<count, kThreads, 0, stream>>>(
-        hidden.As<float>(), L.ln1.As<float>(), normed.As<Act>(), nullptr,
-        kHidden);
-    const bool qkv_biased =
-        I.Gemm(L.qkv, normed.As<Act>(), work.As<Narrow>(), count, kQkv, kHidden,
-               L.qkv_bias.As<float>());
+        hidden.As<float>(), L.ln1, normed.As<Act>(), nullptr, kHidden);
+    const bool qkv_biased = I.Gemm(L.qkv, normed.As<Act>(), work.As<Narrow>(),
+                                   count, kQkv, kHidden, L.qkv_bias);
     QkvPost<<<count * kHeads, 96, 0, stream>>>(
-        work.As<Narrow>(), qkv_biased ? nullptr : L.qkv_bias.As<float>(),
-        L.q_norm.As<float>(), L.k_norm.As<float>(), cos, sin, patch_row,
-        patch_col, q, k, vt, padded);
+        work.As<Narrow>(), qkv_biased ? nullptr : L.qkv_bias, L.q_norm,
+        L.k_norm, cos, sin, patch_row, patch_col, q, k, vt, padded);
     FusedAttention<<<attention_grid, 32 * kAttentionWaves, 0, stream>>>(
         q, k, vt, attention.As<Act>(), count, padded);
     I.Gemm(L.out, attention.As<Act>(), work.As<float>(), count, kHidden,
            kHidden);
     AddBiasResidual<<<Blocks(std::size_t{count} * kHidden), kThreads, 0,
                       stream>>>(hidden.As<float>(), work.As<float>(),
-                                L.out_bias.As<float>(), kHidden,
+                                L.out_bias, kHidden,
                                 std::size_t{count} * kHidden);
     RmsNormHalf<<<count, kThreads, 0, stream>>>(
-        hidden.As<float>(), L.ln2.As<float>(), normed.As<Act>(), nullptr,
-        kHidden);
+        hidden.As<float>(), L.ln2, normed.As<Act>(), nullptr, kHidden);
     const bool gate_biased =
         I.Gemm(L.gate_up, normed.As<Act>(), work.As<Narrow>(), count, kGateUp,
-               kHidden, L.gate_up_bias.As<float>());
-    const float* gate_bias = gate_biased ? nullptr : L.gate_up_bias.As<float>();
+               kHidden, L.gate_up_bias);
+    const float* gate_bias = gate_biased ? nullptr : L.gate_up_bias;
     SwiGluClamp<<<Blocks(std::size_t{count} * kFfn), kThreads, 0, stream>>>(
         work.As<Narrow>(), gate_bias,
         gate_bias != nullptr ? gate_bias + kFfn : nullptr, normed.As<Act>(),
@@ -1055,7 +1177,7 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
     I.Gemm(L.down, normed.As<Act>(), work.As<float>(), count, kHidden, kFfn);
     AddBiasResidual<<<Blocks(std::size_t{count} * kHidden), kThreads, 0,
                       stream>>>(hidden.As<float>(), work.As<float>(),
-                                L.down_bias.As<float>(), kHidden,
+                                L.down_bias, kHidden,
                                 std::size_t{count} * kHidden);
     observe("layer_out-" + std::to_string(l), hidden.As<float>(),
             std::size_t{count} * kHidden);
@@ -1063,7 +1185,7 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
 
   // post_ln; a block's four patch rows are one merger input row.
   RmsNormHalf<<<count, kThreads, 0, stream>>>(
-      hidden.As<float>(), I.post_ln.As<float>(), normed.As<Act>(),
+      hidden.As<float>(), I.post_ln, normed.As<Act>(),
       observer ? observed.As<float>() : nullptr, kHidden);
   observe("vit_out", observed.As<float>(), std::size_t{count} * kHidden);
   I.Gemm(I.merger, normed.As<Act>(), work.As<float>(), rows, width,
@@ -1071,12 +1193,12 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   // FC on the merged rows plus the merger bias, then LayerNorm and GELU.
   auto* half_rows = attention.As<Act>();  // rows * width <= count * kHidden
   ToHalfBias<<<Blocks(std::size_t{rows} * width), kThreads, 0, stream>>>(
-      work.As<float>(), I.merger_bias.As<float>(), half_rows, width,
+      work.As<float>(), I.merger_bias, half_rows, width,
       std::size_t{rows} * width);
   float* fc_out = work.As<float>() + std::size_t{rows} * width;
   I.Gemm(I.fc, half_rows, fc_out, rows, width, width);
   LayerNormGeluHalf<<<rows, kThreads, 0, stream>>>(
-      fc_out, I.post_norm.As<float>(), I.post_norm_bias.As<float>(), half_rows,
+      fc_out, I.post_norm, I.post_norm_bias, half_rows,
       observer ? observed.As<float>() : nullptr, width);
   observe("after_fc_proj", observed.As<float>(), std::size_t{rows} * width);
   I.Gemm(I.gate_up, half_rows, work.As<float>(), rows, 2 * kProjectorFfn,

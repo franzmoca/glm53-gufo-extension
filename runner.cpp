@@ -417,9 +417,11 @@ public:
                   std::uint32_t max_context, std::string artifact_fingerprint,
                   std::size_t sessions, bool use_mtp, std::uint32_t mtp_drafts,
                   std::size_t ram_share_bytes,
-                  std::shared_ptr<vision::Encoder> encoder)
+                  std::shared_ptr<vision::Encoder> encoder,
+                  bool vision_on_demand)
       : model_(std::move(model)),
         encoder_(std::move(encoder)),
+        vision_on_demand_(vision_on_demand),
         model_name_(std::move(model_name)),
         max_context_(max_context),
         sessions_(sessions),
@@ -673,11 +675,15 @@ public:
     std::string error;
     const bool ok = glm.session().Prefill(tokens.data(), tokens.size(), &error);
     glm.session().set_input_rows({});
-    if (!ok)
+    if (!ok) {
+      UnloadVisionIfOnDemand();
       throw std::runtime_error("GLM-5.3 Flash prefill failed: " + error);
+    }
     glm.set_position(offset + consumed);
-    return {.consumed_tokens = consumed,
-            .decode_ready = (offset + consumed == prompt.size())};
+    const bool decode_ready = (offset + consumed == prompt.size());
+    if (decode_ready)
+      UnloadVisionIfOnDemand();
+    return {.consumed_tokens = consumed, .decode_ready = decode_ready};
   }
 
   [[nodiscard]] TextDecodeSelection SelectNext(
@@ -1045,14 +1051,29 @@ private:
                             .max_pixels = weights.max_pixels});
   }
 
+  void UnloadVisionIfOnDemand() const {
+    if (!vision_on_demand_ || encoder_ == nullptr ||
+        encoder_->ResidentBytes() == 0) {
+      return;
+    }
+    const std::lock_guard lock(encode_mutex_);
+    if (encoder_->ResidentBytes() == 0)
+      return;
+    encoder_->Unload();
+    if (auto* store = model_->expert_store())
+      (void)store->Restore();
+  }
+
   /// Encodes the images whose rows fall in [begin, end) and points the
   /// decoder at them; embeddings of images ending before `end` are dropped
   /// after use by the next call.
   void SetInputRows(Glm53TextRunnerState& glm, std::size_t begin,
                     std::size_t end) const {
     const vision::Prompt* images = glm.images();
-    if (images == nullptr)
+    if (images == nullptr) {
+      UnloadVisionIfOnDemand();
       return;
+    }
     auto& embeddings = glm.embeddings();
     std::vector<Decoder::InputRows> rows;
     for (std::size_t i = 0; i < images->images.size(); ++i) {
@@ -1067,12 +1088,29 @@ private:
         break;
       if (embeddings[i] == nullptr) {
         const std::lock_guard lock(encode_mutex_);
-        const core::Image canvas = vision::Canvas(*image.image, image.layout);
-        embeddings[i] = encoder_->Encode(canvas);
+        if (vision_on_demand_ && encoder_->ResidentBytes() == 0) {
+          if (auto* store = model_->expert_store())
+            (void)store->Release(encoder_->WeightBytes());
+        }
+        try {
+          const core::Image canvas = vision::Canvas(*image.image, image.layout);
+          embeddings[i] = encoder_->Encode(canvas);
+        } catch (...) {
+          if (vision_on_demand_) {
+            encoder_->Unload();
+            if (auto* store = model_->expert_store())
+              (void)store->Restore();
+          }
+          throw;
+        }
       }
       rows.push_back({static_cast<std::uint32_t>(first),
                       static_cast<std::uint32_t>(image.layout.rows()),
                       embeddings[i]->data()});
+    }
+    if (vision_on_demand_ &&
+        (images->images.empty() || images->images.back().position < end)) {
+      UnloadVisionIfOnDemand();
     }
     glm.session().set_input_rows(std::move(rows));
   }
@@ -1134,6 +1172,7 @@ private:
 
   std::shared_ptr<Model> model_;
   std::shared_ptr<vision::Encoder> encoder_;
+  bool vision_on_demand_{false};
   mutable std::mutex encode_mutex_;
   std::string model_name_;
   std::uint32_t max_context_;
@@ -1303,11 +1342,13 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
         reader->GetMetadataString("general.name").value_or("GLM 5.3 Flash"));
     auto encoder = vision::Encoder::Open(
         options.model_path, options.vision_model_path, model->config().d_model);
-    // When streaming experts without an explicit --mmproj, defer the 1.13 GiB
-    // vision weight upload until the first image prompt so text-only workloads
-    // keep that memory for the expert cache.
-    if (encoder != nullptr && (model->expert_store() == nullptr ||
-                               !options.vision_model_path.empty())) {
+    // When streaming experts without an explicit --mmproj, load the 1.16 GiB
+    // vision tower on demand for image prefill and unload it afterwards so the
+    // expert cache keeps that memory during text generation.
+    const bool vision_on_demand = encoder != nullptr &&
+                                  model->expert_store() != nullptr &&
+                                  options.vision_model_path.empty();
+    if (encoder != nullptr && !vision_on_demand) {
       encoder->Upload();
       (void)encoder->identity();
     }
@@ -1333,7 +1374,7 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
         std::move(model), name, max_context, std::move(model_fingerprint),
         options.session_count, use_mtp,
         static_cast<std::uint32_t>(mtp_drafts_opt), ram_share,
-        std::move(encoder));
+        std::move(encoder), vision_on_demand);
   } catch (const std::exception& e) {
     set_error(std::string("GLM-5.3 Flash runner init failed: ") + e.what());
     return nullptr;
