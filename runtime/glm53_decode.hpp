@@ -274,7 +274,7 @@ private:
   static ExpertWeights Experts(const LayerWeights& L,
                                const void* const* tables);
   bool RoutedF16(const LayerWeights& L, const void* const* tables,
-                 const std::int32_t* plan_ids = nullptr);
+                 const std::int32_t* plan_ids = nullptr, bool wait_down = true);
   bool Routed(const DeviceTensor& w, const float* x, const std::int32_t* ids,
               float* y, int M, int K, int tokens, int used, int n_expert = 0);
   bool HcPre(const DeviceTensor& fn, const DeviceTensor& scale,

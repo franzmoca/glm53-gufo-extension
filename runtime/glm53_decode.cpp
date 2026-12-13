@@ -39,6 +39,35 @@ std::uint32_t NUsed(const LayerWeights& L, const Config& c) {
   return L.n_expert_used != 0 ? L.n_expert_used : c.n_expert_used;
 }
 
+// Two-stage piece readiness: with a Gufo store that has it, Prepare returns
+// once the first `eager_pieces` pieces are in VRAM and WaitDeferred waits for
+// the rest before kernels read them. Upstream's store reads every piece
+// before Prepare returns, so both reduce to the plain calls there.
+bool StorePrepare(expert_stream::Store& store, std::uint32_t layer,
+                  const std::int32_t* routes, std::uint32_t n_tokens,
+                  const void** tables,
+                  bool (*overlap)(void*, const expert_stream::Overlap*),
+                  void* overlap_context, hipStream_t stream,
+                  std::uint32_t eager_pieces) {
+#ifdef GUFO_EXPERT_STORE_EAGER_PIECES
+  return store.Prepare(layer, routes, n_tokens, tables, overlap,
+                       overlap_context, nullptr, stream, eager_pieces);
+#else
+  (void)eager_pieces;
+  return store.Prepare(layer, routes, n_tokens, tables, overlap,
+                       overlap_context, nullptr, stream);
+#endif
+}
+bool StoreWaitDeferred(expert_stream::Store* store, hipStream_t stream) {
+#ifdef GUFO_EXPERT_STORE_EAGER_PIECES
+  return store == nullptr || store->WaitDeferred(stream);
+#else
+  (void)store;
+  (void)stream;
+  return true;
+#endif
+}
+
 }  // namespace
 
 DecoderScratch::~DecoderScratch() {
@@ -678,9 +707,10 @@ Decoder::ExpertWeights Decoder::Experts(const LayerWeights& L,
 // route_w * silu(min(gate, clamp)) * clamp(up), and the down projection runs
 // on those rows (FP16 kernel when it takes the type, else MMQ). y_ receives
 // the weighted rows. With `plan_ids` (the routes with other rows -1) only
-// those rows are computed and written.
+// those rows are computed and written. `wait_down` false skips the wait for
+// a deferred batch's down pieces (the cached experts' pass, inside Prepare).
 bool Decoder::RoutedF16(const LayerWeights& L, const void* const* tables,
-                        const std::int32_t* plan_ids) {
+                        const std::int32_t* plan_ids, bool wait_down) {
   const Config& c = model_.config();
   const std::uint32_t k = c.n_expert_used;
   const std::uint32_t dm = c.d_model;
@@ -724,6 +754,9 @@ bool Decoder::RoutedF16(const LayerWeights& L, const void* const* tables,
                                        L.clamp_exp, stream_) == 0
                    : glm53_swiglu(gate_, up_, act_, slots * fe, L.clamp_exp,
                                   stream_) == 0);
+  }
+  if (tables != nullptr && wait_down) {
+    ok = StoreWaitDeferred(model_.expert_store(), stream_) && ok;
   }
   if (down_f16) {
     ok = ok && glm53_routed_f16(
@@ -1184,7 +1217,10 @@ bool Decoder::ExpertGemv(const LayerWeights& L, const void* const* tables,
         return false;
       }
     }
-    (void)wait_down;
+    if (wait_down) {
+      if (!StoreWaitDeferred(model_.expert_store(), stream_))
+        return false;
+    }
     if (down_gemv) {
       return glm53_gemv_experts(L.ffn_down_exps.type, e.down, down_bytes, ids,
                                 slots, act_, c.d_ff_exp, 1, y_, dm, c.d_ff_exp,
@@ -1215,6 +1251,10 @@ bool Decoder::ExpertGemv(const LayerWeights& L, const void* const* tables,
                      stream_) != 0) {
       return false;
     }
+  }
+  if (wait_down) {
+    if (!StoreWaitDeferred(model_.expert_store(), stream_))
+      return false;
   }
   if (down_gemv) {
     return glm53_gemv_experts_grouped(
@@ -1418,16 +1458,20 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
         if (info->miss_rows == 0 || info->miss_rows == info->rows)
           return true;
         w.miss_ids = info->miss_ids;
-        return w.d->RoutedF16(*w.L, info->table, info->hit_ids);
+        return w.d->RoutedF16(*w.L, info->table, info->hit_ids,
+                              /*wait_down=*/false);
       }
       if (!w.split)
         return true;
       w.miss_ids = info->miss_ids;
       return w.d->ExpertGemv(*w.L, info->table, info->hit_ids, 0);
     };
-    ok = model_.expert_store()->Prepare(static_cast<std::uint32_t>(el), ids_,
-                                        n_, tables_store, overlap, &work,
-                                        nullptr, stream_);
+    const std::uint32_t eager_pieces =
+        ((n_ > kVerifyMax && RoutedF16Pair(L)) || (gemv && down_gemv)) ? 2u
+                                                                       : 0u;
+    ok = StorePrepare(*model_.expert_store(), static_cast<std::uint32_t>(el),
+                      ids_, n_, tables_store, overlap, &work, stream_,
+                      eager_pieces);
     tables = tables_store;
   }
   // The y_ rows' weights for the combine: fused gate/up kernels apply them.
@@ -1607,10 +1651,11 @@ bool Decoder::PrepareExperts(int il) {
   if (el < 0)
     return true;
   const LayerWeights& L = model_.layers()[static_cast<std::size_t>(il)];
+  const std::uint32_t eager_pieces = RoutedF16Pair(L) ? 2u : 0u;
   // Phase A predicted the block from its first slice's routes.
-  if (!model_.expert_store()->Prepare(static_cast<std::uint32_t>(el), ids_, n_,
-                                      layer_tables_, nullptr, nullptr, nullptr,
-                                      stream_)) {
+  if (!StorePrepare(*model_.expert_store(), static_cast<std::uint32_t>(el),
+                    ids_, n_, layer_tables_, nullptr, nullptr, stream_,
+                    eager_pieces)) {
     failed_ = true;
     return false;
   }
