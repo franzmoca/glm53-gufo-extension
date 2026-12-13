@@ -17,7 +17,13 @@ into Gufo's OpenAI-compatible server and CLI, with its own HIP kernels for
 - **A complete server.** Gufo's text API with reasoning, native tool calls,
   image input, and RAM and disk prompt caching.
 
-PERFORMANCE_TABLE
+Streamed `UD-Q3_K_XL`, tails on a second drive, served real text, greedy
+([BENCHMARKS.md](docs/models/glm-5.3-flash/BENCHMARKS.md)):
+
+| | Prefill, 1.7K tokens | Prefill, 18K tokens | Decode |
+| --- | ---: | ---: | ---: |
+| No drafting | 350 tok/s | 459 tok/s | 13.2 tok/s |
+| DFlash2 drafter | 329 tok/s | 450 tok/s | 21.7 tok/s |
 
 Maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
 [Report bugs here](https://github.com/franzmoca/glm53-gufo-extension/issues),

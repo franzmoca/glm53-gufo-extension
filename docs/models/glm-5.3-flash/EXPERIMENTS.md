@@ -2381,3 +2381,50 @@ against ~300 for the real text, so it leaves less read time to hide.
 
 Greedy replies identical across all arms, pinned and upstream; 9/9
 `glm53flash.*` tests green. Kept.
+
+## E71 — Upstream Gufo pin: prompt prefill -8 to -11%, decode unchanged without speculation
+
+The extension moved from the Gufo fork pin (`617680335`, upstream store plus
+this extension's store changes) to upstream Gufo main `55d5a8bf3`, without
+two-stage piece readiness (not in upstream's store API). Measured against
+the fork pin and against upstream main with each pending store change added:
+gufo-org/gufo#2017 (decode eviction keeps size classes, long prompts
+rebalance them), the wide prefetch merge (a prompt pass's per-slice wide
+predictions as one prefetch job), the APU group (coherent expert tables,
+routes and split, admission copies on their own stream) and two-stage piece
+readiness ([patches/gufo-expert-store-two-stage.patch](patches/gufo-expert-store-two-stage.patch)).
+
+Served streamed `UD-Q3_K_XL` with tails on a second drive (fitted cache),
+real text, greedy, fresh server per run after a page-cache drop, two runs
+per arm in balanced order, release builds. Prompts: 1,686 tokens (single
+pass), 18,038 tokens (sliced), 1,504 tokens with 256 decoded tokens.
+Replies identical across all arms; with DFlash2 (`Q4_K_M`) every arm accepted
+the same 173 drafts. Average of the two runs, tok/s:
+
+`--speculative off`:
+
+| Gufo | 1,686 | 18,038 | 1,504 | Decode |
+| --- | ---: | ---: | ---: | ---: |
+| Fork pin | 380.9 | 511.0 | 422.3 | 13.27 |
+| Upstream main | 350.2 (-8.1%) | 458.6 (-10.3%) | 420.7 (-0.4%) | 13.22 (-0.4%) |
+| + #2017 | 355.4 | 458.8 | 419.2 | 13.39 |
+| + wide merge | 353.9 | 492.6 | 415.9 | 13.37 |
+| + APU group | 353.3 | 492.8 | 414.6 | 13.46 |
+| + two-stage | 367.0 (-3.6%) | 500.6 (-2.0%) | 420.8 (-0.4%) | 13.46 (+1.4%) |
+
+DFlash2:
+
+| Gufo | 1,686 | 18,038 | 1,504 | Decode |
+| --- | ---: | ---: | ---: | ---: |
+| Fork pin | 357.9 | 506.3 | 388.0 | 22.70 |
+| Upstream main | 328.9 (-8.1%) | 449.9 (-11.1%) | 382.5 (-1.4%) | 21.67 (-4.5%) |
+| + #2017 + wide merge | 332.3 (-7.2%) | 484.1 (-4.4%) | 396.6 (+2.2%) | 22.24 (-2.0%) |
+
+Percentages are against the fork pin. The wide merge accounts for most of the
+long-prompt gap (+7.4%), two-stage for the largest share of the short-prompt
+one (+3.9%). With every change applied, prompt prefill stays 2-4% behind the
+fork pin; the fork's host-staged wide prefetch (256-row stage in coherent
+host memory) is the remaining store difference, not measured here.
+
+The published extension pins upstream main; the fork stays the faster
+target. Store work: [BACKLOG.md](BACKLOG.md) item 8.
