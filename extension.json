@@ -43,7 +43,7 @@
       "providers": [
         "glm53"
       ],
-      "help": "Most tokens embedded MTP (blk.45) drafts per step, 1 to 7 (default 2)"
+      "help": "Most tokens embedded MTP (blk.45) drafts per step, 1 to 7 (default 4)"
     },
     {
       "name": "--dfly-model",

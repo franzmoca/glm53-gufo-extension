@@ -2,8 +2,9 @@
 
 This repository is a Gufo source extension: the GLM-5.3 Flash engine (provider
 `glm53`, architecture `glm5-next`), its kernels, tools and documentation. The
-production target is Linux x86-64 AMD Strix Halo (`gfx1151`). The plan is
-[docs/models/glm-5.3-flash/PLAN.md](docs/models/glm-5.3-flash/PLAN.md).
+production target is Linux x86-64 AMD Strix Halo (`gfx1151`). The model, its
+builds, the code map and the correctness reference are in
+[docs/models/glm-5.3-flash/MODEL.md](docs/models/glm-5.3-flash/MODEL.md).
 
 ## Build
 
@@ -32,9 +33,11 @@ something the API lacks, change upstream Gufo first: one small PR with its
 
 ## Correctness
 
-llama.cpp's `glm5-next` (`src/models/glm5-next.cpp`, from `649dcb103`) on the
-same GGUF is the oracle. A kernel change keeps greedy tokens identical on the
-plan's prompt set and mean KL within the plan's gate; report the numbers.
+`tools/oracle/fp64_ref.py` (the same weights, every operation in float64) is
+the numeric reference; llama.cpp's `glm5-next` on the same GGUF is one more
+implementation measured against it. A kernel change keeps greedy replies
+identical and mean KL within the gate in MODEL.md "Correctness reference";
+report the numbers.
 
 ## Formatting
 
@@ -51,10 +54,10 @@ inconclusive.
 
 ## Documentation
 
-Model documentation lives in `docs/models/glm-5.3-flash/`: `PLAN.md`,
+Model documentation lives in `docs/models/glm-5.3-flash/`: `MODEL.md`,
 `EXPERIMENTS.md` (one `E<n>` section per experiment), `BACKLOG.md`,
-`BENCHMARKS.md`, `QUALITY.md`. Committed artifacts contain no usernames, host
-names or private paths.
+`BENCHMARKS.md`. Committed artifacts contain no usernames, host names or
+private paths, and describe fine-tunes by uploader and format, never by name.
 
 ## Development
 

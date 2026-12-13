@@ -1,7 +1,7 @@
 # GLM-5.3 Flash experiments
 
 Accuracy is measured against `tools/oracle/fp64_ref.py` (the quantized
-model's float64 forward, PLAN.md "Correctness oracle"). Any change of about
+model's float64 forward, MODEL.md "Correctness reference"). Any change of about
 1e-5 inside the model grows to a logits KL near 0.03 through near-tied expert
 choices, so ulp-level changes are judged by per-layer relative error
 (`compare_dump.py`, `l_out-N`), not by end KL. Prefill speed is the decode
@@ -69,7 +69,7 @@ the unit-lower-triangular correction system is inverted once per chunk and
 shared by the state rows, which split over four blocks per head. Against
 `glm53_kda_scan` it agrees to 1-2e-7 (state) and 3e-7 (outputs), including
 partial chunks and decays near the -5 bound (`tests/kda_chunk_test.cpp`, the
-PLAN's 1e-5 gate). It is slower: 24.7 ms against the scan's 19.1 ms for
+MODEL.md's 1e-5 gate). It is slower: 24.7 ms against the scan's 19.1 ms for
 64 heads x 2,048 tokens (`GLM53_KDA_BENCH=1`). A phase ablation found no
 dominant phase (each 2-6 ms, fixed overhead 1.2 ms): the kernel is latency
 bound at one 50 KB workgroup per CU. Prefill keeps the scan; the kernel is the

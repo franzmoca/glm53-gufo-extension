@@ -1,6 +1,6 @@
 // glm53_kda_chunk (chunked WY form) against glm53_kda_scan (the token
 // recurrence) from the same state: the final state and every output must
-// agree to 1e-5 relative (PLAN.md, P2).
+// agree to 1e-5 relative (docs/models/glm-5.3-flash/MODEL.md).
 
 #include <hip/hip_runtime.h>
 
