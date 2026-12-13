@@ -677,8 +677,11 @@ Decoder::ExpertWeights Decoder::Experts(const LayerWeights& L,
 // groups the slots by expert, the gate/up pair writes
 // route_w * silu(min(gate, clamp)) * clamp(up), and the down projection runs
 // on those rows (FP16 kernel when it takes the type, else MMQ). y_ receives
-// the weighted rows.
-bool Decoder::RoutedF16(const LayerWeights& L, const void* const* tables) {
+// the weighted rows. With `plan_ids` (the routes with other rows -1) only
+// those rows are computed and written. `wait_down` false skips the wait for
+// a deferred batch's down pieces (the cached experts' pass, inside Prepare).
+bool Decoder::RoutedF16(const LayerWeights& L, const void* const* tables,
+                        const std::int32_t* plan_ids, bool wait_down) {
   const Config& c = model_.config();
   const std::uint32_t k = c.n_expert_used;
   const std::uint32_t dm = c.d_model;
@@ -697,7 +700,8 @@ bool Decoder::RoutedF16(const LayerWeights& L, const void* const* tables) {
     return false;
   }
   const ExpertWeights e = Experts(L, tables);
-  bool ok = glm53_routed_plan_device(ids_, slots, c.n_expert, plan_rows_,
+  bool ok = glm53_routed_plan_device(plan_ids != nullptr ? plan_ids : ids_,
+                                     slots, c.n_expert, plan_rows_,
                                      plan_bounds_, plan_tiles_, stream_) == 0;
   if (fused_pair) {
     ok =
@@ -722,7 +726,7 @@ bool Decoder::RoutedF16(const LayerWeights& L, const void* const* tables) {
                    : glm53_swiglu(gate_, up_, act_, slots * fe, L.clamp_exp,
                                   stream_) == 0);
   }
-  if (tables != nullptr) {
+  if (tables != nullptr && wait_down) {
     if (auto* store = model_.expert_store())
       ok = store->WaitDeferred(stream_) && ok;
   }
@@ -1401,17 +1405,18 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
   // cache and returns the layer's per-piece tables, ordered on stream_.
   const void* tables_store[3] = {};
   const void* const* tables = nullptr;
-  // GEMV batches whose routes both hit and miss compute the cached experts'
-  // rows while the store reads the others (the misses are -1 in hit_ids and
+  // Batches whose routes both hit and miss compute the cached experts' rows
+  // while the store reads the others (the misses are -1 in hit_ids and
   // skipped), then the read experts' rows: every row sees the arithmetic of
-  // a single pass.
+  // a single pass. GEMV batches and FP16 prompt batches alike.
   struct Work {
     Decoder* d;
     const LayerWeights* L;
     int il;
     bool split;
+    bool prompt;
     const std::int32_t* miss_ids = nullptr;
-  } work{this, &L, il, gemv && down_gemv};
+  } work{this, &L, il, gemv && down_gemv, n_ > kVerifyMax && RoutedF16Pair(L)};
   if (part == FfnPart::kExperts) {
     // A sliced pass prepared the layer over the whole pass.
     if (model_.expert_layer(il) >= 0)
@@ -1421,7 +1426,16 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
       auto& w = *static_cast<Work*>(context);
       // First the next layer's prediction, so its ids land early.
       w.d->PredictNext(w.il, info != nullptr && info->miss_rows > 0);
-      if (!w.split || info == nullptr || info->hit_ids == nullptr)
+      if (info == nullptr || info->hit_ids == nullptr)
+        return true;
+      if (w.prompt) {
+        if (info->miss_rows == 0 || info->miss_rows == info->rows)
+          return true;
+        w.miss_ids = info->miss_ids;
+        return w.d->RoutedF16(*w.L, info->table, info->hit_ids,
+                              /*wait_down=*/false);
+      }
+      if (!w.split)
         return true;
       w.miss_ids = info->miss_ids;
       return w.d->ExpertGemv(*w.L, info->table, info->hit_ids, 0);
@@ -1438,7 +1452,7 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
   const bool fused_pair = L.ffn_gate_exps.type == L.ffn_up_exps.type;
   const float* combine_w = weights_;
   if (ok && n_ > kVerifyMax && RoutedF16Pair(L)) {
-    ok = RoutedF16(L, tables);
+    ok = RoutedF16(L, tables, work.miss_ids);
     if (fused_pair && glm53_routed_f16_pair_type(L.ffn_gate_exps.type))
       combine_w = ones_;
   } else if (ok && gemv) {

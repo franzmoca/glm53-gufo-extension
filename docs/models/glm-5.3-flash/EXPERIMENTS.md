@@ -2336,3 +2336,48 @@ off`), fresh process per arm, ABBA:
 
 Greedy replies and speculation (`170/323`, 200 cycles) bit-identical across all
 4 arms; 9/9 `glm53flash.*` tests green. Kept.
+
+## E70 — Cached experts' FFN during single-pass prompt reads: -3.5% short-prompt prefill
+
+The streamed store calls `Decoder::Ffn`'s overlap callback once per `Prepare`,
+while its readers fetch the batch's missing experts, with hit-only tables and
+the batch's hit and miss rows. Decode and verify GEMV batches already computed
+the cached experts' rows there; FP16 prompt batches only predicted the next
+block, so the GPU idled until every read finished. ds41's decoder runs the
+cached experts' gate/up and down in that window. Ported: in a prompt batch
+that both hits and misses, the callback runs `RoutedF16` on the hit rows
+through the hit-only tables, and after `Prepare` the same kernels run on the
+miss rows only (`RoutedF16`'s new `plan_ids`; the routed plan skips `-1` rows
+and the kernels write planned slots only). Every row is computed once by the
+same kernels, so results are unchanged. The deferred-down wait stays out of
+the cached experts' pass, which runs inside `Prepare`.
+
+It applies to single passes (up to the 2,048-row slice). Sliced passes prepare
+the whole 8,192-token pass in `PrepareExperts`, which has no callback; the
+18,038-token prompt below runs two sliced passes and a single 1,654-token one.
+
+Served streamed `UD-Q3_K_XL` with tails (fitted cache), `--speculative off`,
+real text, 32 greedy tokens per prompt, fresh server per arm after a page-cache
+drop, order A B B A, release `nix build` on the pinned Gufo:
+
+| Prefill | Before | E70 | Delta |
+| --- | ---: | ---: | ---: |
+| 1,686 tokens (single pass) | 4.60 / 4.61 s | 4.47 / 4.41 s | **-3.5%** |
+| 18,038 tokens (sliced) | 35.58 / 35.56 s | 35.22 / 35.59 s | -0.5% (noise) |
+| Decode, 32 tokens | 2.68 / 2.66 s | 2.66 / 2.67 s | unchanged |
+
+On upstream Gufo (none of the fork's store changes) the same port gains far
+more, as the store leaves more reads on the critical path there. Same prompts
+and order, two runs per arm:
+
+| Prefill | Upstream | + E70 | + two-stage | + both |
+| --- | ---: | ---: | ---: | ---: |
+| 1,686 tokens | 5.53 / 5.58 s | 4.73 / 4.70 s (-15.1%) | 4.97 / 4.98 s (-10.4%) | 4.55 / 4.65 s (-17.2%) |
+| 18,038 tokens | 39.75 / 39.59 s | 39.16 / 39.22 s (-1.2%) | 38.47 / 38.25 s (-3.3%) | 37.92 / 37.88 s (-4.5%) |
+
+`gufo bench` (`--speculative none`) on upstream: `pp2048` 534.7 -> 558.9 tok/s
+(+4.5%), `pp8192` unchanged (sliced). The bench prompt prefills at ~535 tok/s
+against ~300 for the real text, so it leaves less read time to hide.
+
+Greedy replies identical across all arms, pinned and upstream; 9/9
+`glm53flash.*` tests green. Kept.

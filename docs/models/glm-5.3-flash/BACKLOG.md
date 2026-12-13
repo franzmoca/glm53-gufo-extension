@@ -83,6 +83,30 @@ One list across areas; the tag names the area.
    Still open: a learned acceptance model for temperature-calibrated sampled
    proposals (`GLM53_DFLASH_SAMPLED=1`, `GLM53_DFLASH_TEMP=1.6`), which
    gained +7.9% on sampled story without one.
+8. **[streaming] Upstream the expert-store fork, then pin upstream Gufo.** The
+   pin is a Gufo fork whose store carries this extension's store changes; the
+   startup and memory group (chunk-sized VMM handles, async `Release`
+   compaction, one-phase seed) is upstream (gufo-org/gufo#1961). Left, in
+   order: cache room and eviction (8 MiB read buffers, 128 eviction
+   candidates with same-class preference, blocking wait over 16 tokens, split
+   upload only with an overlap callback; E32); host-staged prompt-pass
+   prefetch (E56 +9.4%, E62 +1.46% prefill); APU-coherent tables, routes and
+   split with async admission (E63 +1.03% decode); direct-to-slot reads with
+   tails (E40). Per-drive stats and prepare logs go with the PR they explain;
+   the `GUFO_EXPERT_READ_WORKERS` and `GUFO_EXPERT_STAGE_TAILS` knobs (E40, no
+   gain beyond noise) are dropped. Two-stage piece readiness
+   (`Store::Prepare(..., eager_pieces)`, `Store::WaitDeferred`) is saved as
+   [patches/gufo-expert-store-two-stage.patch](patches/gufo-expert-store-two-stage.patch)
+   against upstream `c6a7cb38c` (store API and test, ds41 `gate_up_first`
+   wiring): on upstream Gufo, GLM served prefill -3.3% on an 18,038-token
+   prompt and -2.5% on top of E70 on a 1,686-token one; ds41 neutral with a
+   fitted cache, -2.8 to -4.4% on long prompts with a 40 GiB cache. Open it
+   after the groups above, with both models' numbers.
+9. **[prefill] Cached experts' FFN during sliced-pass reads.** E70 covers
+   single passes only; `PrepareExperts` prepares a whole 8,192-token sliced
+   pass with no overlap callback, so every long prompt's reads still leave the
+   GPU idle. Running the hit rows of every slice in that window needs the
+   pass-wide FFN inputs; on upstream Gufo E70 gained -15% where it applies.
 
 Done (E39 sampled drafts, penalty-aware
 drafts, draft width policy; E40 read concurrency, staged reads; E41 base vs
@@ -97,7 +121,8 @@ right; E54 traces; E58 DFly2-B6 drafter, 5% slower than MTP; E59 DFlash2
 drafter, Bartowski IQ3_XXS greedy +7.4%, sampled +5.1% over MTP; E60 its block
 pricing and sampled proposals, no gain; E61 DFlash2 WMMA 2-bit screening
 head, fused KV and learned acceptance model, +2.9% greedy / +3.9% sampled
-over E59, +7.1% / +7.9% over MTP). Not done:
+over E59, +7.1% / +7.9% over MTP; E70 cached experts' FFN during
+single-pass prompt reads, -3.5% short-prompt prefill). Not done:
 device-side logits and draws (ds41 E12/E50/E88/E137), since host
 verification costs ~0.7 ms of a ~15 ms verify row here (E39).
 
