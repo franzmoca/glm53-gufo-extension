@@ -95,14 +95,14 @@ from the SSD into a cache that takes the memory the sessions leave, about
 98 GiB by default (`--expert-cache-bytes` caps it). The cache is filled at
 startup, so the first requests mostly hit.
 
-**A second drive** adds its read bandwidth. Pack the back half of every
+**A second drive** adds its read bandwidth. Pack the back part of every
 expert into a tails file on it, and link the file beside the first shard:
 
 ```sh
 uv run -q --no-project --with gguf --with numpy python -I \
   tools/glm53/pack_expert_tails.py \
   --model glm53/UD-Q3_K_XL/GLM-5.3-Flash-UD-Q3_K_XL-00001-of-00004.gguf \
-  --out /second-drive/GLM-5.3-Flash-UD-Q3_K_XL.expert-tails --head 0.566
+  --out /second-drive/GLM-5.3-Flash-UD-Q3_K_XL.expert-tails --head 0.5
 ln -s /second-drive/GLM-5.3-Flash-UD-Q3_K_XL.expert-tails \
   glm53/UD-Q3_K_XL/GLM-5.3-Flash-UD-Q3_K_XL-00001-of-00004.gguf.expert-tails
 ```
@@ -110,6 +110,29 @@ ln -s /second-drive/GLM-5.3-Flash-UD-Q3_K_XL.expert-tails \
 Each missing expert is then read from both drives at once; replies do not
 change.
 
+`--head` is the share of each expert read from the model's drive; the tails
+file holds the rest, so it takes about `1 - head` of the streamed experts'
+size (about 60 GiB at 0.5 for `UD-Q3_K_XL`). A miss waits for the slower of
+its two reads, so the best share makes both drives finish together:
+
+```text
+head = model drive rate / (model drive rate + tails drive rate)
+```
+
+Equal drives give 0.5, the default. With a model drive reading 6.0 GB/s and
+a tails drive reading 4.6 GB/s while serving, it is 6.0 / 10.6 = 0.566,
+which cut the read wait per token by 9% against 0.5 (E50 in
+[EXPERIMENTS.md](docs/models/glm-5.3-flash/EXPERIMENTS.md)). Measure each
+drive's rate for random 1 MiB reads with a few in flight, reading any large
+file on it (read only):
+
+```sh
+fio --name=rate --readonly --filename=/path/to/large/file --rw=randread \
+  --bs=1M --iodepth=4 --ioengine=io_uring --direct=1 --runtime=20 --time_based
+```
+
+A different share only needs the tails file packed again; the model files
+stay as they are.
 
 ## Image input
 
