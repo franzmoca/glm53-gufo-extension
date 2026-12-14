@@ -2382,49 +2382,73 @@ against ~300 for the real text, so it leaves less read time to hide.
 Greedy replies identical across all arms, pinned and upstream; 9/9
 `glm53flash.*` tests green. Kept.
 
-## E71 — Upstream Gufo pin: prompt prefill -8 to -11%, decode unchanged without speculation
+## E71 — Upstream Gufo pin, and the store changes as a Gufo branch
 
-The extension moved from the Gufo fork pin (`617680335`, upstream store plus
-this extension's store changes) to upstream Gufo main `55d5a8bf3`, without
-two-stage piece readiness (not in upstream's store API). Measured against
-the fork pin and against upstream main with each pending store change added:
-gufo-org/gufo#2017 (decode eviction keeps size classes, long prompts
-rebalance them), the wide prefetch merge (a prompt pass's per-slice wide
-predictions as one prefetch job), the APU group (coherent expert tables,
-routes and split, admission copies on their own stream) and two-stage piece
-readiness ([patches/gufo-expert-store-two-stage.patch](patches/gufo-expert-store-two-stage.patch)).
+The extension moved from the Gufo fork pin (`617680335`, an older upstream
+with this extension's expert store changes) to upstream Gufo main. Upstream's store reads slower for this model's prompts, so the
+store changes were rebuilt on current upstream main as the Gufo branch
+`perf/glm53-expert-store` (`61e0a8079`, on `56b540a43`). With it, the
+extension uses two-stage piece readiness when the store defines
+`GUFO_EXPERT_STORE_EAGER_PIECES`; on upstream it makes the plain calls.
+
+The branch adds to upstream main: decode evictions that keep size classes
+(gufo-org/gufo#2017), a 256-row host stage for prompt-scale prefetch with a
+32-row device stage for decode-scale jobs, the wide prefetch merge, APU
+coherent tables, routes and split with admission copies on their own stream,
+two-stage piece readiness, and direct-to-slot reads of admitted misses when
+an expert-tails file is attached.
 
 Served streamed `UD-Q3_K_XL` with tails on a second drive (fitted cache),
-real text, greedy, fresh server per run after a page-cache drop, two runs
-per arm in balanced order, release builds. Prompts: 1,686 tokens (single
-pass), 18,038 tokens (sliced), 1,504 tokens with 256 decoded tokens.
-Replies identical across all arms; with DFlash2 (`Q4_K_M`) every arm accepted
-the same 173 drafts. Average of the two runs, tok/s:
+real text, greedy, fresh server per run after a page-cache drop, release
+builds of the same extension code, average of two runs. Prompts: 1,686
+tokens (single pass), 18,038 tokens (sliced), 1,504 tokens with 256 decoded
+tokens. Replies identical across all arms; with DFlash2 (`Q4_K_M`) every arm
+accepted the same 173 drafts. tok/s, against the fork pin:
 
 `--speculative off`:
 
 | Gufo | 1,686 | 18,038 | 1,504 | Decode |
 | --- | ---: | ---: | ---: | ---: |
-| Fork pin | 380.9 | 511.0 | 422.3 | 13.27 |
-| Upstream main | 350.2 (-8.1%) | 458.6 (-10.3%) | 420.7 (-0.4%) | 13.22 (-0.4%) |
-| + #2017 | 355.4 | 458.8 | 419.2 | 13.39 |
-| + wide merge | 353.9 | 492.6 | 415.9 | 13.37 |
-| + APU group | 353.3 | 492.8 | 414.6 | 13.46 |
-| + two-stage | 367.0 (-3.6%) | 500.6 (-2.0%) | 420.8 (-0.4%) | 13.46 (+1.4%) |
+| Fork pin | 378.2 | 511.6 | 422.5 | 13.27 |
+| Upstream main `56b540a43` | 357.1 (-5.6%) | 457.7 (-10.5%) | 414.7 (-1.8%) | 13.25 (-0.2%) |
+| `perf/glm53-expert-store` | 374.3 (-1.0%) | 508.9 (-0.5%) | 418.7 (-0.9%) | 13.42 (+1.1%) |
 
 DFlash2:
 
 | Gufo | 1,686 | 18,038 | 1,504 | Decode |
 | --- | ---: | ---: | ---: | ---: |
-| Fork pin | 357.9 | 506.3 | 388.0 | 22.70 |
-| Upstream main | 328.9 (-8.1%) | 449.9 (-11.1%) | 382.5 (-1.4%) | 21.67 (-4.5%) |
-| + #2017 + wide merge | 332.3 (-7.2%) | 484.1 (-4.4%) | 396.6 (+2.2%) | 22.24 (-2.0%) |
+| Fork pin | 356.7 | 507.0 | 391.6 | 22.68 |
+| Upstream main `56b540a43` | 328.9 (-7.8%) | 449.6 (-11.3%) | 384.3 (-1.9%) | 21.86 (-3.6%) |
+| `perf/glm53-expert-store` | 346.7 (-2.8%) | 506.2 (-0.2%) | 399.0 (+1.9%) | 22.35 (-1.5%) |
 
-Percentages are against the fork pin. The wide merge accounts for most of the
-long-prompt gap (+7.4%), two-stage for the largest share of the short-prompt
-one (+3.9%). With every change applied, prompt prefill stays 2-4% behind the
-fork pin; the fork's host-staged wide prefetch (256-row stage in coherent
-host memory) is the remaining store difference, not measured here.
+The branch rows come from a later series than the other two; within one
+series the branch was +11-12% over upstream on the 18,038-token prompt.
 
-The published extension pins upstream main; the fork stays the faster
-target. Store work: [BACKLOG.md](BACKLOG.md) item 8.
+Each change's share, added in turn to upstream main `55d5a8bf3` (before
+gufo-org/gufo#2033 split reads into 1 MiB tasks over 16 workers),
+`--speculative off`:
+
+| Gufo | 1,686 | 18,038 | 1,504 | Decode |
+| --- | ---: | ---: | ---: | ---: |
+| Upstream main `55d5a8bf3` | 350.2 | 458.6 | 420.7 | 13.22 |
+| + #2017 | 355.4 | 458.8 | 419.2 | 13.39 |
+| + wide merge | 353.9 | 492.6 | 415.9 | 13.37 |
+| + APU group | 353.3 | 492.8 | 414.6 | 13.46 |
+| + two-stage | 367.0 | 500.6 | 420.8 | 13.46 |
+
+Checks on the branch before its last two commits (A B B A, two runs per arm):
+
+- The fork pin's 8 MiB read tasks on 8 workers instead of #2033's 1 MiB on
+  16: no effect beyond run-to-run spread (DFlash2 decode +1.0%, prompts
+  -1.3 to +1.1%).
+- Blocking route wait over 16 tokens and split uploads only with an overlap
+  callback (fork pin): no effect (DFlash2 decode +0.8%).
+- Direct-to-slot reads with tails, and a deferred two-stage batch's admission
+  copies moved from the caller's stream to the admission stream (where the
+  fork pin had them): DFlash2 decode +2.7% (22.35 vs 21.76, every run),
+  decode without drafting +1.6%, 1,686-token prefill +4.7% without drafting
+  (the comparison arm's two runs differed by 6%), +1.1% with DFlash2. The two
+  were not measured apart.
+
+The published extension pins upstream main; the README shows how to build it
+on the branch. Store work: [BACKLOG.md](BACKLOG.md) item 8.

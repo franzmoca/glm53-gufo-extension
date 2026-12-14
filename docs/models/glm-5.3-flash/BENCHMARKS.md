@@ -3,25 +3,26 @@
 Target: Linux x86-64 AMD Strix Halo (`gfx1151`, 128 GB unified memory),
 `tuned-adm active` = `accelerator-performance`.
 
-The pinned Gufo is upstream main `55d5a8bf3`. The sections after the first
+The pinned Gufo is upstream main `56b540a43`. The sections after the first
 were measured on the earlier Gufo fork pin (`617680335`), whose expert store
 reads faster on long prompts (E71).
 
-## Streamed `UD-Q3_K_XL` on upstream Gufo (E71)
+## Streamed `UD-Q3_K_XL` on upstream Gufo and on `perf/glm53-expert-store` (E71)
 
 Served (`result/bin/gufo serve llm`), tails on a second drive, fitted cache,
 real text, greedy, fresh server per run after a page-cache drop, average of
-two runs:
+two runs, tok/s:
 
-| Prompt | Prefill, no drafting (tok/s) | Prefill, DFlash2 (tok/s) |
-| --- | ---: | ---: |
-| 1,686 tokens (single pass) | 350.2 | 328.9 |
-| 18,038 tokens (sliced) | 458.6 | 449.9 |
-| 1,504 tokens | 420.7 | 382.5 |
-| **Decode, 256 tokens** | **13.22** | **21.67** |
+| | Upstream, no drafting | Branch, no drafting | Upstream, DFlash2 | Branch, DFlash2 |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill, 1,686 tokens (single pass) | 357.1 | 374.3 | 328.9 | 346.7 |
+| Prefill, 18,038 tokens (sliced) | 457.7 | 508.9 | 449.6 | 506.2 |
+| Prefill, 1,504 tokens | 414.7 | 418.7 | 384.3 | 399.0 |
+| **Decode, 256 tokens** | **13.25** | **13.42** | **21.86** | **22.35** |
 
-DFlash2 is `GLM-5.3-Flash-DFlash2-Q4_K_M.gguf`; replies are identical with
-and without it.
+"Branch" is Gufo `perf/glm53-expert-store` (`61e0a8079`). DFlash2 is
+`GLM-5.3-Flash-DFlash2-Q4_K_M.gguf`; replies are identical across builds and
+with and without it.
 
 ## Resident `UD-Q2_K_XL` (101.2 GiB)
 

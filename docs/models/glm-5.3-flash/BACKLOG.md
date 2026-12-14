@@ -83,31 +83,34 @@ One list across areas; the tag names the area.
    Still open: a learned acceptance model for temperature-calibrated sampled
    proposals (`GLM53_DFLASH_SAMPLED=1`, `GLM53_DFLASH_TEMP=1.6`), which
    gained +7.9% on sampled story without one.
-8. **[streaming] Close the gap to the fork's expert store (E71).** The
-   extension pins upstream Gufo; the earlier fork pin's store reads faster:
-   prompt prefill -8 to -11% on upstream, decode unchanged without drafting
-   and -4.5% with DFlash2. Upstream already has the startup and memory group
-   (gufo-org/gufo#1961). Pending, with their gain on GLM:
+8. **[streaming] Upstream the expert store changes (E71).** The extension
+   pins upstream Gufo; the Gufo branch `perf/glm53-expert-store` carries the
+   store changes on upstream main (18,038-token prefill +11-13%, decode up to
+   +2%) and is within 3% of the old fork pin everywhere. Upstream already has
+   the startup and memory group (gufo-org/gufo#1961). On the branch, with
+   their gain on GLM:
    - gufo-org/gufo#2017, decode eviction keeps size classes: decode +1.3%,
      short-prompt prefill +1.5%; ds41 decode +2.4%.
    - Wide prefetch merge (fork branch `perf/expert-store-wide-merge`):
      18,038-token prefill +7.4%; ds41 neutral.
    - APU group (coherent tables, routes and split, admission copies on their
      own stream): decode +0.7%; ds41 neutral.
-   - Two-stage piece readiness
-     ([patches/gufo-expert-store-two-stage.patch](patches/gufo-expert-store-two-stage.patch),
-     `Store::Prepare(..., eager_pieces)`, `Store::WaitDeferred`): 1,686-token
+   - Two-stage piece readiness (`Store::Prepare(..., eager_pieces)`,
+     `Store::WaitDeferred`, `GUFO_EXPERT_STORE_EAGER_PIECES`): 1,686-token
      prefill +3.9%; ds41 neutral with a fitted cache, -2.8 to -4.4% on long
      prompts with a 40 GiB cache.
-   - Host-staged wide prefetch (256-row stage in coherent host memory): more
-     long-prompt prefill, but its memory shrinks the cache (GLM decode -2 to
-     -3.4%, ds41 -0.9%, -3.1% with DSpark). Not measured on the stack above.
+   - Host-staged wide prefetch (256-row host stage, 32-row device stage): its
+     memory shrinks the cache (ds41 decode -0.9%, -3.1% with DSpark).
+   - Direct-to-slot reads with an expert-tails file, plus deferred admission
+     copies on the admission stream: DFlash2 decode +2.7%, short-prompt
+     prefill +1-5%. Not measured apart; ds41 also streams with tails, so it
+     needs ds41 numbers first.
 
-   With the first four, prefill stays 2-4% behind the fork. Changes that cost
-   ds41 need a per-model store setting or a store the extension provides;
-   that choice is the Gufo maintainers'. Dropped: 8 MiB read buffers,
-   blocking wait over 16 tokens, split upload gating (no measurable effect),
-   and the `GUFO_EXPERT_READ_WORKERS` / `GUFO_EXPERT_STAGE_TAILS` knobs (E40).
+   Changes that cost ds41 need a per-model store setting or a store the
+   extension provides; that choice is the Gufo maintainers'. Dropped, no
+   measurable effect: 8 MiB read tasks, blocking route wait over 16 tokens,
+   split upload gating, the `GUFO_EXPERT_READ_WORKERS` /
+   `GUFO_EXPERT_STAGE_TAILS` knobs (E40).
 9. **[prefill] Cached experts' FFN during sliced-pass reads.** E70 covers
    single passes only; `PrepareExperts` prepares a whole 8,192-token sliced
    pass with no overlap callback, so every long prompt's reads still leave the
@@ -129,7 +132,7 @@ pricing and sampled proposals, no gain; E61 DFlash2 WMMA 2-bit screening
 head, fused KV and learned acceptance model, +2.9% greedy / +3.9% sampled
 over E59, +7.1% / +7.9% over MTP; E70 cached experts' FFN during
 single-pass prompt reads, -3.5% short-prompt prefill; E71 upstream Gufo
-pin, prompt prefill -8 to -11%). Not done:
+pin and the `perf/glm53-expert-store` branch). Not done:
 device-side logits and draws (ds41 E12/E50/E88/E137), since host
 verification costs ~0.7 ms of a ~15 ms verify row here (E39).
 

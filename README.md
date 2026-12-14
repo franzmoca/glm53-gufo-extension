@@ -20,10 +20,12 @@ into Gufo's OpenAI-compatible server and CLI, with its own HIP kernels for
 Streamed `UD-Q3_K_XL`, tails on a second drive, served real text, greedy
 ([BENCHMARKS.md](docs/models/glm-5.3-flash/BENCHMARKS.md)):
 
-| | Prefill, 1.7K tokens | Prefill, 18K tokens | Decode |
-| --- | ---: | ---: | ---: |
-| No drafting | 350 tok/s | 459 tok/s | 13.2 tok/s |
-| DFlash2 drafter | 329 tok/s | 450 tok/s | 21.7 tok/s |
+| Gufo | Drafting | Prefill, 1.7K tokens | Prefill, 18K tokens | Decode |
+| --- | --- | ---: | ---: | ---: |
+| Upstream | none | 357 tok/s | 458 tok/s | 13.3 tok/s |
+| Upstream | DFlash2 | 329 tok/s | 450 tok/s | 21.9 tok/s |
+| [Expert store branch](#faster-expert-streaming) | none | 374 tok/s | 509 tok/s | 13.4 tok/s |
+| [Expert store branch](#faster-expert-streaming) | DFlash2 | 347 tok/s | 506 tok/s | 22.4 tok/s |
 
 Maintainer: Francesco Moca ([@franzmoca](https://github.com/franzmoca)).
 [Report bugs here](https://github.com/franzmoca/glm53-gufo-extension/issues),
@@ -107,6 +109,24 @@ ln -s /second-drive/GLM-5.3-Flash-UD-Q3_K_XL.expert-tails \
 
 Each missing expert is then read from both drives at once; replies do not
 change.
+
+
+## Faster expert streaming
+
+The extension builds on upstream Gufo. A Gufo branch,
+[`perf/glm53-expert-store`](https://github.com/franzmoca/gufo/tree/perf/glm53-expert-store),
+carries expert store changes that suit this model and are not upstream yet:
+long prompts prefill 11-13% faster, short ones 1-5%, and decode is up to 2%
+faster, with identical replies. Build the extension on it:
+
+```sh
+nix build --override-input gufo \
+  github:franzmoca/gufo/61e0a8079dda4b0bf755bdb0597e4c17f7de0f1c
+```
+
+Without Nix, clone that branch instead of upstream Gufo in the build steps
+above. The extension detects the branch's store and uses its two-stage
+expert reads; nothing else changes.
 
 ## Options
 
