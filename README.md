@@ -82,7 +82,7 @@ hf download unsloth/GLM-5.3-Flash-GGUF --include "UD-Q3_K_XL/*" --local-dir glm5
 
 Without `--speculative`, the server decodes one token at a time. For the
 DFlash2 drafter, pass `--dflash-model GLM-5.3-Flash-DFlash2-Q4_K_M.gguf`
-instead. Add `--mmproj mmproj-BF16.gguf` for image input.
+instead. For image input, see [Image input](#image-input).
 
 The expert cache is pinned memory, so the server needs an unlimited memlock
 limit (`ulimit -l unlimited`, or `LimitMEMLOCK=infinity` in a systemd unit).
@@ -110,6 +110,34 @@ ln -s /second-drive/GLM-5.3-Flash-UD-Q3_K_XL.expert-tails \
 Each missing expert is then read from both drives at once; replies do not
 change.
 
+
+## Image input
+
+Images need the vision projector, `mmproj-BF16.gguf` (1.1 GiB). The server
+finds it beside the model's first shard or one directory up, where
+`hf download` puts it next to the build folders:
+
+```sh
+hf download unsloth/GLM-5.3-Flash-GGUF --include mmproj-BF16.gguf --local-dir glm53
+```
+
+`--mmproj PATH` names it explicitly. Without a projector, requests with
+images are refused; text works as usual.
+
+How the vision tower uses memory depends on how it was found:
+
+- **Resident model, or `--mmproj` given:** it loads at startup and stays in
+  GPU memory.
+- **Streamed experts, projector found beside the model:** it loads on demand.
+  When a prompt's prefill reaches its first image, the expert cache gives up
+  its coldest experts to make room, the tower loads and encodes the images,
+  and it unloads as soon as the prefill is past the last image. The cache
+  then grows back as missed experts are read again. Text-only requests never
+  load it, so decoding always has the full cache.
+
+On demand, each request with images pays the tower's load and some extra
+expert reads afterwards. Pass `--mmproj` to keep it loaded instead, at the
+cost of 1.1 GiB of expert cache for every request.
 
 ## Faster expert streaming
 
