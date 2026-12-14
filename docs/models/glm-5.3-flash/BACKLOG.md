@@ -69,19 +69,20 @@ One list across areas; the tag names the area.
     on complexity alone (16-column decode GEMVs, ~1 GiB of KDA snapshots);
     estimated ~53 vs ~43 tok/s on verbatim copies longer than seven tokens
     (code edits, summaries). Needs a measured prototype.
-6. **[spec] Recalibrate or self-distill the MTP head for Bartowski IQ3_XXS.** Refit its input
-   projection on Bartowski IQ3_XXS hidden states (as a third-party DFlash2 drafter
-   refit DFlash2's `fc` by ridge regression), or train it on Bartowski IQ3_XXS's own
-   generations. E41: Bartowski IQ3_XXS's head predicts Bartowski IQ3_XXS as well as base's predicts
-   base (prose 52-57% on both), so only training on prose can help; that drafter
-   reports prose acceptance ~0.33 after a refit.
+6. **[spec] Recalibrate or self-distill the MTP head for Bartowski IQ3_XXS.**
+   Refit its input projection on Bartowski IQ3_XXS hidden states (as a
+   third-party DFlash2 drafter refit DFlash2's `fc` by ridge regression), or
+   train it on Bartowski IQ3_XXS's own generations. E41: Bartowski IQ3_XXS's
+   head predicts Bartowski IQ3_XXS as well as base's predicts base (prose 52-57%
+   on both), so only training on prose can help; that drafter reports prose
+   acceptance ~0.33 after a refit.
 7. **[spec] Block drafter (DFlash2 / DSpine) with the ds41 policy.** DFlash2
-   done in E59 (opt-in, Bartowski IQ3_XXS +7.4% greedy) and improved in E61 (WMMA 2-bit
-   screening head, fused KV, learned acceptance model and full-block width
-   policy: +2.9% greedy, +3.9% sampled over E59; +7.1% greedy, +7.9% sampled
-   over MTP, beating MTP on 8/9 sampled cases including story and roleplay).
-   Still open: a learned acceptance model for temperature-calibrated sampled
-   proposals (`GLM53_DFLASH_SAMPLED=1`, `GLM53_DFLASH_TEMP=1.6`), which
+   done in E59 (opt-in, Bartowski IQ3_XXS +7.4% greedy) and improved in E61
+   (WMMA 2-bit screening head, fused KV, learned acceptance model and full-block
+   width policy: +2.9% greedy, +3.9% sampled over E59; +7.1% greedy, +7.9%
+   sampled over MTP, beating MTP on 8/9 sampled cases including story and
+   roleplay). Still open: a learned acceptance model for temperature-calibrated
+   sampled proposals (`GLM53_DFLASH_SAMPLED=1`, `GLM53_DFLASH_TEMP=1.6`), which
    gained +7.9% on sampled story without one.
 8. **[streaming] Upstream the expert store changes (E71).** The extension
    pins upstream Gufo; the Gufo branch `perf/glm53-expert-store` carries the

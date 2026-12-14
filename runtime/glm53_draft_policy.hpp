@@ -48,8 +48,8 @@ public:
   }
 
   /// Acceptance from a logistic model of the draft's features (E49), fitted
-  /// offline on served Bartowski IQ3_XXS traces (`GLM53_ACCEPT_TRACE`) of a corpus
-  /// disjoint from the evaluation one: the drawn token's confidence, the
+  /// offline on served Bartowski IQ3_XXS traces (`GLM53_ACCEPT_TRACE`) of a
+  /// corpus disjoint from the evaluation one: the drawn token's confidence, the
   /// head's top two probabilities and entropy over its candidates, and the
   /// draft's depth in the cycle. Unlike the confidence bins it sees depth
   /// (deeper drafts of equal confidence are accepted less) and, for sampled

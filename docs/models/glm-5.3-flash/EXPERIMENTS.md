@@ -1449,20 +1449,21 @@ slower: direct-to-slot reads stay.
 
 ## E41 — MTP acceptance on base GLM-5.3 Flash and on Bartowski IQ3_XXS
 
-Backlog item "Base vs Bartowski IQ3_XXS MTP acceptance": E39's defaults, same corpus,
-base `UD-Q3_K_XL` (tails) against Bartowski `IQ3_XXS`. Accepted drafts over
-drafts verified:
+Backlog item "Base vs Bartowski IQ3_XXS MTP acceptance": E39's defaults, same
+corpus, base `UD-Q3_K_XL` (tails) against Bartowski `IQ3_XXS`. Accepted drafts
+over drafts verified:
 
 | Model | Greedy, all | Greedy, story + roleplay | Sampled, all | Sampled, story + roleplay |
 | --- | ---: | ---: | ---: | ---: |
 | Bartowski IQ3_XXS | 74.1% | 56.5% | 74.5% | 55.6% |
 | Base | 73.3% | 54.2% | 74.0% | 52.3% |
 
-Bartowski IQ3_XXS's `blk.45` predicts Bartowski IQ3_XXS as well as base's predicts base; prose drafts
-poorly on both. The head is not mismatched to the finetune, so refitting it
-to Bartowski IQ3_XXS's hidden states has no gap to close; only training it on more prose
-could raise prose acceptance. The Bartowski IQ3_XXS default run reproduced E39's replies
-(22.28 greedy, 21.72 sampled tok/s).
+Bartowski IQ3_XXS's `blk.45` predicts Bartowski IQ3_XXS as well as base's
+predicts base; prose drafts poorly on both. The head is not mismatched to the
+finetune, so refitting it to Bartowski IQ3_XXS's hidden states has no gap to
+close; only training it on more prose could raise prose acceptance. The
+Bartowski IQ3_XXS default run reproduced E39's replies (22.28 greedy, 21.72
+sampled tok/s).
 
 ## E42 — Seed ranking from routing traces
 
@@ -1601,15 +1602,15 @@ segments between syncs is the remaining lever (backlog).
 ## E49 — Learned acceptance model for the draft width policy
 
 Backlog item "Learned acceptance head" (ds41 E11). GLM's MTP head ships no
-acceptance head, so the model is fitted here. `GLM53_ACCEPT_TRACE=1` logs,
-for each verified draft, its confidence (E39's policy feature), the head's
-top two probabilities and entropy over its candidates, its depth in the
-cycle, the target's top probability and entropy at the anchor, and whether
-it was accepted. Served Bartowski IQ3_XXS traces, E39 defaults: the 18-case corpus of
-E42 (6,963 drafts) to fit, the 9-case evaluation corpus (3,021) to test.
-Logistic regression (`DraftPolicy::LearnedAcceptance`) on confidence, top
-two probabilities, entropy and depth; the anchor's features and a running
-acceptance average added nothing on the test set and are not used.
+acceptance head, so the model is fitted here. `GLM53_ACCEPT_TRACE=1` logs, for
+each verified draft, its confidence (E39's policy feature), the head's top two
+probabilities and entropy over its candidates, its depth in the cycle, the
+target's top probability and entropy at the anchor, and whether it was accepted.
+Served Bartowski IQ3_XXS traces, E39 defaults: the 18-case corpus of E42 (6,963
+drafts) to fit, the 9-case evaluation corpus (3,021) to test. Logistic
+regression (`DraftPolicy::LearnedAcceptance`) on confidence, top two
+probabilities, entropy and depth; the anchor's features and a running acceptance
+average added nothing on the test set and are not used.
 
 | Test set | AUC, confidence | AUC, E39 bins | AUC, model | Log loss, bins | Log loss, model |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1732,18 +1733,18 @@ runs of our histogram), replies identical:
 | Bartowski imatrix | 24.99 | 23.87 | 4.6 ms | 62 |
 
 Every ranking gains ~2.5-3.5% over none. Offline, seeding 86% of the trunk
-experts covers 94.8% of the evaluation corpus's decode routes by our
-histogram, 92.0% by the base imatrices, 90.4% by the Bartowski IQ3_XXS imatrix (97.4%
-by the corpus's own); the Bartowski IQ3_XXS imatrix agrees more with the base one
-(median per-layer Spearman 0.62) than with Bartowski IQ3_XXS's decode routing (0.34),
-as an imatrix counts prompt routes of calibration text. Served, eviction
-evens the rankings out; what they share is a seed with protected uses.
-Our histogram is installed on this host (decode routes weigh 16, from the
-18-case corpus of E42); `tools/glm53/trace_histogram.py` builds one from
-`GLM53_EXPERT_TRACE` files and keeps every streamed layer, and the loader
-now skips histogram lines of blocks the store does not stream instead of
-rejecting the file. Against E50's default (blk.45 streamed, unranked):
-greedy +4.8%, sampled +2.7%.
+experts covers 94.8% of the evaluation corpus's decode routes by our histogram,
+92.0% by the base imatrices, 90.4% by the Bartowski IQ3_XXS imatrix (97.4% by
+the corpus's own); the Bartowski IQ3_XXS imatrix agrees more with the base one
+(median per-layer Spearman 0.62) than with Bartowski IQ3_XXS's decode routing
+(0.34), as an imatrix counts prompt routes of calibration text. Served, eviction
+evens the rankings out; what they share is a seed with protected uses. Our
+histogram is installed on this host (decode routes weigh 16, from the 18-case
+corpus of E42); `tools/glm53/trace_histogram.py` builds one from
+`GLM53_EXPERT_TRACE` files and keeps every streamed layer, and the loader now
+skips histogram lines of blocks the store does not stream instead of rejecting
+the file. Against E50's default (blk.45 streamed, unranked): greedy +4.8%,
+sampled +2.7%.
 
 ## E52 — Graph capture between store syncs: nothing to capture
 
@@ -1870,9 +1871,9 @@ fresh server per arm, ABBA: prefill 421.5 / 425.8 -> 439.5 / 441.7 tok/s
 (+4.0%), the 32 greedy tokens after it identical.
 
 A scan of every kernel's resource usage (`-Rpass-analysis=
-kernel-resource-usage`) finds scratch in two more places: the Q3_K expert
-GEMVs (160-240 bytes a lane; `blk.45` of `UD-Q3_K_XL` and `UD-Q2_K_XL`, not
-Bartowski IQ3_XXS) and the MLA prefill attention kernels (`MlaAttnWmmaKernel` 16 and
+kernel-resource-usage`) finds scratch in two more places: the Q3_K expert GEMVs
+(160-240 bytes a lane; `blk.45` of `UD-Q3_K_XL` and `UD-Q2_K_XL`, not Bartowski
+IQ3_XXS) and the MLA prefill attention kernels (`MlaAttnWmmaKernel` 16 and
 `MlaAttnWmmaKernel2Q` 55 spilled VGPRs).
 
 ## E56 — Prompt-pass prefetch staged in host memory
@@ -1951,17 +1952,17 @@ server per arm, ABBA, same build, E39 policy defaults for both arms:
 | Bartowski IQ3_XXS story+roleplay accepted, greedy | 166 / 296 (56.1%) | 167 / 288 (58.0%) |
 | Bartowski IQ3_XXS read/token, route hits | 74 MiB, 97.9% | 42 MiB, 98.9% |
 
-Greedy replies identical in every arm on both models; DFly2's sampled
-replies identical to AR's (Bartowski IQ3_XXS, nine of nine, AR 14.79 tok/s). Base -5.4%
-greedy; Bartowski IQ3_XXS -5.6% greedy, -5.1% sampled. DFly2 wins only JSON on Bartowski IQ3_XXS
-(31.4 vs 29.5 greedy, 32.3 vs 28.5 sampled).
+Greedy replies identical in every arm on both models; DFly2's sampled replies
+identical to AR's (Bartowski IQ3_XXS, nine of nine, AR 14.79 tok/s). Base -5.4%
+greedy; Bartowski IQ3_XXS -5.6% greedy, -5.1% sampled. DFly2 wins only JSON on
+Bartowski IQ3_XXS (31.4 vs 29.5 greedy, 32.3 vs 28.5 sampled).
 
-Drafting is cheap (base, `GLM53_POLICY_TRACE`: 7.3 ms for one slot, +3.1 ms
-a slot, against 92-183 ms verify passes). The loss is the resident drafter:
-5.9 GB out of the expert cache more than the absent `blk.45` gives back,
-which raises the trunk's reads per token (+18% base, +76% Bartowski IQ3_XXS) and does not
-buy prose acceptance: DFly2 accepts no more than the built-in head on either
-model. Opt-in, default unchanged.
+Drafting is cheap (base, `GLM53_POLICY_TRACE`: 7.3 ms for one slot, +3.1 ms a
+slot, against 92-183 ms verify passes). The loss is the resident drafter: 5.9 GB
+out of the expert cache more than the absent `blk.45` gives back, which raises
+the trunk's reads per token (+18% base, +76% Bartowski IQ3_XXS) and does not buy
+prose acceptance: DFly2 accepts no more than the built-in head on either model.
+Opt-in, default unchanged.
 
 ## E59 — DFlash2 block drafter: +7.4% greedy, +5.1% sampled on Bartowski IQ3_XXS
 
@@ -2012,9 +2013,9 @@ cache instead of 5.9 GB. Opt-in, default unchanged; the GGUF is CC BY-NC-ND
 
 Two changes to E59's DFlash2 drafting, both opt-in after this:
 
-- `GLM53_DFLASH_BLOCK_POLICY=1`: the draft policy charges a block pass once
-  per cycle and its drafts nothing, so width is priced by the verify pass
-  alone. A trace on Bartowski IQ3_XXS with the Q4_K_M drafter put the pass at 7.0 ms
+- `GLM53_DFLASH_BLOCK_POLICY=1`: the draft policy charges a block pass once per
+  cycle and its drafts nothing, so width is priced by the verify pass alone. A
+  trace on Bartowski IQ3_XXS with the Q4_K_M drafter put the pass at 7.0 ms
   (median) for any number of drafts, against 69-187 ms for a 1-8 row verify.
 - `GLM53_DFLASH_SAMPLED=1`: sampled requests draw each draft with their own
   sampler from the selector's 16 candidate scores after the previous choice,
@@ -2050,17 +2051,17 @@ on MTP drafts, so it is off for DFlash2).
 
 Two orthogonal improvements to E59's DFlash2 drafter, both on by default:
 
-- **Kernel pass (6.97 -> 5.63 ms on Bartowski IQ3_XXS Q4_K_M, `rocprofv3`):** the shared
-  Q8_0 output head (`154,880 x 4,096`, 7 rows) took 3.15 ms (45% of
-  `DraftDflash`). E43's 178 MB 2-bit draft screening head is now allocated
-  for DFlash2 too (`GLM53_DRAFT_SCREEN=0` disables it) and scored across all
-  7 rows in one pass via an LDS-staged FP16 WMMA kernel
-  (`ScreenGemvWmmaKernel`, packed `__half2` decode, 1.63 ms), followed by
-  top-128 selection, exact Q8_0 rerank and top-16 sort (`glm53_screen_head_topk`,
-  tested in `tests/screen_head_test.cpp`). `wk` + `wv` pair fusion via
-  `glm53_gemv_pair` (40.0 -> 28.9 us/layer) and pre-filled GPU mask rows
-  trim the rest; fusing `wg` + `wu` + SwiGLU at `kCols=8` was slightly
-  slower (289 vs 283 us/layer) due to register pressure and was not kept.
+- **Kernel pass (6.97 -> 5.63 ms on Bartowski IQ3_XXS Q4_K_M, `rocprofv3`):**
+  the shared Q8_0 output head (`154,880 x 4,096`, 7 rows) took 3.15 ms (45% of
+  `DraftDflash`). E43's 178 MB 2-bit draft screening head is now allocated for
+  DFlash2 too (`GLM53_DRAFT_SCREEN=0` disables it) and scored across all 7 rows
+  in one pass via an LDS-staged FP16 WMMA kernel (`ScreenGemvWmmaKernel`, packed
+  `__half2` decode, 1.63 ms), followed by top-128 selection, exact Q8_0 rerank
+  and top-16 sort (`glm53_screen_head_topk`, tested in
+  `tests/screen_head_test.cpp`). `wk` + `wv` pair fusion via `glm53_gemv_pair`
+  (40.0 -> 28.9 us/layer) and pre-filled GPU mask rows trim the rest; fusing
+  `wg` + `wu` + SwiGLU at `kCols=8` was slightly slower (289 vs 283 us/layer)
+  due to register pressure and was not kept.
 - **DFlash2 learned acceptance model and full-block width policy:** an
   7-draft trace on a disjoint 9-case training corpus (3,192
   drafts) showed DFlash2's selector confidence is strongly overconfident
@@ -2102,8 +2103,9 @@ for DFlash2.
 ## E62 — Wider host prefetch stage (256 rows) and multi-slice incremental prefill prefetch: +1.46% prefill
 
 E56's host-staged wide prefetch still hit two prefill cliffs in a `rocprofv3`
-trace of a 13,958-token real-text prompt on streamed Bartowski `IQ3_XXS` (DFlash2
-Q4_K_M, `GUFO_EXPERT_PREPARE_LOG=1`, two passes of 8,192 + 5,763 tokens):
+trace of a 13,958-token real-text prompt on streamed Bartowski `IQ3_XXS`
+(DFlash2 Q4_K_M, `GUFO_EXPERT_PREPARE_LOG=1`, two passes of 8,192 + 5,763
+tokens):
 
 - `host_stage` shared `prefetch_stage_rows = 96` (48 experts per parity half),
   so layers with >48 misses (`L8` 145, `L30` 81, `L33` 79, `L38` 66, `L40` 59)
@@ -2122,9 +2124,9 @@ predictions into the active/pending `PrefetchJob` instead of orphaning it
 the last (`off + slice_ < n`), using a 4-event ring (`pred_slice_events_`)
 into per-slice offsets of `pred_pinned_`.
 
-Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release `result/bin/gufo`,
-13,958-token real-text prompt then 128 greedy tokens (`--think off`), fresh
-process per arm, ABBA:
+Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release
+`result/bin/gufo`, 13,958-token real-text prompt then 128 greedy tokens
+(`--think off`), fresh process per arm, ABBA:
 
 | | Baseline (E61, `6c936f1`) | E62 (`04b92d0`) | Delta |
 | --- | ---: | ---: | ---: |
@@ -2157,8 +2159,9 @@ Gufo fork `468f49398` + `DecoderScratch::Create`:
   overlapping with the layer's down projection and the next layer's attention;
   the next `Prepare` synchronizes `admit_done` after its routes wait.
 
-Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release `result/bin/gufo`,
-384 greedy story tokens (`--think off`), fresh process per arm, ABBA:
+Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release
+`result/bin/gufo`, 384 greedy story tokens (`--think off`), fresh process per
+arm, ABBA:
 
 | | Baseline (E62, `04b92d0`) | E63 (`468f493`) | Delta |
 | --- | ---: | ---: | ---: |
@@ -2188,9 +2191,9 @@ Changes in `kernels/rocm/glm53_mla_wmma.hip.cpp`:
 from 256 VGPRs / 80–48 B scratch to **210 / 209 VGPRs and 0 B scratch**;
 `MlaAttnWmmaKernel2Q` drops from 128 B (55 VGPR spills) to 100 B (40 spills).
 
-Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release `result/bin/gufo`,
-13,958-token real-text prompt then 128 greedy tokens (`--think off`), fresh
-process per arm, ABBA:
+Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release
+`result/bin/gufo`, 13,958-token real-text prompt then 128 greedy tokens
+(`--think off`), fresh process per arm, ABBA:
 
 | | Baseline (E63) | E64 | Delta |
 | --- | ---: | ---: | ---: |
@@ -2202,11 +2205,11 @@ Greedy replies and speculation (`74/99`, 53 cycles) identical across all 4 arms;
 
 ## E65 — Split-precision FP16/BF16 WMMA for FP32 prefill GEMMs: +3.47% prefill
 
-In the `rocprofv3` 13,958-token Bartowski IQ3_XXS prefill trace, scalar VALU FP32 GEMMs took
-1,989 ms (7.0% of prefill): `GemmF32NarrowKernel<true>` (`hc_attn_fn` /
-`hc_ffn_fn`, `M=24, K=16384`, FP16 activations) 1,433 ms (5.0%) and
-`GemmF32TiledKernel` (router `ffn_gate_inp` and indexer, F32 activations) 557 ms
-(1.9%).
+In the `rocprofv3` 13,958-token Bartowski IQ3_XXS prefill trace, scalar VALU
+FP32 GEMMs took 1,989 ms (7.0% of prefill): `GemmF32NarrowKernel<true>`
+(`hc_attn_fn` / `hc_ffn_fn`, `M=24, K=16384`, FP16 activations) 1,433 ms (5.0%)
+and `GemmF32TiledKernel` (router `ffn_gate_inp` and indexer, F32 activations)
+557 ms (1.9%).
 
 Added two split-precision WMMA kernels in `kernels/rocm/glm53_ops.hip.cpp`
 (after `ds41`'s 3-part BF16 split WMMA):
@@ -2220,9 +2223,9 @@ Added two split-precision WMMA kernels in `kernels/rocm/glm53_ops.hip.cpp`
   runs 6 BF16 WMMAs per K=16 step. Verified against CPU FP64 on
   `M=288, K=1024, N=130`: `max_err=1.20e-6, rel=4.05e-7`.
 
-Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release `result/bin/gufo`,
-13,958-token real-text prompt then 128 greedy tokens (`--think off`), fresh
-process per arm, ABBA:
+Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release
+`result/bin/gufo`, 13,958-token real-text prompt then 128 greedy tokens
+(`--think off`), fresh process per arm, ABBA:
 
 | | Baseline (E64) | E65 | Delta |
 | --- | ---: | ---: | ---: |
@@ -2249,8 +2252,9 @@ decode by **-4.23%** (`18.64 / 18.71` -> `17.86 / 17.91 tok/s`, identical
 replies) because bypassing L1/L2 destroys cache-line coalescing across adjacent
 tasks of strided weight blocks; those NT loads were reverted.
 
-Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release `result/bin/gufo`,
-384 greedy story tokens (`--think off`), fresh process per arm, ABBA:
+Streamed Bartowski `IQ3_XXS` with tails + DFlash2 Q4_K_M, release
+`result/bin/gufo`, 384 greedy story tokens (`--think off`), fresh process per
+arm, ABBA:
 
 | | Baseline (E65) | E66 (DPP + KDA NT stores) | Delta |
 | --- | ---: | ---: | ---: |
@@ -2290,8 +2294,8 @@ Ported `gemma4-gufo-extension`'s width-invariant Split-FP16 `WmmaGemv`
 Q4_K (`n>=6`). In a hot-LLC microbenchmark on `8192×4096` and `4096×8192` Q8_0,
 it outperformed `glm53_gemv`'s `split_gemv_kernel` by 2–3× at `n=4..8`.
 
-However, on cold-DRAM streamed Bartowski `IQ3_XXS` + DFlash2 Q4_K_M (`result/bin/gufo`,
-384 greedy tokens, ABBA):
+However, on cold-DRAM streamed Bartowski `IQ3_XXS` + DFlash2 Q4_K_M
+(`result/bin/gufo`, 384 greedy tokens, ABBA):
 
 | Workload | Baseline (E66) | E68 (`WmmaGemv`) | Delta |
 | --- | ---: | ---: | ---: |
@@ -2326,9 +2330,9 @@ inter-kernel gaps). Added two bit-identical fused BF16 matvec kernels in
   `ssm_g_b` (`8192×128`) into one 2D-grid launch, using `XorLaneOps` DPP
   reductions (also applied to `MatvecBF16WaveKernel`).
 
-Cuts 102 kernel launches/step (170 -> 68). Streamed Bartowski `IQ3_XXS` with tails
-+ DFlash2 Q4_K_M, release `result/bin/gufo`, 384 greedy story tokens (`--think
-off`), fresh process per arm, ABBA:
+Cuts 102 kernel launches/step (170 -> 68). Streamed Bartowski `IQ3_XXS` with
+tails + DFlash2 Q4_K_M, release `result/bin/gufo`, 384 greedy story tokens
+(`--think off`), fresh process per arm, ABBA:
 
 | | Baseline (E66) | E69 (fused KDA BF16 gates) | Delta |
 | --- | ---: | ---: | ---: |
