@@ -23,6 +23,7 @@ namespace {
 
 constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
+constexpr int kTypeQ6_K = 14;
 constexpr int kTypeBF16 = 30;
 constexpr std::uint32_t kHc = 4;
 constexpr std::uint32_t kMixes = (2 + kHc) * kHc;
@@ -259,14 +260,16 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
     // head.
     const char* screen_env = std::getenv("GLM53_DRAFT_SCREEN");
     const DeviceTensor& head = model.output();
-    if ((model.has_mtp() || model.dflash() != nullptr) &&
-        head.type == kTypeQ8_0 && head.ptr != nullptr && c.d_model % 64 == 0 &&
+    const bool screens = head.type == kTypeQ8_0 ||
+                         (head.type == kTypeQ6_K && model.dflash() == nullptr);
+    if ((model.has_mtp() || model.dflash() != nullptr) && screens &&
+        head.ptr != nullptr && c.d_model % 64 == 0 &&
         (screen_env == nullptr || std::string_view(screen_env) != "0")) {
       const std::uint64_t bytes = glm53_screen_bytes(c.n_vocab, c.d_model);
       s->screen_head = s->Alloc(bytes / sizeof(float) + 1);
       if (s->screen_head != nullptr &&
-          (glm53_screen_quantize_q8_0(head.ptr, s->screen_head, c.n_vocab,
-                                      c.d_model, nullptr) != 0 ||
+          (glm53_screen_quantize(head.type, head.ptr, s->screen_head, c.n_vocab,
+                                 c.d_model, nullptr) != 0 ||
            hipStreamSynchronize(nullptr) != hipSuccess)) {
         s->failed = true;
       }
@@ -1892,9 +1895,10 @@ bool Decoder::RunMtp(const std::int32_t* tokens, const float* h_in,
                        stream_) == 0;
     if (ok && compute_logits) {
       ok = scratch_->screen_head != nullptr
-               ? glm53_screen_head(scratch_->screen_head, model_.output().ptr,
-                                   h_out, logits_, screen_idx_, screen_val_,
-                                   c.n_vocab, dm, stream_) == 0
+               ? glm53_screen_head(model_.output().type, scratch_->screen_head,
+                                   model_.output().ptr, h_out, logits_,
+                                   screen_idx_, screen_val_, c.n_vocab, dm,
+                                   stream_) == 0
                : Matvec(model_.output(), h_out, logits_);
     }
   }

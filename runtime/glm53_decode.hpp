@@ -73,7 +73,7 @@ struct DecoderScratch {
   float* mtp_h = nullptr;                // [max_chunk][d_model]
   float* verify_h = nullptr;             // [kVerifyMax][d_model]
   float* verify_logits = nullptr;        // [kVerifyMax][n_vocab]
-  // Draft screening copy of a Q8_0 output head (E43); null when disabled.
+  // Draft screening copy of the output head (E43); null when disabled.
   void* screen_head = nullptr;
 };
 

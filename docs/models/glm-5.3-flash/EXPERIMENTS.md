@@ -2505,3 +2505,44 @@ went from 447 to 489 tok/s. Prompts of 16 to 69 tokens show no difference.
 
 Greedy replies and draft acceptance are identical on all 10 requests across
 all 10 servers.
+
+## E73 — Draft screening head for a Q6_K output head: +2.1–2.9% MTP decode
+
+E43's screen took only a Q8_0 output head. `UD-Q3_K_XL`'s head is Q6_K, so
+every MTP draft ran the full head GEMV, copied 620 KB of logits to the host,
+and sorted 154,880 values there. `glm53_screen_quantize` and
+`glm53_screen_head` now take the GGML type and accept Q8_0 and Q6_K. The Q6_K
+path builds the same 2-bit copy from the decoded weights and re-scores the
+top 128 rows with `ScreenRerankQ6KKernel`. DFlash2 still screens Q8_0 heads
+only. Verification decides every token, so replies do not change.
+`tests/screen_head_test.cpp` adds a Q6_K case that checks the scales and the
+re-scores against a host decode of the Q6_K blocks.
+
+The served runs used streamed `UD-Q3_K_XL` with every expert cached (135 GB
+cache, 100% route hits, no tails), MTP drafting, and 384 greedy tokens per
+request, on a `gfx1151` host with 192 GB and a 26 GiB GTT limit and Gufo
+v0.44.0 (`6162ae2`). Each side had five fresh servers over three runs
+(A B B A, B A, B A A B). The prompts are synthetic, built from Gufo's docs and
+source. Decode, median of the five servers:
+
+| Request | Before | E73 | Delta |
+| --- | ---: | ---: | ---: |
+| 69-token prompt | 24.61 tok/s | 25.33 tok/s | +2.9% |
+| 13,128-token prompt | 26.18 tok/s | 26.94 tok/s | +2.9% |
+| 53,342-token prompt | 23.24 tok/s | 23.80 tok/s | +2.4% |
+| Follow-up turns (25 per side) | 23.61 tok/s | 24.20 tok/s | +2.5% |
+
+Each of the 10 requests is 2.1% to 2.9% faster, and the five servers of a
+side agree within 0.3%. The B side also held E72's prefill scorer, which
+does not run in decode.
+In a trace of 128 decoded tokens after a 53,319-token prompt, the 118 full
+head GEMVs (251.8 ms) became 116 calls each of `ScreenGemvKernel`,
+`ScreenTopKernel`, and `ScreenRerankQ6KKernel` (153.9 ms), and the decode
+pass went from 5,179 to 5,041 ms. The gain is below E43's +4.2% on a Q8_0
+head because a Q6_K head is smaller, so the same 2-bit copy saves less. The
+screen GEMV takes 1.125 ms against 2.134 ms for the full head, which is 53%
+of the full head's time where the bit widths suggest 30%. The GTT peak is
+172 MiB higher, which fits the 151 MiB 2-bit copy.
+
+Greedy replies and draft acceptance are identical on all 10 requests across
+all 10 servers.
