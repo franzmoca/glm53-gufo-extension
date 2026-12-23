@@ -47,12 +47,13 @@ struct ContentSpan {
 /// Renders `request` as GLM-5.3 Flash's Jinja chat template does with
 /// `add_generation_prompt=True`.
 ///
-/// Request options map to template variables: `reasoning.effort` low and
-/// high to `reasoning_effort` (any other effort renders `Max`, as the
-/// template does), and `reasoning.preserve_thinking == false` to
-/// `clear_thinking`. The template has no switch for thinking off; with
-/// `reasoning.enabled == false` the generation prompt closes its `<think>`,
-/// the way the template renders an assistant turn without reasoning.
+/// Request options map to template variables: `reasoning.effort` to
+/// `reasoning_effort` (unset, medium, and high render `High`; minimal and low
+/// render `Low`; xhigh and max render `Max`), and
+/// `reasoning.preserve_thinking == false` to `clear_thinking`. The template
+/// has no switch for thinking off; with `reasoning.enabled == false` the
+/// generation prompt closes its `<think>`, the way the template renders an
+/// assistant turn without reasoning.
 /// `developer` messages render as system messages.
 ///
 /// An image part renders as `<|begin_of_image|><|image|><|end_of_image|>`;

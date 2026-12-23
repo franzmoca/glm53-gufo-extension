@@ -285,11 +285,18 @@ void ToolBlock(Writer& w, const std::vector<ChatMessage>& messages,
 }
 
 std::string_view EffortName(const ReasoningOptions& reasoning) {
-  if (reasoning.effort == ReasoningEffort::kLow)
-    return "Low";
-  if (reasoning.effort == ReasoningEffort::kHigh)
-    return "High";
-  return "Max";
+  switch (reasoning.effort.value_or(ReasoningEffort::kHigh)) {
+    case ReasoningEffort::kMinimal:
+    case ReasoningEffort::kLow:
+      return "Low";
+    case ReasoningEffort::kMedium:
+    case ReasoningEffort::kHigh:
+      return "High";
+    case ReasoningEffort::kXHigh:
+    case ReasoningEffort::kMax:
+      return "Max";
+  }
+  return "High";
 }
 
 }  // namespace
