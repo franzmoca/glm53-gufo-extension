@@ -121,6 +121,10 @@ One list across areas; the tag names the area.
     decode and verify rows (8 or fewer) and does not use E72's tiles. It
     takes 6.0% of the decode kernel time at 53K tokens of context against
     1.6% at 13K, so its share grows with context.
+11. **[spec] Screen GEMV bandwidth.** `ScreenGemvKernel` reads the 151 MiB
+    2-bit head copy in 1.125 ms, 141 GB/s against a read ceiling near
+    245 GB/s. At the ceiling a draft saves about 0.5 ms more. `UD-Q2_K_XL`'s
+    head is Q4_K, which the screen does not take yet.
 
 Done (E39 sampled drafts, penalty-aware
 drafts, draft width policy; E40 read concurrency, staged reads; E41 base vs
@@ -138,7 +142,8 @@ head, fused KV and learned acceptance model, +2.9% greedy / +3.9% sampled
 over E59, +7.1% / +7.9% over MTP; E70 cached experts' FFN during
 single-pass prompt reads, -3.5% short-prompt prefill; E71 upstream Gufo
 pin and the `perf/glm53-expert-store` branch; E72 prefill k-pool scorer
-tiles, +6.0% prefill at 53K tokens). Not done:
+tiles, +6.0% prefill at 53K tokens; E73 draft screen for a Q6_K head, MTP
+decode +2.1-2.9%). Not done:
 device-side logits and draws (ds41 E12/E50/E88/E137), since host
 verification costs ~0.7 ms of a ~15 ms verify row here (E39).
 

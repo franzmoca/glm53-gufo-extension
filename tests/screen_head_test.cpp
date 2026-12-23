@@ -20,6 +20,13 @@ namespace {
 
 constexpr uint32_t kRows = 5000;
 constexpr uint32_t kCols = 1024;
+constexpr int kTypeQ8_0 = 8;
+constexpr int kTypeQ6_K = 14;
+constexpr size_t kQ6kBlock = 210;
+constexpr size_t kQ6kValues = 256;
+constexpr size_t kQ6kHighBits = 128;
+constexpr size_t kQ6kScales = 192;
+constexpr size_t kQ6kD = 208;
 
 float Half(uint16_t bits) {
   __half h;
@@ -32,6 +39,118 @@ uint16_t ToHalf(float v) {
   uint16_t bits = 0;
   std::memcpy(&bits, &h, sizeof(bits));
   return bits;
+}
+
+std::vector<float> DecodeQ6K(const std::vector<uint8_t>& w, size_t blocks) {
+  std::vector<float> out(blocks * kQ6kValues);
+  for (size_t b = 0; b < blocks; ++b) {
+    const uint8_t* ql = w.data() + b * kQ6kBlock;
+    const uint8_t* qh = ql + kQ6kHighBits;
+    const auto* sc = reinterpret_cast<const int8_t*>(ql + kQ6kScales);
+    uint16_t d_bits = 0;
+    std::memcpy(&d_bits, ql + kQ6kD, 2);
+    const float d = Half(d_bits);
+    float* y = out.data() + b * kQ6kValues;
+    for (int n = 0; n < 2; ++n, y += 128, ql += 64, qh += 32, sc += 8) {
+      for (int l = 0; l < 32; ++l) {
+        const int is = l / 16;
+        const int q1 = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+        const int q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+        const int q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+        const int q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+        y[l] = d * static_cast<float>(sc[is] * q1);
+        y[l + 32] = d * static_cast<float>(sc[is + 2] * q2);
+        y[l + 64] = d * static_cast<float>(sc[is + 4] * q3);
+        y[l + 96] = d * static_cast<float>(sc[is + 6] * q4);
+      }
+    }
+  }
+  return out;
+}
+
+int Q6KFailures(std::mt19937& rng, const std::vector<float>& x) {
+  const size_t blocks = static_cast<size_t>(kRows) * (kCols / kQ6kValues);
+  std::vector<uint8_t> w(blocks * kQ6kBlock);
+  std::uniform_int_distribution<int> byte(0, 255);
+  for (size_t b = 0; b < blocks; ++b) {
+    uint8_t* p = w.data() + b * kQ6kBlock;
+    for (size_t i = 0; i < kQ6kD; ++i)
+      p[i] = static_cast<uint8_t>(byte(rng));
+    const uint16_t d = ToHalf(1e-4F * static_cast<float>(1 + byte(rng)));
+    std::memcpy(p + kQ6kD, &d, 2);
+  }
+  const std::vector<float> ref = DecodeQ6K(w, blocks);
+  const uint64_t screen_bytes = glm53_screen_bytes(kRows, kCols);
+  const uint32_t top = glm53_screen_top();
+  void *dw = nullptr, *dscreen = nullptr;
+  float *dx = nullptr, *dy = nullptr, *dval = nullptr;
+  int32_t* didx = nullptr;
+  if (hipMalloc(&dw, w.size()) != hipSuccess ||
+      hipMalloc(&dscreen, screen_bytes) != hipSuccess ||
+      hipMalloc(&dx, kCols * sizeof(float)) != hipSuccess ||
+      hipMalloc(&dy, kRows * sizeof(float)) != hipSuccess ||
+      hipMalloc(&dval, top * sizeof(float)) != hipSuccess ||
+      hipMalloc(&didx, top * sizeof(int32_t)) != hipSuccess) {
+    std::fputs("FAIL: Q6_K allocation\n", stderr);
+    return 1;
+  }
+  (void)hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice);
+  (void)hipMemcpy(dx, x.data(), kCols * sizeof(float), hipMemcpyHostToDevice);
+  if (glm53_screen_quantize(kTypeQ6_K, dw, dscreen, kRows, kCols, nullptr) !=
+          0 ||
+      glm53_screen_head(kTypeQ6_K, dscreen, dw, dx, dy, didx, dval, kRows,
+                        kCols, nullptr) != 0 ||
+      hipDeviceSynchronize() != hipSuccess) {
+    std::fputs("FAIL: Q6_K launch\n", stderr);
+    return 1;
+  }
+  std::vector<uint8_t> screen(screen_bytes);
+  std::vector<float> val(top);
+  std::vector<int32_t> idx(top);
+  (void)hipMemcpy(screen.data(), dscreen, screen_bytes, hipMemcpyDeviceToHost);
+  (void)hipMemcpy(idx.data(), didx, top * sizeof(int32_t),
+                  hipMemcpyDeviceToHost);
+  (void)hipMemcpy(val.data(), dval, top * sizeof(float), hipMemcpyDeviceToHost);
+  (void)hipFree(dw);
+  (void)hipFree(dscreen);
+  (void)hipFree(dx);
+  (void)hipFree(dy);
+  (void)hipFree(dval);
+  (void)hipFree(didx);
+
+  int failures = 0;
+  const uint64_t groups = static_cast<uint64_t>(kRows) * (kCols / 64);
+  const auto* scales =
+      reinterpret_cast<const uint16_t*>(screen.data() + groups * 16);
+  for (uint64_t g = 0; g < groups; ++g) {
+    float amax = 0.0F;
+    for (int i = 0; i < 64; ++i)
+      amax = std::max(amax, std::abs(ref[g * 64 + i]));
+    if (Half(scales[g]) != Half(ToHalf(amax / 3.0F))) {
+      std::fprintf(stderr, "FAIL: Q6_K group %llu scale %.6g vs %.6g\n",
+                   static_cast<unsigned long long>(g), Half(scales[g]),
+                   amax / 3.0F);
+      ++failures;
+      break;
+    }
+  }
+  for (uint32_t c = 0; c < top; ++c) {
+    if (idx[c] < 0 || static_cast<uint32_t>(idx[c]) >= kRows) {
+      std::fprintf(stderr, "FAIL: Q6_K row %d out of range\n", idx[c]);
+      return failures + 1;
+    }
+    double acc = 0.0;
+    for (uint32_t i = 0; i < kCols; ++i)
+      acc += static_cast<double>(ref[static_cast<size_t>(idx[c]) * kCols + i]) *
+             x[i];
+    if (std::abs(acc - val[c]) > 1e-4 * (1.0 + std::abs(acc))) {
+      std::fprintf(stderr, "FAIL: Q6_K re-score %u: %.6f vs %.6f\n", c, val[c],
+                   acc);
+      ++failures;
+      break;
+    }
+  }
+  return failures;
 }
 
 }  // namespace
@@ -78,9 +197,10 @@ int main() {
   }
   (void)hipMemcpy(dw, w.data(), w.size(), hipMemcpyHostToDevice);
   (void)hipMemcpy(dx, x.data(), kCols * sizeof(float), hipMemcpyHostToDevice);
-  if (glm53_screen_quantize_q8_0(dw, dscreen, kRows, kCols, nullptr) != 0 ||
-      glm53_screen_head(dscreen, dw, dx, dy, didx, dval, kRows, kCols,
-                        nullptr) != 0 ||
+  if (glm53_screen_quantize(kTypeQ8_0, dw, dscreen, kRows, kCols, nullptr) !=
+          0 ||
+      glm53_screen_head(kTypeQ8_0, dscreen, dw, dx, dy, didx, dval, kRows,
+                        kCols, nullptr) != 0 ||
       hipDeviceSynchronize() != hipSuccess) {
     std::fputs("FAIL: launch\n", stderr);
     return 1;
@@ -229,6 +349,7 @@ int main() {
   (void)hipFree(dy);
   (void)hipFree(dval);
   (void)hipFree(didx);
+  failures += Q6KFailures(rng, x);
   if (failures != 0)
     return 1;
   std::printf("screen_head: ok (GEMV error %.2g)\n", worst);

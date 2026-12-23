@@ -2869,12 +2869,77 @@ __global__ void __launch_bounds__(256)
 }  // namespace
 
 // ---- Draft screening head (E43, after ds41 E139) ----------------------------
-// A draft-only 2-bit copy of a Q8_0 output head: per 64 weights an FP16
-// scale s = max|w| / 3 and 64 codes c in {0..3} for (2c - 3) * s. The screen
-// GEMV scores every row, a radix select keeps the top kScreenTop, and those
-// rows are re-scored exactly with the Q8_0 head.
 constexpr uint32_t kScreenGroup = 64;
 constexpr uint32_t kScreenTop = 128;
+constexpr int kScreenQ8_0 = 8;
+constexpr int kScreenQ6_K = 14;
+constexpr uint32_t kQ6kBlock = 210;
+constexpr uint32_t kQ6kValues = 256;
+constexpr uint32_t kQ6kScaleValues = 16;
+constexpr uint32_t kQ6kLanesPerBlock = kQ6kValues / kQ6kScaleValues;
+constexpr uint32_t kQ6kBlocksPerWave = 32 / kQ6kLanesPerBlock;
+constexpr uint32_t kScreenCodeBytes = kScreenGroup / 4;
+
+__device__ __forceinline__ float Q6kQuantTimesScale(const uint8_t* blk,
+                                                    uint32_t i) {
+  const uint32_t half = i >> 7;
+  const uint32_t j = (i >> 5) & 3U;
+  const uint32_t l = i & 31U;
+  const uint32_t ql = blk[half * 64 + l + (j & 1U) * 32];
+  const uint32_t qh = blk[128 + half * 32 + l];
+  const int q = static_cast<int>(((j < 2 ? ql : ql >> 4) & 0xFU) |
+                                 (((qh >> (2 * j)) & 3U) << 4)) -
+                32;
+  const int sc = static_cast<int8_t>(blk[192 + half * 8 + (l >> 4) + 2 * j]);
+  return static_cast<float>(q * sc);
+}
+
+__device__ __forceinline__ float Q6kD(const uint8_t* blk) {
+  return __half2float(
+      __ushort_as_half(static_cast<uint16_t>(blk[208] | (blk[209] << 8))));
+}
+
+__device__ __forceinline__ void ScreenEncode(const float* group_weights,
+                                             uint8_t* group_codes,
+                                             __half* group_scale) {
+  float amax = 0.0F;
+  for (uint32_t i = 0; i < kScreenGroup; ++i)
+    amax = fmaxf(amax, fabsf(group_weights[i]));
+  const float s = amax / 3.0F;
+  const float inv = s > 0.0F ? 1.0F / s : 0.0F;
+  for (uint32_t byte = 0; byte < kScreenCodeBytes; ++byte) {
+    uint32_t packed = 0;
+    for (int j = 0; j < 4; ++j) {
+      const float t = (group_weights[byte * 4 + j] * inv + 3.0F) * 0.5F;
+      const int c = min(3, max(0, static_cast<int>(rintf(t))));
+      packed |= static_cast<uint32_t>(c) << (2 * j);
+    }
+    group_codes[byte] = static_cast<uint8_t>(packed);
+  }
+  *group_scale = __float2half(s);
+}
+
+__global__ void ScreenQuantizeQ6KKernel(const uint8_t* __restrict__ w,
+                                        uint8_t* __restrict__ codes,
+                                        __half* __restrict__ scales, uint32_t M,
+                                        uint32_t K) {
+  const uint32_t groups = K / kScreenGroup;
+  const uint64_t g =
+      static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (g >= static_cast<uint64_t>(M) * groups)
+    return;
+  const uint64_t row = g / groups;
+  const uint32_t gi = static_cast<uint32_t>(g % groups);
+  constexpr uint32_t kGroupsPerBlock = kQ6kValues / kScreenGroup;
+  const uint8_t* blk =
+      w + (row * (K / kQ6kValues) + gi / kGroupsPerBlock) * kQ6kBlock;
+  const float d = Q6kD(blk);
+  float v[kScreenGroup];
+  for (uint32_t i = 0; i < kScreenGroup; ++i)
+    v[i] =
+        d * Q6kQuantTimesScale(blk, (gi % kGroupsPerBlock) * kScreenGroup + i);
+  ScreenEncode(v, codes + g * kScreenCodeBytes, scales + g);
+}
 
 __global__ void ScreenQuantizeQ8Kernel(const uint8_t* __restrict__ w,
                                        uint8_t* __restrict__ codes,
@@ -2890,29 +2955,14 @@ __global__ void ScreenQuantizeQ8Kernel(const uint8_t* __restrict__ w,
   // Two Q8_0 blocks (34 bytes each) per group.
   const uint8_t* blk = w + row * (K / 32) * 34 + static_cast<uint64_t>(gi) * 68;
   float v[64];
-  float amax = 0.0F;
   for (int b = 0; b < 2; ++b) {
     const uint8_t* p = blk + b * 34;
     const float d = __half2float(
         __ushort_as_half(static_cast<uint16_t>(p[0] | (p[1] << 8))));
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < 32; ++i)
       v[b * 32 + i] = d * static_cast<float>(static_cast<int8_t>(p[2 + i]));
-      amax = fmaxf(amax, fabsf(v[b * 32 + i]));
-    }
   }
-  const float s = amax / 3.0F;
-  const float inv = s > 0.0F ? 1.0F / s : 0.0F;
-  uint8_t* out = codes + g * 16;
-  for (int byte = 0; byte < 16; ++byte) {
-    uint32_t packed = 0;
-    for (int j = 0; j < 4; ++j) {
-      const float t = (v[byte * 4 + j] * inv + 3.0F) * 0.5F;
-      const int c = min(3, max(0, static_cast<int>(rintf(t))));
-      packed |= static_cast<uint32_t>(c) << (2 * j);
-    }
-    out[byte] = static_cast<uint8_t>(packed);
-  }
-  scales[g] = __float2half(s);
+  ScreenEncode(v, codes + g * 16, scales + g);
 }
 
 // One wave32 per row, eight rows per block.
@@ -3050,6 +3100,35 @@ __global__ void __launch_bounds__(256)
     for (int i = 0; i < 32; ++i)
       part += static_cast<float>(static_cast<int8_t>(p[2 + i])) * xb[i];
     acc += d * part;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    acc += __shfl_xor(acc, off, 32);
+  if (lane == 0)
+    out[c] = acc;
+}
+
+__global__ void __launch_bounds__(256)
+    ScreenRerankQ6KKernel(const uint8_t* __restrict__ w,
+                          const float* __restrict__ x,
+                          const int32_t* __restrict__ idx,
+                          float* __restrict__ out, uint32_t K) {
+  const uint32_t lane = threadIdx.x & 31U;
+  const uint32_t c = blockIdx.x * 8U + (threadIdx.x >> 5);
+  if (c >= kScreenTop)
+    return;
+  const uint32_t nb = K / kQ6kValues;
+  const uint8_t* row = w + static_cast<uint64_t>(idx[c]) * nb * kQ6kBlock;
+  const uint32_t sub = lane % kQ6kLanesPerBlock * kQ6kScaleValues;
+  float acc = 0.0F;
+  for (uint32_t b = lane / kQ6kLanesPerBlock; b < nb; b += kQ6kBlocksPerWave) {
+    const uint8_t* blk = row + b * kQ6kBlock;
+    const float* xb = x + b * kQ6kValues + sub;
+    float part = 0.0F;
+#pragma unroll
+    for (uint32_t i = 0; i < kQ6kScaleValues; ++i)
+      part += Q6kQuantTimesScale(blk, sub + i) * xb[i];
+    acc += Q6kD(blk) * part;
   }
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1)
@@ -4100,23 +4179,30 @@ uint64_t glm53_screen_bytes(uint32_t M, uint32_t K) {
   return groups * 16 + groups * sizeof(__half);
 }
 
-int glm53_screen_quantize_q8_0(const void* w, void* screen, uint32_t M,
-                               uint32_t K, hipStream_t stream) {
-  if (K % kScreenGroup != 0 || w == nullptr || screen == nullptr)
+int glm53_screen_quantize(int type, const void* w, void* screen, uint32_t M,
+                          uint32_t K, hipStream_t stream) {
+  if (K % kScreenGroup != 0 || w == nullptr || screen == nullptr ||
+      (type != kScreenQ8_0 && (type != kScreenQ6_K || K % kQ6kValues != 0)))
     return 1;
   const uint64_t groups = static_cast<uint64_t>(M) * (K / kScreenGroup);
   auto* codes = static_cast<uint8_t*>(screen);
   auto* scales = reinterpret_cast<__half*>(codes + groups * 16);
-  ScreenQuantizeQ8Kernel<<<static_cast<uint32_t>((groups + 255) / 256), 256, 0,
-                           stream>>>(static_cast<const uint8_t*>(w), codes,
-                                     scales, M, K);
+  const auto grid = static_cast<uint32_t>((groups + 255) / 256);
+  if (type == kScreenQ8_0)
+    ScreenQuantizeQ8Kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(w), codes, scales, M, K);
+  else
+    ScreenQuantizeQ6KKernel<<<grid, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(w), codes, scales, M, K);
   return LaunchStatus();
 }
 
-int glm53_screen_head(const void* screen, const void* w_q8, const float* x,
-                      float* scratch_y, int32_t* out_idx, float* out_val,
-                      uint32_t M, uint32_t K, hipStream_t stream) {
-  if (K % kScreenGroup != 0 || M < kScreenTop)
+int glm53_screen_head(int type, const void* screen, const void* w,
+                      const float* x, float* scratch_y, int32_t* out_idx,
+                      float* out_val, uint32_t M, uint32_t K,
+                      hipStream_t stream) {
+  if (K % kScreenGroup != 0 || M < kScreenTop ||
+      (type != kScreenQ8_0 && (type != kScreenQ6_K || K % kQ6kValues != 0)))
     return 1;
   const uint64_t groups = static_cast<uint64_t>(M) * (K / kScreenGroup);
   const auto* codes = static_cast<const uint8_t*>(screen);
@@ -4124,8 +4210,12 @@ int glm53_screen_head(const void* screen, const void* w_q8, const float* x,
   ScreenGemvKernel<<<(M + 7) / 8, 256, 0, stream>>>(codes, scales, x, scratch_y,
                                                     M, K);
   ScreenTopKernel<<<1, 1024, 0, stream>>>(scratch_y, M, out_idx);
-  ScreenRerankQ8Kernel<<<kScreenTop / 8, 256, 0, stream>>>(
-      static_cast<const uint8_t*>(w_q8), x, out_idx, out_val, K);
+  if (type == kScreenQ8_0)
+    ScreenRerankQ8Kernel<<<kScreenTop / 8, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(w), x, out_idx, out_val, K);
+  else
+    ScreenRerankQ6KKernel<<<kScreenTop / 8, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(w), x, out_idx, out_val, K);
   return LaunchStatus();
 }
 
