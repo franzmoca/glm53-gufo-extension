@@ -2456,3 +2456,52 @@ Checks on the branch before its last two commits (A B B A, two runs per arm):
 
 The published extension pins upstream main; the README shows how to build it
 on the branch. Store work: [BACKLOG.md](BACKLOG.md) item 8.
+
+## E72 — Prefill k-pool scorer reads each pooled key once per 64 queries: +6.0% prefill at 53K tokens
+
+`KpoolScoresWmmaKernel` scores each prompt token's indexer query against
+every pooled key. It ran one block per query and 512-pool slice, and each
+block read its pooled keys and converted them to FP16 again, so a
+2,048-token slice read every key 2,048 times. Its share of an 8,192-token
+prefill pass grew with depth, from 2.2% in the second pass of a 13K-token
+prompt to 13.1% in the sixth pass of a 53K-token prompt (rocprofv3).
+
+A block now takes 256 pools and a tile of 64 queries. Each wave holds its 16
+pools in registers as FP16 WMMA B fragments for the whole tile, and the block
+stages the next query in LDS while it scores the current one. The WMMA
+products and the order of the sums are unchanged.
+
+The table times the old and the new kernel on random inputs, best of 5. The
+scores are bit-identical at all 18 shapes (9, 100, and 2,048 queries, 513 to
+40,960 pools):
+
+| Queries × pools | Before | E72 | Speedup |
+| --- | ---: | ---: | ---: |
+| 2,048 × 40,960 | 225.9 ms | 84.3 ms | 2.68× |
+| 2,048 × 25,600 | 140.0 ms | 52.6 ms | 2.66× |
+| 2,048 × 4,096 | 19.4 ms | 8.5 ms | 2.28× |
+| 100 × 600 | 0.25 ms | 0.41 ms | 0.61× |
+
+The new kernel is slower only for prompts of about 100 tokens against 600
+pools or fewer, where the call costs under 0.5 ms.
+
+The served runs used streamed `UD-Q3_K_XL` with every expert cached (135 GB
+cache, 100% route hits, no tails), MTP drafting, and 384 greedy tokens per
+request, on a `gfx1151` host with 192 GB and a 26 GiB GTT limit and Gufo
+v0.44.0 (`6162ae2`). Each side had five fresh servers over three runs
+(A B B A, B A, B A A B). The prompts are synthetic, built from Gufo's docs and
+source. Median of the five servers, with the range:
+
+| Prefill | Before | E72 | Delta |
+| --- | ---: | ---: | ---: |
+| 53,342 tokens | 470.4 tok/s (469.5–475.1) | 498.9 tok/s (497.2–501.3) | **+6.0%** |
+| 53,342 tokens, time to first token | 113.4 s | 106.9 s | -5.7% |
+| 13,128 tokens | 506.0 tok/s (505.2–511.5) | 513.2 tok/s (511.6–515.3) | +1.4% |
+
+The B side also held E73, which changes only MTP drafts. A trace of each
+side on a 53,319-token prompt puts the prefill gain in the scorer. The scorer
+took 10.72 s of the run before and 4.19 s after, and the sixth prefill pass
+went from 447 to 489 tok/s. Prompts of 16 to 69 tokens show no difference.
+
+Greedy replies and draft acceptance are identical on all 10 requests across
+all 10 servers.

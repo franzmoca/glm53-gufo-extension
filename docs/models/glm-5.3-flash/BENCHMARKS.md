@@ -24,6 +24,17 @@ two runs, tok/s:
 `GLM-5.3-Flash-DFlash2-Q4_K_M.gguf`; replies are identical across builds and
 with and without it.
 
+## Streamed `UD-Q3_K_XL`, every expert cached, prefill (E72)
+
+Served (`gufo serve llm`, MTP), 135 GB expert cache with 100% route hits, no
+tails, Gufo v0.44.0 (`6162ae2`) on a `gfx1151` host with 192 GB and a 26 GiB
+GTT limit. Median of five fresh servers per side, tok/s:
+
+| Prompt | Before E72 | E72 |
+| --- | ---: | ---: |
+| 13,128 tokens | 506.0 | 513.2 |
+| 53,342 tokens | 470.4 | 498.9 |
+
 ## Resident `UD-Q2_K_XL` (101.2 GiB)
 
 ### `result/bin/gufo bench -p 2048 -n 128 -d 0` (`nix build`)
