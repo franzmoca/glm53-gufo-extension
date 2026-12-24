@@ -2595,3 +2595,48 @@ is equal across plans. The KL oracle was not run. The GTT peak grows by
 Slices of 4,096 tokens fill tiles the same way but gained only +1.7% to
 +2.3% in a separate experiment build, and they changed a greedy reply on the
 53,342-token prompt. 9/9 `glm53flash` test binaries pass, run directly.
+
+## E75 — Decode pool scorer with the query in registers: +4.7% decode at 53K tokens of context
+
+`KpoolScoresKernel` scores every pooled indexer key for each decode and
+verify row in exact FP32. It takes 1.6% of an MTP decode pass at 13K tokens
+of context and 6.0% at 53K, and it grows with the context. One wave scores
+one pool, and for each of the 32 heads every lane reads four query elements
+from shared memory.
+
+Those shared-memory reads are the limit, not the arithmetic. In a standalone
+copy of the kernel (13,330 pools, 5 rows, 10.9 ns per pool and row):
+
+| Variant | Time per pool and row |
+| --- | ---: |
+| DPP lane reductions in place of `__shfl_xor` | 1.00x to 1.03x of 10.9 ns |
+| Every wave reads the same eight keys (wrong output, diagnostic) | 10.3 ns |
+| Lane = head, half the instructions, twice the shared-memory bytes | 19.1 ns |
+| Query in registers, 1 pool per wave | 4.5 ns |
+| Query in registers, 4 pools per wave | 3.3 ns |
+
+`KpoolScoresLaneKernel` and `KpoolScoresPosLaneKernel` (heads = 32,
+dim = 128, 32-lane waves) load a lane's 128 query elements and the 32 head
+weights into registers once, then score 4 pools per wave. A pool then costs
+four key loads. The sums and their order are those of `KpoolScoresKernel`,
+and the scores are bitwise equal in the standalone comparison (25 shapes,
+600 to 40,960 pools, 1 to 7 rows, and the device-position variant). Other
+shapes keep `KpoolScoresKernel`.
+
+Served `UD-Q3_K_XL`, every expert cached in RAM, `--speculative mtp`, real
+text, 384 greedy tokens per turn, fresh server per arm, order
+A B C D D C B A A B C D with 3 servers per arm. A is the build before this
+change and B is the build with it (C and D are other builds, not part of this
+change). Every arm ran with `GLM53_ROUTED_PASS=1` (E74); the scorer does not
+depend on it. Median and range of the 3 servers:
+
+| Decode | Before | E75 | Delta |
+| --- | ---: | ---: | ---: |
+| After a 53,342-token prompt | 23.82 (23.81 to 23.85) tok/s | 24.94 (24.93 to 24.96) tok/s | **+4.7%** |
+| Three more turns at that depth | 21.95 to 25.06 tok/s | 22.89 to 26.24 tok/s | +4.3% to +4.7% |
+| After a 13,128-token prompt | 26.91 (26.91 to 26.98) tok/s | 27.30 (27.30 to 27.32) tok/s | **+1.4%** |
+| 65 to 69 tokens of context | 24.19 to 27.04 tok/s | 24.20 to 27.07 tok/s | unchanged |
+
+Greedy replies are identical in all 10 turns of all servers, and the scores
+are bitwise equal in the standalone comparison. The KL oracle was not run.
+9/9 `glm53flash` test binaries pass, run directly.

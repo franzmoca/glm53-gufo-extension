@@ -117,11 +117,7 @@ One list across areas; the tag names the area.
    pass with no overlap callback, so every long prompt's reads still leave the
    GPU idle. Running the hit rows of every slice in that window needs the
    pass-wide FFN inputs; on upstream Gufo E70 gained -15% where it applies.
-10. **[decode] Decode-side k-pool scorer.** `KpoolScoresKernel` scores
-    decode and verify rows (8 or fewer) and does not use E72's tiles. It
-    takes 6.0% of the decode kernel time at 53K tokens of context against
-    1.6% at 13K, so its share grows with context.
-11. **[spec] Screen GEMV bandwidth.** `ScreenGemvKernel` reads the 151 MiB
+10. **[spec] Screen GEMV bandwidth.** `ScreenGemvKernel` reads the 151 MiB
     2-bit head copy in 1.125 ms, 141 GB/s against a read ceiling near
     245 GB/s. At the ceiling a draft saves about 0.5 ms more. `UD-Q2_K_XL`'s
     head is Q4_K, which the screen does not take yet.
@@ -143,7 +139,8 @@ over E59, +7.1% / +7.9% over MTP; E70 cached experts' FFN during
 single-pass prompt reads, -3.5% short-prompt prefill; E71 upstream Gufo
 pin and the `perf/glm53-expert-store` branch; E72 prefill k-pool scorer
 tiles, +6.0% prefill at 53K tokens; E73 draft screen for a Q6_K head, MTP
-decode +2.1-2.9%). Not done:
+decode +2.1-2.9%; E75 decode k-pool scorer, +4.7% decode at 53K tokens).
+Not done:
 device-side logits and draws (ds41 E12/E50/E88/E137), since host
 verification costs ~0.7 ms of a ~15 ms verify row here (E39).
 
