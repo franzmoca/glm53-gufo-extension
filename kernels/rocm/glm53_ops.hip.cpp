@@ -1645,6 +1645,83 @@ __global__ void KpoolScoresKernel(const float* q_all, const float* w_all,
     scores[static_cast<size_t>(t) * stride + p] = score * scale;
 }
 
+constexpr uint32_t kKpoolLanes = 32;
+constexpr uint32_t kKpoolPerLane = kKpoolDim / kKpoolLanes;
+constexpr uint32_t kKpoolPoolsPerWave = 4;
+
+struct KpoolLaneQuery {
+  float q[kKpoolHeads][kKpoolPerLane];
+  float w[kKpoolHeads];
+};
+
+__device__ __forceinline__ float KpoolLaneScore(const KpoolLaneQuery& query,
+                                                const float* key) {
+  float k[kKpoolPerLane];
+#pragma unroll
+  for (uint32_t j = 0; j < kKpoolPerLane; ++j)
+    k[j] = key[j * kKpoolLanes];
+  float score = 0.0F;
+#pragma unroll
+  for (uint32_t h = 0; h < kKpoolHeads; ++h) {
+    float dot = 0.0F;
+#pragma unroll
+    for (uint32_t j = 0; j < kKpoolPerLane; ++j)
+      dot += query.q[h][j] * k[j];
+#pragma unroll
+    for (int o = kKpoolLanes / 2; o > 0; o >>= 1)
+      dot += XorLaneOps(dot, o);
+    score += fmaxf(dot, 0.0F) * query.w[h];
+  }
+  return score;
+}
+
+__device__ __forceinline__ void KpoolScoreBlockPools(
+    const float* q, const float* w, const float* pooled, uint32_t n_pool,
+    float scale, float* scores) {
+  const uint32_t lane = threadIdx.x % kKpoolLanes;
+  const uint32_t wave = threadIdx.x / kKpoolLanes;
+  const uint32_t waves = blockDim.x / kKpoolLanes;
+  if (blockIdx.x * kKpoolPoolsPerWave * waves >= n_pool)
+    return;
+  KpoolLaneQuery query;
+#pragma unroll
+  for (uint32_t h = 0; h < kKpoolHeads; ++h) {
+#pragma unroll
+    for (uint32_t j = 0; j < kKpoolPerLane; ++j)
+      query.q[h][j] = q[h * kKpoolDim + j * kKpoolLanes + lane];
+    query.w[h] = w[h];
+  }
+  for (uint32_t j = 0; j < kKpoolPoolsPerWave; ++j) {
+    const uint32_t p = (blockIdx.x * kKpoolPoolsPerWave + j) * waves + wave;
+    if (p >= n_pool)
+      return;
+    const float score = KpoolLaneScore(
+        query, pooled + static_cast<size_t>(p) * kKpoolDim + lane);
+    if (lane == 0)
+      scores[p] = score * scale;
+  }
+}
+
+__global__ void KpoolScoresLaneKernel(const float* q_all, const float* w_all,
+                                      const float* pooled, uint32_t n_pool,
+                                      float scale, float* scores,
+                                      uint32_t stride) {
+  const size_t t = blockIdx.y;
+  KpoolScoreBlockPools(q_all + t * kKpoolHeads * kKpoolDim,
+                       w_all + t * kKpoolHeads, pooled, n_pool, scale,
+                       scores + t * stride);
+}
+
+bool KpoolLaneShape(uint32_t heads, uint32_t dim) {
+  return heads == kKpoolHeads && dim == kKpoolDim &&
+         WaveSize() == static_cast<int>(kKpoolLanes);
+}
+
+unsigned KpoolLaneBlocks(uint32_t pools) {
+  const unsigned per_block = kKpoolPoolsPerWave * kBlock / kKpoolLanes;
+  return (pools + per_block - 1) / per_block;
+}
+
 // Order-preserving map of a float to an unsigned key.
 __device__ uint32_t FloatKey(float f) {
   const uint32_t u = __float_as_uint(f);
@@ -1832,6 +1909,16 @@ __global__ void KpoolScoresPosKernel(const float* q, const float* w,
   if (lane == 0)
     scores[p] = score * scale;
   (void)stride;
+}
+
+__global__ void KpoolScoresPosLaneKernel(const float* q, const float* w,
+                                         const float* pooled,
+                                         const uint32_t* d_pos, uint32_t kpool,
+                                         uint32_t top, float scale,
+                                         float* scores) {
+  const uint32_t n_pool = (*d_pos + 1) / kpool;
+  if (n_pool > top)
+    KpoolScoreBlockPools(q, w, pooled, n_pool, scale, scores);
 }
 
 __global__ void KpoolSelectPosKernel(const float* scores, uint32_t stride,
@@ -4007,6 +4094,12 @@ int glm53_kpool_scores(const float* q, const float* w, const float* pooled,
         q, w, pooled, n_pool, scale, scores, stride, n);
     return LaunchStatus();
   }
+  if (KpoolLaneShape(heads, dim)) {
+    KpoolScoresLaneKernel<<<dim3(KpoolLaneBlocks(n_pool), n), kBlock, 0,
+                            stream>>>(q, w, pooled, n_pool, scale, scores,
+                                      stride);
+    return LaunchStatus();
+  }
   const unsigned per_block = kBlock / WaveSize();
   KpoolScoresKernel<<<dim3((n_pool + per_block - 1) / per_block, n), kBlock, 0,
                       stream>>>(q, w, pooled, n_pool, heads, dim, scale, scores,
@@ -4045,6 +4138,11 @@ int glm53_kpool_scores_pos(const float* q, const float* w, const float* pooled,
                            hipStream_t stream) {
   if (heads * dim > 4096 || heads > 64 || max_pools == 0)
     return 1;
+  if (KpoolLaneShape(heads, dim)) {
+    KpoolScoresPosLaneKernel<<<KpoolLaneBlocks(max_pools), kBlock, 0, stream>>>(
+        q, w, pooled, d_pos, kpool, top, scale, scores);
+    return LaunchStatus();
+  }
   const unsigned per_block = kBlock / WaveSize();
   KpoolScoresPosKernel<<<(max_pools + per_block - 1) / per_block, kBlock, 0,
                          stream>>>(q, w, pooled, d_pos, kpool, top, heads, dim,
