@@ -23,6 +23,7 @@ namespace {
 
 constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
+constexpr int kTypeQ6_K = 14;
 constexpr int kTypeBF16 = 30;
 constexpr std::uint32_t kHc = 4;
 constexpr std::uint32_t kMixes = (2 + kHc) * kHc;
@@ -107,6 +108,11 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
   const std::size_t ff = std::max<std::size_t>(
       c.d_ff, static_cast<std::size_t>(c.n_expert_used) * c.d_ff_exp);
   const std::size_t max_pools = max_context / c.indexer_kpool + 1;
+  const char* routed_env = std::getenv("GLM53_ROUTED_PASS");
+  const bool routed_pass =
+      S < T && routed_env != nullptr && std::string_view(routed_env) == "1";
+  const std::size_t R = routed_pass ? T : S;
+  s->routed_rows = static_cast<std::uint32_t>(R);
 
   s->x = s->Alloc(T * dm);
   s->h = s->Alloc(T * kHc * dm);
@@ -183,7 +189,8 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
     const std::vector<Part> ffn = {
         {reinterpret_cast<void**>(&s->gate), S * ff},
         {reinterpret_cast<void**>(&s->up), S * ff},
-        {reinterpret_cast<void**>(&s->y), S * c.n_expert_used * dm},
+        {reinterpret_cast<void**>(&s->y),
+         routed_pass ? 0 : S * c.n_expert_used * dm},
     };
     constexpr std::size_t kAlign = 64;  // floats: 256-byte parts
     const auto span = [&](const std::vector<Part>& parts) {
@@ -211,13 +218,15 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
     s->act = s->gate;
     s->kda_scratch = kda_wmma_ptr;
   }
+  if (routed_pass)
+    s->y = s->Alloc(R * c.n_expert_used * dm);
   s->sh_act = s->Alloc(static_cast<std::size_t>(kVerifyMax) * c.d_ff_shexp);
   s->shared = s->Alloc(S * dm);
   s->mean = s->Alloc(T * dm);
   s->logits = s->Alloc(c.n_vocab);
   s->logits_rows_cap = 1;
   // FP16 buffers sized in uint16_t (2 elements per float).
-  const std::size_t slots = S * c.n_expert_used;
+  const std::size_t slots = R * c.n_expert_used;
   s->x_half = reinterpret_cast<std::uint16_t*>(s->Alloc((T * dm + 1) / 2));
   const std::size_t mid_halves =
       std::max<std::size_t>(slots * c.d_ff_exp, S * c.q_lora_rank);
@@ -259,14 +268,16 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
     // head.
     const char* screen_env = std::getenv("GLM53_DRAFT_SCREEN");
     const DeviceTensor& head = model.output();
-    if ((model.has_mtp() || model.dflash() != nullptr) &&
-        head.type == kTypeQ8_0 && head.ptr != nullptr && c.d_model % 64 == 0 &&
+    const bool screens = head.type == kTypeQ8_0 ||
+                         (head.type == kTypeQ6_K && model.dflash() == nullptr);
+    if ((model.has_mtp() || model.dflash() != nullptr) && screens &&
+        head.ptr != nullptr && c.d_model % 64 == 0 &&
         (screen_env == nullptr || std::string_view(screen_env) != "0")) {
       const std::uint64_t bytes = glm53_screen_bytes(c.n_vocab, c.d_model);
       s->screen_head = s->Alloc(bytes / sizeof(float) + 1);
       if (s->screen_head != nullptr &&
-          (glm53_screen_quantize_q8_0(head.ptr, s->screen_head, c.n_vocab,
-                                      c.d_model, nullptr) != 0 ||
+          (glm53_screen_quantize(head.type, head.ptr, s->screen_head, c.n_vocab,
+                                 c.d_model, nullptr) != 0 ||
            hipStreamSynchronize(nullptr) != hipSuccess)) {
         s->failed = true;
       }
@@ -679,6 +690,13 @@ bool Decoder::RoutedF16Pair(const LayerWeights& L) const {
            glm53_routed_f16_pair_type(L.ffn_gate_exps.type)) ||
           (glm53_routed_f16_single_type(L.ffn_gate_exps.type) &&
            glm53_routed_f16_single_type(L.ffn_up_exps.type)));
+}
+
+bool Decoder::RoutedF16SkipsSliceBuffers(const LayerWeights& L) const {
+  return RoutedF16Pair(L) && L.ffn_gate_exps.type == L.ffn_up_exps.type &&
+         glm53_routed_f16_pair_type(L.ffn_gate_exps.type) &&
+         glm53_routed_f16_single_type(L.ffn_down_exps.type) &&
+         model_.config().d_ff_exp % 256 == 0;
 }
 
 // A layer's routed expert bases: the resident tensors, or with `tables` the
@@ -1330,6 +1348,8 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
   const Config& c = model_.config();
   const std::uint32_t dm = c.d_model;
   const bool prefill_half = n_ > kVerifyMax;
+  const bool after_route =
+      part == FfnPart::kExperts || part == FfnPart::kCombine;
   // The router reads xn_ only; the FP16 copy waits for the experts.
   const bool need_x_half =
       prefill_half && !x_half_ready_ && part != FfnPart::kRoute;
@@ -1408,7 +1428,7 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
                       side_stream_) == 0 &&
            hipEventRecord(ev_shexp_, side_stream_) == hipSuccess;
   };
-  if (part != FfnPart::kExperts) {
+  if (!after_route) {
     ok = ok && Matvec(L.ffn_gate_inp, xn_, router_) &&
          glm53_moe_route(router_, F32(L.exp_probs_b), ids_, weights_,
                          static_cast<std::uint32_t>(experts), k,
@@ -1443,7 +1463,7 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
     bool prompt;
     const std::int32_t* miss_ids = nullptr;
   } work{this, &L, il, gemv && down_gemv, n_ > kVerifyMax && RoutedF16Pair(L)};
-  if (part == FfnPart::kExperts) {
+  if (after_route) {
     // A sliced pass prepared the layer over the whole pass.
     if (model_.expert_layer(il) >= 0)
       tables = layer_tables_;
@@ -1478,7 +1498,7 @@ bool Decoder::Ffn(const LayerWeights& L, int il, FfnPart part) {
   const bool fused_pair = L.ffn_gate_exps.type == L.ffn_up_exps.type;
   const float* combine_w = weights_;
   if (ok && n_ > kVerifyMax && RoutedF16Pair(L)) {
-    ok = RoutedF16(L, tables, work.miss_ids);
+    ok = part == FfnPart::kCombine || RoutedF16(L, tables, work.miss_ids);
     if (fused_pair && glm53_routed_f16_pair_type(L.ffn_gate_exps.type))
       combine_w = ones_;
   } else if (ok && gemv) {
@@ -1680,9 +1700,12 @@ bool Decoder::RunTrunkSliced(std::uint32_t n) {
     float *h, *flat, *mixes, *pre, *post, *comb, *xn;
     std::uint16_t* x_half;
     std::int32_t* ids;
-    float* weights;
-  } const full{h_,    flat_, mixes_,  pre_, post_,
-               comb_, xn_,   x_half_, ids_, weights_};
+    float *weights, *y;
+  } const full{h_,  flat_,   mixes_, pre_,     post_, comb_,
+               xn_, x_half_, ids_,   weights_, y_};
+  const bool y_spans_pass = scratch_->routed_rows > slice_;
+  const std::uint32_t tail = n % slice_;
+  const bool tail_is_prefill = tail == 0 || tail > kVerifyMax;
   const auto at = [&](std::uint32_t off, std::uint32_t len) {
     h_ = full.h + static_cast<std::size_t>(off) * kHc * dm;
     flat_ = full.flat + static_cast<std::size_t>(off) * kHc * dm;
@@ -1694,6 +1717,8 @@ bool Decoder::RunTrunkSliced(std::uint32_t n) {
     x_half_ = full.x_half + static_cast<std::size_t>(off) * dm;
     ids_ = full.ids + static_cast<std::size_t>(off) * k;
     weights_ = full.weights + static_cast<std::size_t>(off) * k;
+    y_ =
+        y_spans_pass ? full.y + static_cast<std::size_t>(off) * k * dm : full.y;
     n_ = len;
     pos_ = pos0 + off;
   };
@@ -1746,6 +1771,16 @@ bool Decoder::RunTrunkSliced(std::uint32_t n) {
     }
     whole();
     ok = ok && (L.is_dense_ffn || PrepareExperts(li));
+    const bool route_whole_pass = ok && y_spans_pass && tail_is_prefill &&
+                                  !L.is_dense_ffn &&
+                                  RoutedF16SkipsSliceBuffers(L);
+    if (route_whole_pass) {
+      ok = RoutedF16(L, model_.expert_layer(li) >= 0 ? layer_tables_ : nullptr,
+                     nullptr);
+    }
+    const FfnPart ffn_part = L.is_dense_ffn     ? FfnPart::kAll
+                             : route_whole_pass ? FfnPart::kCombine
+                                                : FfnPart::kExperts;
     for (std::uint32_t off = 0; ok && off < n; off += slice_) {
       at(off, std::min(slice_, n - off));
       // HcPre wrote this slice's FP16 FFN input in phase A.
@@ -1753,7 +1788,7 @@ bool Decoder::RunTrunkSliced(std::uint32_t n) {
       const bool post_half_ffn =
           fuse_next && n_ > kVerifyMax &&
           HcFnAcceptsHalf(model_.layers()[il + 1].hc_attn_fn);
-      ok = Ffn(L, li, L.is_dense_ffn ? FfnPart::kAll : FfnPart::kExperts) &&
+      ok = Ffn(L, li, ffn_part) &&
            (post_half_ffn ? glm53_hc_post_norm_half(
                                 out_, h_, post_, comb_, h_,
                                 reinterpret_cast<std::uint16_t*>(flat_), dm, n_,
@@ -1892,9 +1927,10 @@ bool Decoder::RunMtp(const std::int32_t* tokens, const float* h_in,
                        stream_) == 0;
     if (ok && compute_logits) {
       ok = scratch_->screen_head != nullptr
-               ? glm53_screen_head(scratch_->screen_head, model_.output().ptr,
-                                   h_out, logits_, screen_idx_, screen_val_,
-                                   c.n_vocab, dm, stream_) == 0
+               ? glm53_screen_head(model_.output().type, scratch_->screen_head,
+                                   model_.output().ptr, h_out, logits_,
+                                   screen_idx_, screen_val_, c.n_vocab, dm,
+                                   stream_) == 0
                : Matvec(model_.output(), h_out, logits_);
     }
   }

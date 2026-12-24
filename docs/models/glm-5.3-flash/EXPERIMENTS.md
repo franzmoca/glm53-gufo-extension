@@ -2456,3 +2456,187 @@ Checks on the branch before its last two commits (A B B A, two runs per arm):
 
 The published extension pins upstream main; the README shows how to build it
 on the branch. Store work: [BACKLOG.md](BACKLOG.md) item 8.
+
+## E72 — Prefill k-pool scorer reads each pooled key once per 64 queries: +6.0% prefill at 53K tokens
+
+`KpoolScoresWmmaKernel` scores each prompt token's indexer query against
+every pooled key. It ran one block per query and 512-pool slice, and each
+block read its pooled keys and converted them to FP16 again, so a
+2,048-token slice read every key 2,048 times. Its share of an 8,192-token
+prefill pass grew with depth, from 2.2% in the second pass of a 13K-token
+prompt to 13.1% in the sixth pass of a 53K-token prompt (rocprofv3).
+
+A block now takes 256 pools and a tile of 64 queries. Each wave holds its 16
+pools in registers as FP16 WMMA B fragments for the whole tile, and the block
+stages the next query in LDS while it scores the current one. The WMMA
+products and the order of the sums are unchanged.
+
+The table times the old and the new kernel on random inputs, best of 5. The
+scores are bit-identical at all 18 shapes (9, 100, and 2,048 queries, 513 to
+40,960 pools):
+
+| Queries × pools | Before | E72 | Speedup |
+| --- | ---: | ---: | ---: |
+| 2,048 × 40,960 | 225.9 ms | 84.3 ms | 2.68× |
+| 2,048 × 25,600 | 140.0 ms | 52.6 ms | 2.66× |
+| 2,048 × 4,096 | 19.4 ms | 8.5 ms | 2.28× |
+| 100 × 600 | 0.25 ms | 0.41 ms | 0.61× |
+
+The new kernel is slower only for prompts of about 100 tokens against 600
+pools or fewer, where the call costs under 0.5 ms.
+
+The served runs used streamed `UD-Q3_K_XL` with every expert cached (135 GB
+cache, 100% route hits, no tails), MTP drafting, and 384 greedy tokens per
+request, on a `gfx1151` host with 192 GB and a 26 GiB GTT limit and Gufo
+v0.44.0 (`6162ae2`). Each side had five fresh servers over three runs
+(A B B A, B A, B A A B). The prompts are synthetic, built from Gufo's docs and
+source. Median of the five servers, with the range:
+
+| Prefill | Before | E72 | Delta |
+| --- | ---: | ---: | ---: |
+| 53,342 tokens | 470.4 tok/s (469.5–475.1) | 498.9 tok/s (497.2–501.3) | **+6.0%** |
+| 53,342 tokens, time to first token | 113.4 s | 106.9 s | -5.7% |
+| 13,128 tokens | 506.0 tok/s (505.2–511.5) | 513.2 tok/s (511.6–515.3) | +1.4% |
+
+The B side also held E73, which changes only MTP drafts. A trace of each
+side on a 53,319-token prompt puts the prefill gain in the scorer. The scorer
+took 10.72 s of the run before and 4.19 s after, and the sixth prefill pass
+went from 447 to 489 tok/s. Prompts of 16 to 69 tokens show no difference.
+
+Greedy replies and draft acceptance are identical on all 10 requests across
+all 10 servers.
+
+## E73 — Draft screening head for a Q6_K output head: +2.1–2.9% MTP decode
+
+E43's screen took only a Q8_0 output head. `UD-Q3_K_XL`'s head is Q6_K, so
+every MTP draft ran the full head GEMV, copied 620 KB of logits to the host,
+and sorted 154,880 values there. `glm53_screen_quantize` and
+`glm53_screen_head` now take the GGML type and accept Q8_0 and Q6_K. The Q6_K
+path builds the same 2-bit copy from the decoded weights and re-scores the
+top 128 rows with `ScreenRerankQ6KKernel`. DFlash2 still screens Q8_0 heads
+only. Verification decides every token, so replies do not change.
+`tests/screen_head_test.cpp` adds a Q6_K case that checks the scales and the
+re-scores against a host decode of the Q6_K blocks.
+
+The served runs used streamed `UD-Q3_K_XL` with every expert cached (135 GB
+cache, 100% route hits, no tails), MTP drafting, and 384 greedy tokens per
+request, on a `gfx1151` host with 192 GB and a 26 GiB GTT limit and Gufo
+v0.44.0 (`6162ae2`). Each side had five fresh servers over three runs
+(A B B A, B A, B A A B). The prompts are synthetic, built from Gufo's docs and
+source. Decode, median of the five servers:
+
+| Request | Before | E73 | Delta |
+| --- | ---: | ---: | ---: |
+| 69-token prompt | 24.61 tok/s | 25.33 tok/s | +2.9% |
+| 13,128-token prompt | 26.18 tok/s | 26.94 tok/s | +2.9% |
+| 53,342-token prompt | 23.24 tok/s | 23.80 tok/s | +2.4% |
+| Follow-up turns (25 per side) | 23.61 tok/s | 24.20 tok/s | +2.5% |
+
+Each of the 10 requests is 2.1% to 2.9% faster, and the five servers of a
+side agree within 0.3%. The B side also held E72's prefill scorer, which
+does not run in decode.
+In a trace of 128 decoded tokens after a 53,319-token prompt, the 118 full
+head GEMVs (251.8 ms) became 116 calls each of `ScreenGemvKernel`,
+`ScreenTopKernel`, and `ScreenRerankQ6KKernel` (153.9 ms), and the decode
+pass went from 5,179 to 5,041 ms. The gain is below E43's +4.2% on a Q8_0
+head because a Q6_K head is smaller, so the same 2-bit copy saves less. The
+screen GEMV takes 1.125 ms against 2.134 ms for the full head, which is 53%
+of the full head's time where the bit widths suggest 30%. The GTT peak is
+172 MiB higher, which fits the 151 MiB 2-bit copy.
+
+Greedy replies and draft acceptance are identical on all 10 requests across
+all 10 servers.
+
+## E74 — Routed experts of a sliced pass in one launch: +6.1% to +6.5% prefill (`GLM53_ROUTED_PASS=1`)
+
+A sliced pass ran `RoutedF16` once per 2,048-token slice. The routed kernels
+work in 64-slot tiles per expert, and every tile pays the same weight decode
+however many of its slots are live. A slice routes about 57 slots to an
+expert on average, so most experts get one part-filled tile per slice.
+
+With `GLM53_ROUTED_PASS=1` the routed plan, the gate/up output, and the down
+output hold the whole pass (`DecoderScratch::routed_rows`). `RunTrunkSliced`
+then runs `RoutedF16` once after `PrepareExperts`, and each slice only
+combines its own rows (`FfnPart::kCombine`). Attention, the router, and the
+shared expert still run per slice, so the other workspaces keep the slice
+size. A pass whose last slice has 8 tokens or fewer keeps the launch per
+slice, because that slice takes the GEMV path.
+
+Standalone kernels on one layer's shapes, 8,192 tokens, skewed routes
+(gfx1151):
+
+| Plan | Tiles | Gate/up pair | Down |
+| --- | ---: | ---: | ---: |
+| 4 slices of 2,048 | 1,651 | 86.1 ms | 43.6 ms |
+| 2 slices of 4,096 | 1,265 | 74.6 ms | 36.8 ms |
+| 1 pass of 8,192 | 1,184 | 72.7 ms | 35.4 ms |
+
+The output checksum over all 8,192 tokens is the same for the three plans,
+with uniform routes and with skewed routes. A slot's result does not depend
+on its tile.
+
+Served `UD-Q3_K_XL`, every expert cached in RAM, `--speculative mtp`, real
+text, 384 greedy tokens per turn, one binary, fresh server per arm, order
+A B B A A B B A A B (A default, B `GLM53_ROUTED_PASS=1`), median and range of
+5 servers per side:
+
+| Prefill | Default | `GLM53_ROUTED_PASS=1` | Delta |
+| --- | ---: | ---: | ---: |
+| 53,342 tokens | 498.8 (497.1 to 500.5) tok/s | 531.0 (530.0 to 532.4) tok/s | **+6.5%** |
+| 13,128 tokens | 512.8 (511.3 to 514.5) tok/s | 544.2 (542.8 to 544.7) tok/s | **+6.1%** |
+| 65 to 69 tokens (single pass) | 93.7 to 116.9 tok/s | 93.9 to 116.3 tok/s | unchanged |
+| Decode (all turns) | 25.32 tok/s | 25.32 tok/s | unchanged |
+
+Greedy replies are identical in all 10 turns of all 10 servers. The same
+kernels compute every row from the same inputs, so the output checksum above
+is equal across plans. The KL oracle was not run. The GTT peak grows by
+1,216 MiB at the 8,192-token pass (22,591 to 23,807 MiB; the pass-wide
+`mid_half_`, `y_`, and plan), which is why the knob is off by default.
+Slices of 4,096 tokens fill tiles the same way but gained only +1.7% to
++2.3% in a separate experiment build, and they changed a greedy reply on the
+53,342-token prompt. 9/9 `glm53flash` test binaries pass, run directly.
+
+## E75 — Decode pool scorer with the query in registers: +4.7% decode at 53K tokens of context
+
+`KpoolScoresKernel` scores every pooled indexer key for each decode and
+verify row in exact FP32. It takes 1.6% of an MTP decode pass at 13K tokens
+of context and 6.0% at 53K, and it grows with the context. One wave scores
+one pool, and for each of the 32 heads every lane reads four query elements
+from shared memory.
+
+Those shared-memory reads are the limit, not the arithmetic. In a standalone
+copy of the kernel (13,330 pools, 5 rows, 10.9 ns per pool and row):
+
+| Variant | Time per pool and row |
+| --- | ---: |
+| DPP lane reductions in place of `__shfl_xor` | 1.00x to 1.03x of 10.9 ns |
+| Every wave reads the same eight keys (wrong output, diagnostic) | 10.3 ns |
+| Lane = head, half the instructions, twice the shared-memory bytes | 19.1 ns |
+| Query in registers, 1 pool per wave | 4.5 ns |
+| Query in registers, 4 pools per wave | 3.3 ns |
+
+`KpoolScoresLaneKernel` and `KpoolScoresPosLaneKernel` (heads = 32,
+dim = 128, 32-lane waves) load a lane's 128 query elements and the 32 head
+weights into registers once, then score 4 pools per wave. A pool then costs
+four key loads. The sums and their order are those of `KpoolScoresKernel`,
+and the scores are bitwise equal in the standalone comparison (25 shapes,
+600 to 40,960 pools, 1 to 7 rows, and the device-position variant). Other
+shapes keep `KpoolScoresKernel`.
+
+Served `UD-Q3_K_XL`, every expert cached in RAM, `--speculative mtp`, real
+text, 384 greedy tokens per turn, fresh server per arm, order
+A B C D D C B A A B C D with 3 servers per arm. A is the build before this
+change and B is the build with it (C and D are other builds, not part of this
+change). Every arm ran with `GLM53_ROUTED_PASS=1` (E74); the scorer does not
+depend on it. Median and range of the 3 servers:
+
+| Decode | Before | E75 | Delta |
+| --- | ---: | ---: | ---: |
+| After a 53,342-token prompt | 23.82 (23.81 to 23.85) tok/s | 24.94 (24.93 to 24.96) tok/s | **+4.7%** |
+| Three more turns at that depth | 21.95 to 25.06 tok/s | 22.89 to 26.24 tok/s | +4.3% to +4.7% |
+| After a 13,128-token prompt | 26.91 (26.91 to 26.98) tok/s | 27.30 (27.30 to 27.32) tok/s | **+1.4%** |
+| 65 to 69 tokens of context | 24.19 to 27.04 tok/s | 24.20 to 27.07 tok/s | unchanged |
+
+Greedy replies are identical in all 10 turns of all servers, and the scores
+are bitwise equal in the standalone comparison. The KL oracle was not run.
+9/9 `glm53flash` test binaries pass, run directly.

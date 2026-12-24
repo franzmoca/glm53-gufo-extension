@@ -176,22 +176,24 @@ int glm53_kda_rollback(float* const* kda_dst, const float* const* kda_src,
 // `compute_prob` is nonzero) over `n` floats. Writes best index into `*out_idx`
 // and top-1 probability into `*out_prob` (when non-null). `scratch` holds at
 // least 256 floats + 256 int32_ts (512 uint32_ts).
-// Draft screening head (E43): a 2-bit copy of a Q8_0 [M, K] output head
-// (glm53_screen_bytes bytes), its top glm53_screen_top() rows for x and their
-// exact Q8_0 scores. scratch_y holds M floats.
+// Draft screening head (E43): a 2-bit copy of a Q8_0 or Q6_K (GGML `type` 8 or
+// 14) [M, K] output head w (glm53_screen_bytes bytes), its top
+// glm53_screen_top() rows for x and their exact scores. scratch_y holds M
+// floats.
 uint32_t glm53_screen_top();
 uint64_t glm53_screen_bytes(uint32_t M, uint32_t K);
-int glm53_screen_quantize_q8_0(const void* w, void* screen, uint32_t M,
-                               uint32_t K, hipStream_t stream);
-int glm53_screen_head(const void* screen, const void* w_q8, const float* x,
-                      float* scratch_y, int32_t* out_idx, float* out_val,
-                      uint32_t M, uint32_t K, hipStream_t stream);
-// Batched draft screening head for `rows` (1..7) inputs [rows, K]: screens all
-// rows in one pass over the 2-bit copy, reranks each row's top
-// glm53_screen_top() with exact Q8_0 dots, and writes each row's top `topk`
-// (<= glm53_screen_top()) largest (val, id), largest first (ties: lower id).
-// scratch_x16: 16 * K FP16 values (32 * K bytes); scratch_y: rows * M floats;
-// scratch_idx / scratch_val: rows * glm53_screen_top().
+int glm53_screen_quantize(int type, const void* w, void* screen, uint32_t M,
+                          uint32_t K, hipStream_t stream);
+int glm53_screen_head(int type, const void* screen, const void* w,
+                      const float* x, float* scratch_y, int32_t* out_idx,
+                      float* out_val, uint32_t M, uint32_t K,
+                      hipStream_t stream);
+// Batched draft screening head for `rows` (1..7) inputs [rows, K] and a Q8_0
+// head: screens all rows in one pass over the 2-bit copy, reranks each row's
+// top glm53_screen_top() with exact Q8_0 dots, and writes each row's top
+// `topk` (<= glm53_screen_top()) largest (val, id), largest first (ties: lower
+// id). scratch_x16: 16 * K FP16 values (32 * K bytes); scratch_y: rows * M
+// floats; scratch_idx / scratch_val: rows * glm53_screen_top().
 int glm53_screen_head_topk(const void* screen, const void* w_q8, const float* x,
                            uint32_t rows, void* scratch_x16, float* scratch_y,
                            int32_t* scratch_idx, float* scratch_val,

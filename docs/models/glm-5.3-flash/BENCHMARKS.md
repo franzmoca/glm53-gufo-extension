@@ -24,6 +24,17 @@ two runs, tok/s:
 `GLM-5.3-Flash-DFlash2-Q4_K_M.gguf`; replies are identical across builds and
 with and without it.
 
+## Streamed `UD-Q3_K_XL`, every expert cached, prefill (E72)
+
+Served (`gufo serve llm`, MTP), 135 GB expert cache with 100% route hits, no
+tails, Gufo v0.44.0 (`6162ae2`) on a `gfx1151` host with 192 GB and a 26 GiB
+GTT limit. Median of five fresh servers per side, tok/s:
+
+| Prompt | Before E72 | E72 |
+| --- | ---: | ---: |
+| 13,128 tokens | 506.0 | 513.2 |
+| 53,342 tokens | 470.4 | 498.9 |
+
 ## Resident `UD-Q2_K_XL` (101.2 GiB)
 
 ### `result/bin/gufo bench -p 2048 -n 128 -d 0` (`nix build`)
@@ -72,3 +83,15 @@ Arms run in the order AR, MTP, MTP, AR, each in a fresh process. A
 | --- | ---: | ---: |
 | 36 tokens, 512 generated | 19.3 | 17.3 |
 | 14,700 tokens, 256 generated (8,192-token passes, 2,048-token slices) | 363.1 | 18.2 |
+
+## Streamed `UD-Q3_K_XL`, every expert cached, MTP decode (E73)
+
+Served (`gufo serve llm`, MTP), 135 GB expert cache with 100% route hits, no
+tails, Gufo v0.44.0 (`6162ae2`) on a `gfx1151` host with 192 GB and a 26 GiB
+GTT limit. Median of five fresh servers per side, 384 greedy tokens, tok/s:
+
+| Request | Before E73 | E73 |
+| --- | ---: | ---: |
+| 69-token prompt | 24.61 | 25.33 |
+| 13,128-token prompt | 26.18 | 26.94 |
+| 53,342-token prompt | 23.24 | 23.80 |

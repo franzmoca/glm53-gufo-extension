@@ -1489,17 +1489,26 @@ __global__ void KpoolPoolKernel(const uint16_t* keys, const uint16_t* gates,
   pooled[static_cast<size_t>(pool) * dim + c] = acc / sum;
 }
 
-// WMMA FP16 k-pool scorer for prefill (heads = 32, dim = 128): one block of
-// 256 threads (8 waves) per (query, 512-pool slice). Q[t] (32x128) is staged
-// once in LDS; each wave scores 16 pools per step via 2x8 WMMA f16 products
-// (heads as the M dimension, 16 pools as N) and reduces the 32 ReLU-weighted
-// heads in registers with one permlanex16.
 typedef __attribute__((__vector_size__(16 * sizeof(__fp16)))) __fp16 kpool_h16;
 typedef __attribute__((__vector_size__(8 * sizeof(float)))) float kpool_f8;
+
+constexpr uint32_t kKpoolHeads = 32;
+constexpr uint32_t kKpoolDim = 128;
+constexpr uint32_t kKpoolWmmaN = 16;
+constexpr uint32_t kKpoolTile = 64;
+constexpr uint32_t kKpoolThreads = 512;
+constexpr uint32_t kKpoolPools = kKpoolThreads / 32 * kKpoolWmmaN;
+static_assert(kKpoolHeads * kKpoolDim == 2 * 4 * kKpoolThreads,
+              "each thread stages two float4 of a query");
 
 __device__ __forceinline__ uint16_t KpoolF2H(float x) {
   const float s = fminf(fmaxf(x, -65504.0F), 65504.0F);
   return __builtin_bit_cast(uint16_t, static_cast<_Float16>(s));
+}
+
+__device__ __forceinline__ uint2 KpoolF2H4(float4 v) {
+  return make_uint2(KpoolF2H(v.x) | static_cast<uint32_t>(KpoolF2H(v.y)) << 16,
+                    KpoolF2H(v.z) | static_cast<uint32_t>(KpoolF2H(v.w)) << 16);
 }
 
 __device__ __forceinline__ kpool_h16 KpoolLd16(const uint16_t* base, int row,
@@ -1511,70 +1520,93 @@ __device__ __forceinline__ kpool_h16 KpoolLd16(const uint16_t* base, int row,
   return f;
 }
 
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(kKpoolThreads)
     KpoolScoresWmmaKernel(const float* __restrict__ q_all,
                           const float* __restrict__ w_all,
                           const float* __restrict__ pooled, uint32_t n_pool,
                           float scale, float* __restrict__ scores,
-                          uint32_t stride) {
-  __shared__ __attribute__((aligned(16))) uint16_t sQ[32 * 128];
-  __shared__ __attribute__((aligned(16))) uint16_t sK[8][16 * 128];
-  __shared__ float sW[32];
+                          uint32_t stride, uint32_t n) {
+  __shared__
+      __attribute__((aligned(16))) uint16_t sQ[2][kKpoolHeads * kKpoolDim];
+  __shared__ float sW[2][kKpoolHeads];
 
-  const uint32_t t = blockIdx.y;
-  const int tid = static_cast<int>(threadIdx.x);
-  const int wv = tid >> 5;
-  const int lane = tid & 31;
-  const int ll = lane & 15;
-  const int half = lane >> 4;
+  const uint32_t tid = threadIdx.x;
+  const int ll = static_cast<int>(tid & 15);
+  const int half = static_cast<int>((tid >> 4) & 1);
+  const uint32_t pool = blockIdx.x * kKpoolPools + tid / 32 * kKpoolWmmaN +
+                        static_cast<uint32_t>(ll);
+  const uint32_t t0 = blockIdx.y * kKpoolTile;
+  const uint32_t t1 = min(t0 + kKpoolTile, n);
 
-  const float* q = q_all + static_cast<size_t>(t) * 32 * 128;
-  const float* w = w_all + static_cast<size_t>(t) * 32;
-  for (int i = tid; i < 32 * 128; i += 256)
-    sQ[i] = KpoolF2H(q[i]);
-  if (tid < 32)
-    sW[tid] = w[tid];
+  kpool_h16 bf[8];
+  {
+    const float4* k = reinterpret_cast<const float4*>(
+        pooled + static_cast<size_t>(pool) * kKpoolDim);
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+      uint2 lo = make_uint2(0, 0), hi = lo, lo2 = lo, hi2 = lo;
+      if (pool < n_pool) {
+        lo = KpoolF2H4(k[4 * kt]);
+        hi = KpoolF2H4(k[4 * kt + 1]);
+        lo2 = KpoolF2H4(k[4 * kt + 2]);
+        hi2 = KpoolF2H4(k[4 * kt + 3]);
+      }
+      reinterpret_cast<uint4*>(&bf[kt])[0] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+      reinterpret_cast<uint4*>(&bf[kt])[1] =
+          make_uint4(lo2.x, lo2.y, hi2.x, hi2.y);
+    }
+  }
+
+  float4 next_q0, next_q1;
+  float next_w = 0.0F;
+  const auto load_query = [&](uint32_t t) {
+    const float4* q = reinterpret_cast<const float4*>(
+        q_all + static_cast<size_t>(t) * kKpoolHeads * kKpoolDim);
+    next_q0 = q[tid];
+    next_q1 = q[tid + kKpoolThreads];
+    if (tid < kKpoolHeads)
+      next_w = w_all[static_cast<size_t>(t) * kKpoolHeads + tid];
+  };
+  const auto stage_query = [&](uint32_t buf) {
+    uint2* o = reinterpret_cast<uint2*>(sQ[buf]);
+    o[tid] = KpoolF2H4(next_q0);
+    o[tid + kKpoolThreads] = KpoolF2H4(next_q1);
+    if (tid < kKpoolHeads)
+      sW[buf][tid] = next_w;
+  };
+  load_query(t0);
+  stage_query(0);
   __syncthreads();
 
-  const uint32_t p_tile0 = blockIdx.x * 512;
-  for (uint32_t sub = 0; sub < 4; ++sub) {
-    const uint32_t p_base =
-        p_tile0 + sub * 128 + static_cast<uint32_t>(wv) * 16;
-    if (p_base >= n_pool)
-      break;
-    // Wave cooperatively loads its 16 pools (16 x 128 floats -> FP16).
-    uint16_t* sk = sK[wv];
-    for (int e = lane; e < 16 * 128; e += 32) {
-      const int pr = e >> 7;
-      const int d = e & 127;
-      const uint32_t p = p_base + static_cast<uint32_t>(pr);
-      sk[e] =
-          p < n_pool ? KpoolF2H(pooled[static_cast<size_t>(p) * 128 + d]) : 0;
-    }
+  for (uint32_t t = t0; t < t1; ++t) {
+    const uint32_t cur = (t - t0) & 1U;
+    const bool more = t + 1 < t1;
+    if (more)
+      load_query(t + 1);
     kpool_f8 d0 = kpool_f8{0, 0, 0, 0, 0, 0, 0, 0};
     kpool_f8 d1 = d0;
 #pragma unroll
     for (int kt = 0; kt < 8; ++kt) {
-      const kpool_h16 bf = KpoolLd16(sk, ll, 128, 16 * kt);
-      const kpool_h16 af0 = KpoolLd16(sQ, ll, 128, 16 * kt);
-      const kpool_h16 af1 = KpoolLd16(sQ, 16 + ll, 128, 16 * kt);
-      d0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af0, bf, d0);
-      d1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af1, bf, d1);
+      const kpool_h16 af0 = KpoolLd16(sQ[cur], ll, 128, 16 * kt);
+      const kpool_h16 af1 = KpoolLd16(sQ[cur], 16 + ll, 128, 16 * kt);
+      d0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af0, bf[kt], d0);
+      d1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af1, bf[kt], d1);
     }
     float acc = 0.0F;
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
-      acc += fmaxf(d0[r], 0.0F) * sW[2 * r + half];
-      acc += fmaxf(d1[r], 0.0F) * sW[16 + 2 * r + half];
+      acc += fmaxf(d0[r], 0.0F) * sW[cur][2 * r + half];
+      acc += fmaxf(d1[r], 0.0F) * sW[cur][16 + 2 * r + half];
     }
     const uint32_t other_u = __builtin_amdgcn_permlanex16(
         __builtin_bit_cast(uint32_t, acc), __builtin_bit_cast(uint32_t, acc),
         0x76543210U, 0xfedcba98U, false, false);
     acc += __builtin_bit_cast(float, other_u);
-    if (half == 0 && p_base + static_cast<uint32_t>(ll) < n_pool) {
-      scores[static_cast<size_t>(t) * stride + p_base +
-             static_cast<uint32_t>(ll)] = acc * scale;
-    }
+    if (half == 0 && pool < n_pool)
+      scores[static_cast<size_t>(t) * stride + pool] = acc * scale;
+    if (more)
+      stage_query(cur ^ 1U);
+    __syncthreads();
   }
 }
 
@@ -1611,6 +1643,83 @@ __global__ void KpoolScoresKernel(const float* q_all, const float* w_all,
   }
   if (lane == 0)
     scores[static_cast<size_t>(t) * stride + p] = score * scale;
+}
+
+constexpr uint32_t kKpoolLanes = 32;
+constexpr uint32_t kKpoolPerLane = kKpoolDim / kKpoolLanes;
+constexpr uint32_t kKpoolPoolsPerWave = 4;
+
+struct KpoolLaneQuery {
+  float q[kKpoolHeads][kKpoolPerLane];
+  float w[kKpoolHeads];
+};
+
+__device__ __forceinline__ float KpoolLaneScore(const KpoolLaneQuery& query,
+                                                const float* key) {
+  float k[kKpoolPerLane];
+#pragma unroll
+  for (uint32_t j = 0; j < kKpoolPerLane; ++j)
+    k[j] = key[j * kKpoolLanes];
+  float score = 0.0F;
+#pragma unroll
+  for (uint32_t h = 0; h < kKpoolHeads; ++h) {
+    float dot = 0.0F;
+#pragma unroll
+    for (uint32_t j = 0; j < kKpoolPerLane; ++j)
+      dot += query.q[h][j] * k[j];
+#pragma unroll
+    for (int o = kKpoolLanes / 2; o > 0; o >>= 1)
+      dot += XorLaneOps(dot, o);
+    score += fmaxf(dot, 0.0F) * query.w[h];
+  }
+  return score;
+}
+
+__device__ __forceinline__ void KpoolScoreBlockPools(
+    const float* q, const float* w, const float* pooled, uint32_t n_pool,
+    float scale, float* scores) {
+  const uint32_t lane = threadIdx.x % kKpoolLanes;
+  const uint32_t wave = threadIdx.x / kKpoolLanes;
+  const uint32_t waves = blockDim.x / kKpoolLanes;
+  if (blockIdx.x * kKpoolPoolsPerWave * waves >= n_pool)
+    return;
+  KpoolLaneQuery query;
+#pragma unroll
+  for (uint32_t h = 0; h < kKpoolHeads; ++h) {
+#pragma unroll
+    for (uint32_t j = 0; j < kKpoolPerLane; ++j)
+      query.q[h][j] = q[h * kKpoolDim + j * kKpoolLanes + lane];
+    query.w[h] = w[h];
+  }
+  for (uint32_t j = 0; j < kKpoolPoolsPerWave; ++j) {
+    const uint32_t p = (blockIdx.x * kKpoolPoolsPerWave + j) * waves + wave;
+    if (p >= n_pool)
+      return;
+    const float score = KpoolLaneScore(
+        query, pooled + static_cast<size_t>(p) * kKpoolDim + lane);
+    if (lane == 0)
+      scores[p] = score * scale;
+  }
+}
+
+__global__ void KpoolScoresLaneKernel(const float* q_all, const float* w_all,
+                                      const float* pooled, uint32_t n_pool,
+                                      float scale, float* scores,
+                                      uint32_t stride) {
+  const size_t t = blockIdx.y;
+  KpoolScoreBlockPools(q_all + t * kKpoolHeads * kKpoolDim,
+                       w_all + t * kKpoolHeads, pooled, n_pool, scale,
+                       scores + t * stride);
+}
+
+bool KpoolLaneShape(uint32_t heads, uint32_t dim) {
+  return heads == kKpoolHeads && dim == kKpoolDim &&
+         WaveSize() == static_cast<int>(kKpoolLanes);
+}
+
+unsigned KpoolLaneBlocks(uint32_t pools) {
+  const unsigned per_block = kKpoolPoolsPerWave * kBlock / kKpoolLanes;
+  return (pools + per_block - 1) / per_block;
 }
 
 // Order-preserving map of a float to an unsigned key.
@@ -1800,6 +1909,16 @@ __global__ void KpoolScoresPosKernel(const float* q, const float* w,
   if (lane == 0)
     scores[p] = score * scale;
   (void)stride;
+}
+
+__global__ void KpoolScoresPosLaneKernel(const float* q, const float* w,
+                                         const float* pooled,
+                                         const uint32_t* d_pos, uint32_t kpool,
+                                         uint32_t top, float scale,
+                                         float* scores) {
+  const uint32_t n_pool = (*d_pos + 1) / kpool;
+  if (n_pool > top)
+    KpoolScoreBlockPools(q, w, pooled, n_pool, scale, scores);
 }
 
 __global__ void KpoolSelectPosKernel(const float* scores, uint32_t stride,
@@ -2837,12 +2956,77 @@ __global__ void __launch_bounds__(256)
 }  // namespace
 
 // ---- Draft screening head (E43, after ds41 E139) ----------------------------
-// A draft-only 2-bit copy of a Q8_0 output head: per 64 weights an FP16
-// scale s = max|w| / 3 and 64 codes c in {0..3} for (2c - 3) * s. The screen
-// GEMV scores every row, a radix select keeps the top kScreenTop, and those
-// rows are re-scored exactly with the Q8_0 head.
 constexpr uint32_t kScreenGroup = 64;
 constexpr uint32_t kScreenTop = 128;
+constexpr int kScreenQ8_0 = 8;
+constexpr int kScreenQ6_K = 14;
+constexpr uint32_t kQ6kBlock = 210;
+constexpr uint32_t kQ6kValues = 256;
+constexpr uint32_t kQ6kScaleValues = 16;
+constexpr uint32_t kQ6kLanesPerBlock = kQ6kValues / kQ6kScaleValues;
+constexpr uint32_t kQ6kBlocksPerWave = 32 / kQ6kLanesPerBlock;
+constexpr uint32_t kScreenCodeBytes = kScreenGroup / 4;
+
+__device__ __forceinline__ float Q6kQuantTimesScale(const uint8_t* blk,
+                                                    uint32_t i) {
+  const uint32_t half = i >> 7;
+  const uint32_t j = (i >> 5) & 3U;
+  const uint32_t l = i & 31U;
+  const uint32_t ql = blk[half * 64 + l + (j & 1U) * 32];
+  const uint32_t qh = blk[128 + half * 32 + l];
+  const int q = static_cast<int>(((j < 2 ? ql : ql >> 4) & 0xFU) |
+                                 (((qh >> (2 * j)) & 3U) << 4)) -
+                32;
+  const int sc = static_cast<int8_t>(blk[192 + half * 8 + (l >> 4) + 2 * j]);
+  return static_cast<float>(q * sc);
+}
+
+__device__ __forceinline__ float Q6kD(const uint8_t* blk) {
+  return __half2float(
+      __ushort_as_half(static_cast<uint16_t>(blk[208] | (blk[209] << 8))));
+}
+
+__device__ __forceinline__ void ScreenEncode(const float* group_weights,
+                                             uint8_t* group_codes,
+                                             __half* group_scale) {
+  float amax = 0.0F;
+  for (uint32_t i = 0; i < kScreenGroup; ++i)
+    amax = fmaxf(amax, fabsf(group_weights[i]));
+  const float s = amax / 3.0F;
+  const float inv = s > 0.0F ? 1.0F / s : 0.0F;
+  for (uint32_t byte = 0; byte < kScreenCodeBytes; ++byte) {
+    uint32_t packed = 0;
+    for (int j = 0; j < 4; ++j) {
+      const float t = (group_weights[byte * 4 + j] * inv + 3.0F) * 0.5F;
+      const int c = min(3, max(0, static_cast<int>(rintf(t))));
+      packed |= static_cast<uint32_t>(c) << (2 * j);
+    }
+    group_codes[byte] = static_cast<uint8_t>(packed);
+  }
+  *group_scale = __float2half(s);
+}
+
+__global__ void ScreenQuantizeQ6KKernel(const uint8_t* __restrict__ w,
+                                        uint8_t* __restrict__ codes,
+                                        __half* __restrict__ scales, uint32_t M,
+                                        uint32_t K) {
+  const uint32_t groups = K / kScreenGroup;
+  const uint64_t g =
+      static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (g >= static_cast<uint64_t>(M) * groups)
+    return;
+  const uint64_t row = g / groups;
+  const uint32_t gi = static_cast<uint32_t>(g % groups);
+  constexpr uint32_t kGroupsPerBlock = kQ6kValues / kScreenGroup;
+  const uint8_t* blk =
+      w + (row * (K / kQ6kValues) + gi / kGroupsPerBlock) * kQ6kBlock;
+  const float d = Q6kD(blk);
+  float v[kScreenGroup];
+  for (uint32_t i = 0; i < kScreenGroup; ++i)
+    v[i] =
+        d * Q6kQuantTimesScale(blk, (gi % kGroupsPerBlock) * kScreenGroup + i);
+  ScreenEncode(v, codes + g * kScreenCodeBytes, scales + g);
+}
 
 __global__ void ScreenQuantizeQ8Kernel(const uint8_t* __restrict__ w,
                                        uint8_t* __restrict__ codes,
@@ -2858,29 +3042,14 @@ __global__ void ScreenQuantizeQ8Kernel(const uint8_t* __restrict__ w,
   // Two Q8_0 blocks (34 bytes each) per group.
   const uint8_t* blk = w + row * (K / 32) * 34 + static_cast<uint64_t>(gi) * 68;
   float v[64];
-  float amax = 0.0F;
   for (int b = 0; b < 2; ++b) {
     const uint8_t* p = blk + b * 34;
     const float d = __half2float(
         __ushort_as_half(static_cast<uint16_t>(p[0] | (p[1] << 8))));
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < 32; ++i)
       v[b * 32 + i] = d * static_cast<float>(static_cast<int8_t>(p[2 + i]));
-      amax = fmaxf(amax, fabsf(v[b * 32 + i]));
-    }
   }
-  const float s = amax / 3.0F;
-  const float inv = s > 0.0F ? 1.0F / s : 0.0F;
-  uint8_t* out = codes + g * 16;
-  for (int byte = 0; byte < 16; ++byte) {
-    uint32_t packed = 0;
-    for (int j = 0; j < 4; ++j) {
-      const float t = (v[byte * 4 + j] * inv + 3.0F) * 0.5F;
-      const int c = min(3, max(0, static_cast<int>(rintf(t))));
-      packed |= static_cast<uint32_t>(c) << (2 * j);
-    }
-    out[byte] = static_cast<uint8_t>(packed);
-  }
-  scales[g] = __float2half(s);
+  ScreenEncode(v, codes + g * 16, scales + g);
 }
 
 // One wave32 per row, eight rows per block.
@@ -3018,6 +3187,35 @@ __global__ void __launch_bounds__(256)
     for (int i = 0; i < 32; ++i)
       part += static_cast<float>(static_cast<int8_t>(p[2 + i])) * xb[i];
     acc += d * part;
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    acc += __shfl_xor(acc, off, 32);
+  if (lane == 0)
+    out[c] = acc;
+}
+
+__global__ void __launch_bounds__(256)
+    ScreenRerankQ6KKernel(const uint8_t* __restrict__ w,
+                          const float* __restrict__ x,
+                          const int32_t* __restrict__ idx,
+                          float* __restrict__ out, uint32_t K) {
+  const uint32_t lane = threadIdx.x & 31U;
+  const uint32_t c = blockIdx.x * 8U + (threadIdx.x >> 5);
+  if (c >= kScreenTop)
+    return;
+  const uint32_t nb = K / kQ6kValues;
+  const uint8_t* row = w + static_cast<uint64_t>(idx[c]) * nb * kQ6kBlock;
+  const uint32_t sub = lane % kQ6kLanesPerBlock * kQ6kScaleValues;
+  float acc = 0.0F;
+  for (uint32_t b = lane / kQ6kLanesPerBlock; b < nb; b += kQ6kBlocksPerWave) {
+    const uint8_t* blk = row + b * kQ6kBlock;
+    const float* xb = x + b * kQ6kValues + sub;
+    float part = 0.0F;
+#pragma unroll
+    for (uint32_t i = 0; i < kQ6kScaleValues; ++i)
+      part += Q6kQuantTimesScale(blk, sub + i) * xb[i];
+    acc += Q6kD(blk) * part;
   }
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1)
@@ -3889,9 +4087,17 @@ int glm53_kpool_scores(const float* q, const float* w, const float* pooled,
                        hipStream_t stream) {
   if (heads * dim > 4096 || heads > 64 || n_pool == 0)
     return 1;
-  if (n > 8 && heads == 32 && dim == 128) {
-    KpoolScoresWmmaKernel<<<dim3((n_pool + 511) / 512, n), 256, 0, stream>>>(
-        q, w, pooled, n_pool, scale, scores, stride);
+  if (n > 8 && heads == kKpoolHeads && dim == kKpoolDim) {
+    KpoolScoresWmmaKernel<<<dim3((n_pool + kKpoolPools - 1) / kKpoolPools,
+                                 (n + kKpoolTile - 1) / kKpoolTile),
+                            kKpoolThreads, 0, stream>>>(
+        q, w, pooled, n_pool, scale, scores, stride, n);
+    return LaunchStatus();
+  }
+  if (KpoolLaneShape(heads, dim)) {
+    KpoolScoresLaneKernel<<<dim3(KpoolLaneBlocks(n_pool), n), kBlock, 0,
+                            stream>>>(q, w, pooled, n_pool, scale, scores,
+                                      stride);
     return LaunchStatus();
   }
   const unsigned per_block = kBlock / WaveSize();
@@ -3932,6 +4138,11 @@ int glm53_kpool_scores_pos(const float* q, const float* w, const float* pooled,
                            hipStream_t stream) {
   if (heads * dim > 4096 || heads > 64 || max_pools == 0)
     return 1;
+  if (KpoolLaneShape(heads, dim)) {
+    KpoolScoresPosLaneKernel<<<KpoolLaneBlocks(max_pools), kBlock, 0, stream>>>(
+        q, w, pooled, d_pos, kpool, top, scale, scores);
+    return LaunchStatus();
+  }
   const unsigned per_block = kBlock / WaveSize();
   KpoolScoresPosKernel<<<(max_pools + per_block - 1) / per_block, kBlock, 0,
                          stream>>>(q, w, pooled, d_pos, kpool, top, heads, dim,
@@ -4066,23 +4277,30 @@ uint64_t glm53_screen_bytes(uint32_t M, uint32_t K) {
   return groups * 16 + groups * sizeof(__half);
 }
 
-int glm53_screen_quantize_q8_0(const void* w, void* screen, uint32_t M,
-                               uint32_t K, hipStream_t stream) {
-  if (K % kScreenGroup != 0 || w == nullptr || screen == nullptr)
+int glm53_screen_quantize(int type, const void* w, void* screen, uint32_t M,
+                          uint32_t K, hipStream_t stream) {
+  if (K % kScreenGroup != 0 || w == nullptr || screen == nullptr ||
+      (type != kScreenQ8_0 && (type != kScreenQ6_K || K % kQ6kValues != 0)))
     return 1;
   const uint64_t groups = static_cast<uint64_t>(M) * (K / kScreenGroup);
   auto* codes = static_cast<uint8_t*>(screen);
   auto* scales = reinterpret_cast<__half*>(codes + groups * 16);
-  ScreenQuantizeQ8Kernel<<<static_cast<uint32_t>((groups + 255) / 256), 256, 0,
-                           stream>>>(static_cast<const uint8_t*>(w), codes,
-                                     scales, M, K);
+  const auto grid = static_cast<uint32_t>((groups + 255) / 256);
+  if (type == kScreenQ8_0)
+    ScreenQuantizeQ8Kernel<<<grid, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(w), codes, scales, M, K);
+  else
+    ScreenQuantizeQ6KKernel<<<grid, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(w), codes, scales, M, K);
   return LaunchStatus();
 }
 
-int glm53_screen_head(const void* screen, const void* w_q8, const float* x,
-                      float* scratch_y, int32_t* out_idx, float* out_val,
-                      uint32_t M, uint32_t K, hipStream_t stream) {
-  if (K % kScreenGroup != 0 || M < kScreenTop)
+int glm53_screen_head(int type, const void* screen, const void* w,
+                      const float* x, float* scratch_y, int32_t* out_idx,
+                      float* out_val, uint32_t M, uint32_t K,
+                      hipStream_t stream) {
+  if (K % kScreenGroup != 0 || M < kScreenTop ||
+      (type != kScreenQ8_0 && (type != kScreenQ6_K || K % kQ6kValues != 0)))
     return 1;
   const uint64_t groups = static_cast<uint64_t>(M) * (K / kScreenGroup);
   const auto* codes = static_cast<const uint8_t*>(screen);
@@ -4090,8 +4308,12 @@ int glm53_screen_head(const void* screen, const void* w_q8, const float* x,
   ScreenGemvKernel<<<(M + 7) / 8, 256, 0, stream>>>(codes, scales, x, scratch_y,
                                                     M, K);
   ScreenTopKernel<<<1, 1024, 0, stream>>>(scratch_y, M, out_idx);
-  ScreenRerankQ8Kernel<<<kScreenTop / 8, 256, 0, stream>>>(
-      static_cast<const uint8_t*>(w_q8), x, out_idx, out_val, K);
+  if (type == kScreenQ8_0)
+    ScreenRerankQ8Kernel<<<kScreenTop / 8, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(w), x, out_idx, out_val, K);
+  else
+    ScreenRerankQ6KKernel<<<kScreenTop / 8, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(w), x, out_idx, out_val, K);
   return LaunchStatus();
 }
 
