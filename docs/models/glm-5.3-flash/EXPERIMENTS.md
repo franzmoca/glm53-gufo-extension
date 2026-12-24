@@ -2546,3 +2546,52 @@ of the full head's time where the bit widths suggest 30%. The GTT peak is
 
 Greedy replies and draft acceptance are identical on all 10 requests across
 all 10 servers.
+
+## E74 — Routed experts of a sliced pass in one launch: +6.1% to +6.5% prefill (`GLM53_ROUTED_PASS=1`)
+
+A sliced pass ran `RoutedF16` once per 2,048-token slice. The routed kernels
+work in 64-slot tiles per expert, and every tile pays the same weight decode
+however many of its slots are live. A slice routes about 57 slots to an
+expert on average, so most experts get one part-filled tile per slice.
+
+With `GLM53_ROUTED_PASS=1` the routed plan, the gate/up output, and the down
+output hold the whole pass (`DecoderScratch::routed_rows`). `RunTrunkSliced`
+then runs `RoutedF16` once after `PrepareExperts`, and each slice only
+combines its own rows (`FfnPart::kCombine`). Attention, the router, and the
+shared expert still run per slice, so the other workspaces keep the slice
+size. A pass whose last slice has 8 tokens or fewer keeps the launch per
+slice, because that slice takes the GEMV path.
+
+Standalone kernels on one layer's shapes, 8,192 tokens, skewed routes
+(gfx1151):
+
+| Plan | Tiles | Gate/up pair | Down |
+| --- | ---: | ---: | ---: |
+| 4 slices of 2,048 | 1,651 | 86.1 ms | 43.6 ms |
+| 2 slices of 4,096 | 1,265 | 74.6 ms | 36.8 ms |
+| 1 pass of 8,192 | 1,184 | 72.7 ms | 35.4 ms |
+
+The output checksum over all 8,192 tokens is the same for the three plans,
+with uniform routes and with skewed routes. A slot's result does not depend
+on its tile.
+
+Served `UD-Q3_K_XL`, every expert cached in RAM, `--speculative mtp`, real
+text, 384 greedy tokens per turn, one binary, fresh server per arm, order
+A B B A A B B A A B (A default, B `GLM53_ROUTED_PASS=1`), median and range of
+5 servers per side:
+
+| Prefill | Default | `GLM53_ROUTED_PASS=1` | Delta |
+| --- | ---: | ---: | ---: |
+| 53,342 tokens | 498.8 (497.1 to 500.5) tok/s | 531.0 (530.0 to 532.4) tok/s | **+6.5%** |
+| 13,128 tokens | 512.8 (511.3 to 514.5) tok/s | 544.2 (542.8 to 544.7) tok/s | **+6.1%** |
+| 65 to 69 tokens (single pass) | 93.7 to 116.9 tok/s | 93.9 to 116.3 tok/s | unchanged |
+| Decode (all turns) | 25.32 tok/s | 25.32 tok/s | unchanged |
+
+Greedy replies are identical in all 10 turns of all 10 servers. The same
+kernels compute every row from the same inputs, so the output checksum above
+is equal across plans. The KL oracle was not run. The GTT peak grows by
+1,216 MiB at the 8,192-token pass (22,591 to 23,807 MiB; the pass-wide
+`mid_half_`, `y_`, and plan), which is why the knob is off by default.
+Slices of 4,096 tokens fill tiles the same way but gained only +1.7% to
++2.3% in a separate experiment build, and they changed a greedy reply on the
+53,342-token prompt. 9/9 `glm53flash` test binaries pass, run directly.

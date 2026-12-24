@@ -35,6 +35,7 @@ struct DecoderScratch {
   // layer in slices of this size (Decoder::RunTrunkSliced). max_chunk when
   // Create's slice is 0 or larger.
   std::uint32_t slice = 1;
+  std::uint32_t routed_rows = 1;
   std::uint32_t pool_stride = 0;
   std::uint32_t max_cells = 0;
   bool failed = false;
@@ -265,6 +266,7 @@ private:
                int groups);
   bool BoundRoutedGrid();
   bool RoutedF16Pair(const LayerWeights& L) const;
+  bool RoutedF16SkipsSliceBuffers(const LayerWeights& L) const;
   struct ExpertWeights {
     const void *gate, *up, *down;
     const void* const* gate_table;
@@ -289,8 +291,9 @@ private:
   bool DflyCorrect(std::uint32_t k, std::int32_t prev, std::int32_t* best,
                    float* prob);
   // Ffn runs the whole block; a sliced pass runs kRoute per slice, then
-  // PrepareExperts once over the pass, then kExperts per slice.
-  enum class FfnPart { kAll, kRoute, kExperts };
+  // PrepareExperts once over the pass, then kExperts per slice (kCombine
+  // when RoutedF16 already ran over the whole pass).
+  enum class FfnPart { kAll, kRoute, kExperts, kCombine };
   bool Ffn(const LayerWeights& L, int il, FfnPart part = FfnPart::kAll);
   bool PrepareExperts(int il);
   void PredictRoutes(int il, std::uint32_t off);
