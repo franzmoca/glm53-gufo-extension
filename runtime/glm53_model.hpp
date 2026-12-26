@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <gufo/ext/experimental/expert_stream.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <memory>
@@ -167,6 +168,16 @@ struct DflashWeights {
 
 bool ReadConfig(const core::GgufReader& r, Config* c, std::string* error);
 
+class Model;
+
+/// What Load puts on the device beside the sessions, from the headers alone.
+struct LoadPlan {
+  /// hip::DeviceHeapBytes over the resident tensors and the drafter's.
+  std::uint64_t weight_bytes = 0;
+  /// expert_stream::StageBytes of the store; 0 for a resident load.
+  std::uint64_t stage_bytes = 0;
+};
+
 struct LoadOptions {
   /// Streams the routed experts (blk.3 to blk.44, and blk.45 when MTP is
   /// loaded and any attached .expert-tails file includes it) instead of
@@ -182,6 +193,10 @@ struct LoadOptions {
   /// A DFly2 or DFlash2 drafter GGUF to load with the model.
   std::filesystem::path dfly_path;
   std::filesystem::path dflash_path;
+  /// Called once, after every header is read and before the first device
+  /// allocation.  `planned` holds no device memory, so only its shape queries
+  /// are valid.
+  std::function<void(const Model& planned, const LoadPlan& plan)> on_planned;
 };
 
 class Model {

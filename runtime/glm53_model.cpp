@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
+#include <gufo/ext/experimental/heap_placement.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/host_budget.hpp>
@@ -326,6 +327,13 @@ bool TensorFile(const core::GgufReader& r, const core::GgufTensorInfo& t,
   return false;
 }
 
+std::uint64_t HeapBytes(const std::vector<Pending>& list) {
+  std::uint64_t bytes = 0;
+  for (const auto& u : list)
+    bytes += gufo::hip::DeviceHeapBytes(u.info->size_bytes);
+  return bytes;
+}
+
 // Allocates and uploads every queued tensor (one allocator for all of them).
 bool UploadQueued(Queue& q, const core::GgufReader& r,
                   std::vector<void*>* owned, std::uint64_t* total,
@@ -422,13 +430,15 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     drafter.emplace(std::move(*staged));
   }
 
+  expert_stream::Layout layout;
+  expert_stream::Policy policy;
+  const std::string tails = gguf_path.string() + ".expert-tails";
   if (options.stream_experts) {
     // Stream the trunk's routed experts (blk.3 to blk.44). blk.45's routed
     // experts stream only with a 43-layer .expert-tails file: drafting runs
     // them at every step, serially, so their misses stall each draft (E51:
     // resident, greedy +1.9% for a 3.5 GiB smaller cache).
     const std::uint32_t trunk_moe_layers = c.n_layer - c.leading_dense;
-    const std::string tails = gguf_path.string() + ".expert-tails";
     const std::uint32_t tails_layers = PeekTailsLayers(tails);
     const bool has_mtp_tensors =
         c.nextn_layers > 0 && r.FindTensor("blk." + std::to_string(c.n_layer) +
@@ -439,7 +449,6 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
         trunk_moe_layers + (include_mtp_layer ? 1 : 0);
     m->stream_mtp_experts_ = include_mtp_layer && options.load_mtp;
 
-    expert_stream::Layout layout;
     layout.experts = c.n_expert;
     layout.top_k = c.n_expert_used;
     layout.pieces = 3;
@@ -511,7 +520,6 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
                                                  u.dst) != streamed.end();
                               }),
                list.end());
-    expert_stream::Policy policy;
     policy.cache_limit_bytes = options.expert_cache_bytes;
     policy.ranking = SeedRanking(c, gguf_path.string() + ".expert-histogram",
                                  moe_layers, &policy.ranking_source);
@@ -527,6 +535,17 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     // batches never reach the cap.
     policy.use_cap = 256;
     m->traces_experts_ = !policy.trace_path.empty();
+  }
+  m->streams_experts_ = options.stream_experts;
+  if (options.on_planned) {
+    options.on_planned(
+        *m, {.weight_bytes = HeapBytes(q.list()) +
+                             (drafter ? HeapBytes(drafter->queue.list()) : 0),
+             .stage_bytes = options.stream_experts
+                                ? expert_stream::StageBytes(layout, policy)
+                                : 0});
+  }
+  if (options.stream_experts) {
     m->expert_store_ = expert_stream::Store::Create(layout, policy);
     if (m->expert_store_ == nullptr) {
       if (error)
@@ -540,7 +559,6 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
       m->expert_tails_ = m->expert_store_->AttachTails(tails.c_str());
   }
 
-  m->streams_experts_ = options.stream_experts;
   m->owned_.reserve(q.list().size());
   if (!UploadQueued(q, r, &m->owned_, &m->weight_bytes_, error))
     return nullptr;

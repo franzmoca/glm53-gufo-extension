@@ -107,6 +107,12 @@
       ],
       "role": "test"
     },
+    "glm53flash_need_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
     "glm53flash_hc_fused_test": {
       "requires": [
         "testing",

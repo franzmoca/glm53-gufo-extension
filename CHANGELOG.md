@@ -5,6 +5,14 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 
 ## Unreleased
 
+### Added
+
+* **memory need:** the server announces the GPU memory the model will hold
+  before it allocates any, so a streamed load reports about 22 GiB, not the
+  137 GiB of the GGUF. It needs Gufo 80fa3189. That Gufo keeps the
+  streamed-expert cache out of the need, so the announced need is right on a
+  streamed load.
+
 ### Performance
 
 Measured on streamed `UD-Q3_K_XL` with every expert cached, with identical
