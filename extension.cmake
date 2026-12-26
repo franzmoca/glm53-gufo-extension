@@ -239,6 +239,32 @@ _glm53flash_test(mmvq_typed "hip;gpu;gfx1151"
   LINK_LIBRARIES gufo_glm53flash_hip gufo_glm53flash_mmq gufo_ext_core
     gufo_ext_hip)
 
+set(_glm53flash_uncounted
+  "${PROJECT_SOURCE_DIR}/tests/runtime/hip/uncounted_allocations_test.py")
+# Gufo's Nix package drops tests/ and its SDK builds without tests, so the
+# script can be absent.
+if(BUILD_TESTING AND NOT EXISTS "${_glm53flash_uncounted}")
+  message(STATUS
+    "glm53flash: skipping uncounted_allocations: script not found")
+endif()
+if(BUILD_TESTING AND EXISTS "${_glm53flash_uncounted}")
+  find_package(Python3 COMPONENTS Interpreter)
+  if(NOT Python3_Interpreter_FOUND)
+    message(STATUS
+      "glm53flash: skipping uncounted_allocations: no Python interpreter")
+  endif()
+  if(Python3_Interpreter_FOUND)
+    set(GLM53FLASH_SOURCE_ROOT "${CMAKE_CURRENT_LIST_DIR}")
+    configure_file("${CMAKE_CURRENT_LIST_DIR}/tests/uncounted_allocations.json.in"
+      "${CMAKE_CURRENT_BINARY_DIR}/glm53flash_uncounted_allocations.json" @ONLY)
+    add_test(NAME glm53flash.uncounted_allocations
+      COMMAND ${Python3_EXECUTABLE} "${_glm53flash_uncounted}"
+        "${CMAKE_CURRENT_BINARY_DIR}/glm53flash_uncounted_allocations.json")
+    set_tests_properties(glm53flash.uncounted_allocations PROPERTIES
+      LABELS "glm53flash;cpu;repository" TIMEOUT 30)
+  endif()
+endif()
+
 install(FILES
   "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"
   DESTINATION share/licenses/gufo/extensions/glm53flash)

@@ -108,7 +108,7 @@ bool Decoder::AllocDflash() {
   dflash_lat_ = Alloc((kB - 1) * kTopK * kTopK);
   dflash_anchor_ = reinterpret_cast<std::int32_t*>(Alloc(1));
   dflash_mask_dev_ = Alloc((kB - 1) * dm);
-  if (scratch_->screen_head != nullptr) {
+  if (scratch_->screens_drafts) {
     const std::size_t s_top = (kB - 1) * glm53_screen_top();
     dflash_screen_x16_ = Alloc(8 * dm);  // 16 * dm FP16 values
     dflash_screen_idx_ = reinterpret_cast<std::int32_t*>(Alloc(s_top));

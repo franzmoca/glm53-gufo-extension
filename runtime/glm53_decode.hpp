@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <gufo/ext/experimental/buffer_sink.hpp>
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,9 +27,12 @@ struct DecoderScratch {
   ~DecoderScratch();
   static std::shared_ptr<DecoderScratch> Create(
       const Model& model, std::uint32_t max_context, std::uint32_t max_chunk,
-      std::string* error, bool enable_verify = false, std::uint32_t slice = 0);
+      std::string* error, bool enable_verify = false, std::uint32_t slice = 0,
+      gufo::hip::BufferSink* counting = nullptr);
 
   float* Alloc(std::size_t floats);
+
+  gufo::hip::BufferSink* counting = nullptr;
 
   std::uint32_t max_chunk = 1;
   // Tokens the attention and FFN workspaces hold: a longer pass runs each
@@ -76,6 +80,8 @@ struct DecoderScratch {
   float* verify_logits = nullptr;        // [kVerifyMax][n_vocab]
   // Draft screening copy of the output head (E43); null when disabled.
   void* screen_head = nullptr;
+  // Decided from the model alone, so a counted load sees the same answer.
+  bool screens_drafts = false;
 };
 
 class Decoder {
@@ -100,7 +106,8 @@ public:
       const Model& model, std::uint32_t max_context, std::string* error,
       std::uint32_t max_chunk = 256,
       std::shared_ptr<DecoderScratch> shared_scratch = nullptr,
-      bool enable_mtp = false, std::uint32_t slice = 0);
+      bool enable_mtp = false, std::uint32_t slice = 0,
+      gufo::hip::BufferSink* counting = nullptr);
 
   /// Runs `token` at the next position; the logits stay on the device.
   bool Step(std::int32_t token, std::string* error);
@@ -245,6 +252,7 @@ private:
   explicit Decoder(const Model& model) : model_(model) {}
 
   float* Alloc(std::size_t floats);
+  bool OpenStreams(std::string* error);
   bool Forward(const std::int32_t* tokens, std::uint32_t n);
   bool RunTrunk(const std::int32_t* tokens, std::uint32_t n, bool save_snaps);
   bool ApplyInputRows(std::uint32_t n);
@@ -320,6 +328,7 @@ private:
   std::vector<InputRows> input_rows_;
   Tap tap_;
   bool failed_ = false;
+  gufo::hip::BufferSink* counting_ = nullptr;
   std::vector<void*> owned_;
 
   // Per-layer state: KDA layers own conv windows and the recurrent state,

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <gufo/ext/adapter.hpp>
+#include <gufo/ext/experimental/buffer_sink.hpp>
 #include <gufo/ext/transfer_pool.hpp>
 #include <memory>
 #include <span>
@@ -45,6 +46,11 @@ public:
                       cache::Identity identity, std::uint32_t max_chunk = 2048,
                       bool enable_mtp = false, std::uint32_t slice = 0);
   ~ContinuationAdapter() override;
+
+  static bool CountSlot(const Model& model, std::uint32_t context,
+                        std::uint32_t max_chunk, bool enable_mtp,
+                        std::uint32_t slice, gufo::hip::LoadCount& count,
+                        std::string* error);
 
   [[nodiscard]] Decoder& GetSession(cache::Slot& slot);
 
@@ -104,6 +110,12 @@ private:
     std::size_t bytes;
     bool host{false};
   };
+
+  static std::unique_ptr<Decoder> MakeSession(
+      const Model& model, std::uint32_t context, std::uint32_t max_chunk,
+      bool enable_spec, std::uint32_t slice,
+      std::shared_ptr<DecoderScratch>* scratch, std::string* error,
+      gufo::hip::LoadCount* count = nullptr);
 
   [[nodiscard]] State& As(cache::Slot& slot) const;
   [[nodiscard]] const State& As(const cache::Slot& slot) const;

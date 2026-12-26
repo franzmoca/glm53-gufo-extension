@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <gufo/ext/component_cache_resources.hpp>
 #include <string>
 #include <string_view>
 
@@ -69,6 +70,27 @@ bool StoreWaitDeferred(expert_stream::Store* store, hipStream_t stream) {
 #endif
 }
 
+bool AllocPinned(void** p, std::size_t bytes, unsigned flags,
+                 gufo::hip::BufferSink* counting) {
+  if (counting != nullptr) {
+    const bool ok = counting->Pinned(p, bytes, "glm53", flags);
+    *p = nullptr;
+    return ok;
+  }
+  return hipHostMalloc(p, bytes, flags) == hipSuccess;
+}
+
+bool SideStreamEnabled() {
+  return std::getenv("GLM53_NO_SIDE_STREAM") == nullptr;
+}
+
+void CountStreams(gufo::hip::BufferSink& counting) {
+  void* unused = nullptr;
+  const int streams = SideStreamEnabled() ? 2 : 1;
+  for (int i = 0; i < streams; ++i)
+    (void)counting.Loose(&unused, gufo::hip::kTransferStreamBytes, "glm53");
+}
+
 }  // namespace
 
 DecoderScratch::~DecoderScratch() {
@@ -78,7 +100,12 @@ DecoderScratch::~DecoderScratch() {
     (void)hipHostFree(p);
 }
 
+// Counting returns null, so no allocation may depend on an earlier buffer.
 float* DecoderScratch::Alloc(std::size_t floats) {
+  if (counting != nullptr) {
+    (void)counting->Take<float>(floats);
+    return nullptr;
+  }
   void* p = nullptr;
   if (hipMalloc(&p, floats * sizeof(float)) != hipSuccess) {
     failed = true;
@@ -91,8 +118,10 @@ float* DecoderScratch::Alloc(std::size_t floats) {
 
 std::shared_ptr<DecoderScratch> DecoderScratch::Create(
     const Model& model, std::uint32_t max_context, std::uint32_t chunk,
-    std::string* error, bool enable_verify, std::uint32_t slice) {
+    std::string* error, bool enable_verify, std::uint32_t slice,
+    gufo::hip::BufferSink* counting) {
   auto s = std::make_shared<DecoderScratch>();
+  s->counting = counting;
   const Config& c = model.config();
   s->max_chunk = std::max<std::uint32_t>(chunk, 1);
   s->slice = slice == 0 ? s->max_chunk : std::min(slice, s->max_chunk);
@@ -136,17 +165,18 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
   s->pool_stride = static_cast<std::uint32_t>(max_pools);
   s->router = s->Alloc(T * c.n_expert);
   s->weights = s->Alloc(T * c.n_expert_used);
-  if (model.streams_experts()) {
-    void* ids_host = nullptr;
-    if (hipHostMalloc(&ids_host, T * c.n_expert_used * sizeof(std::int32_t),
-                      hipHostMallocCoherent) == hipSuccess) {
-      std::memset(ids_host, 0, T * c.n_expert_used * sizeof(std::int32_t));
+  const std::size_t ids_bytes = T * c.n_expert_used * sizeof(std::int32_t);
+  void* ids_host = nullptr;
+  if (model.streams_experts() &&
+      AllocPinned(&ids_host, ids_bytes, hipHostMallocCoherent, counting)) {
+    if (ids_host != nullptr) {
+      std::memset(ids_host, 0, ids_bytes);
       s->owned_host.push_back(ids_host);
       s->ids = static_cast<std::int32_t*>(ids_host);
     }
-  }
-  if (s->ids == nullptr)
+  } else {
     s->ids = reinterpret_cast<std::int32_t*>(s->Alloc(T * c.n_expert_used));
+  }
   // Attention (KDA or MLA) and FFN never run concurrently, so their large
   // per-slice workspaces share one arena (saves ~640 MiB at S=2048).
   {
@@ -270,9 +300,11 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
     const DeviceTensor& head = model.output();
     const bool screens = head.type == kTypeQ8_0 ||
                          (head.type == kTypeQ6_K && model.dflash() == nullptr);
-    if ((model.has_mtp() || model.dflash() != nullptr) && screens &&
-        head.ptr != nullptr && c.d_model % 64 == 0 &&
-        (screen_env == nullptr || std::string_view(screen_env) != "0")) {
+    s->screens_drafts =
+        (model.has_mtp() || model.dflash() != nullptr) && screens &&
+        c.d_model % 64 == 0 &&
+        (screen_env == nullptr || std::string_view(screen_env) != "0");
+    if (s->screens_drafts) {
       const std::uint64_t bytes = glm53_screen_bytes(c.n_vocab, c.d_model);
       s->screen_head = s->Alloc(bytes / sizeof(float) + 1);
       if (s->screen_head != nullptr &&
@@ -317,6 +349,10 @@ Decoder::~Decoder() {
 }
 
 float* Decoder::Alloc(std::size_t floats) {
+  if (counting_ != nullptr) {
+    (void)counting_->Take<float>(floats);
+    return nullptr;
+  }
   void* p = nullptr;
   if (hipMalloc(&p, floats * sizeof(float)) != hipSuccess) {
     failed_ = true;
@@ -327,41 +363,49 @@ float* Decoder::Alloc(std::size_t floats) {
   return static_cast<float*>(p);
 }
 
-std::unique_ptr<Decoder> Decoder::Create(
-    const Model& model, std::uint32_t max_context, std::string* error,
-    std::uint32_t max_chunk, std::shared_ptr<DecoderScratch> shared_scratch,
-    bool enable_mtp, std::uint32_t slice) {
-  std::unique_ptr<Decoder> d(new Decoder(model));
-  const Config& c = model.config();
+bool Decoder::OpenStreams(std::string* error) {
   if (glm53_mmq_init(0) != 0 ||
-      hipStreamCreateWithFlags(&d->stream_, hipStreamNonBlocking) !=
-          hipSuccess) {
+      hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking) != hipSuccess) {
     if (error)
       *error = "glm53: HIP initialization failed";
-    return nullptr;
+    return false;
   }
   (void)glm53_ops_init();
-  glm53_pool_set_stream(d->stream_);
-  if (std::getenv("GLM53_NO_SIDE_STREAM") == nullptr) {
-    if (hipStreamCreateWithFlags(&d->side_stream_, hipStreamNonBlocking) ==
+  glm53_pool_set_stream(stream_);
+  if (SideStreamEnabled()) {
+    if (hipStreamCreateWithFlags(&side_stream_, hipStreamNonBlocking) ==
             hipSuccess &&
-        hipEventCreateWithFlags(&d->ev_norm_, hipEventDisableTiming) ==
+        hipEventCreateWithFlags(&ev_norm_, hipEventDisableTiming) ==
             hipSuccess &&
-        hipEventCreateWithFlags(&d->ev_shexp_, hipEventDisableTiming) ==
+        hipEventCreateWithFlags(&ev_shexp_, hipEventDisableTiming) ==
             hipSuccess) {
       // Ready for shared-expert overlap.
     } else {
-      if (d->ev_norm_ != nullptr)
-        (void)hipEventDestroy(d->ev_norm_);
-      if (d->ev_shexp_ != nullptr)
-        (void)hipEventDestroy(d->ev_shexp_);
-      if (d->side_stream_ != nullptr)
-        (void)hipStreamDestroy(d->side_stream_);
-      d->ev_norm_ = nullptr;
-      d->ev_shexp_ = nullptr;
-      d->side_stream_ = nullptr;
+      if (ev_norm_ != nullptr)
+        (void)hipEventDestroy(ev_norm_);
+      if (ev_shexp_ != nullptr)
+        (void)hipEventDestroy(ev_shexp_);
+      if (side_stream_ != nullptr)
+        (void)hipStreamDestroy(side_stream_);
+      ev_norm_ = nullptr;
+      ev_shexp_ = nullptr;
+      side_stream_ = nullptr;
     }
   }
+  return true;
+}
+
+std::unique_ptr<Decoder> Decoder::Create(
+    const Model& model, std::uint32_t max_context, std::string* error,
+    std::uint32_t max_chunk, std::shared_ptr<DecoderScratch> shared_scratch,
+    bool enable_mtp, std::uint32_t slice, gufo::hip::BufferSink* counting) {
+  std::unique_ptr<Decoder> d(new Decoder(model));
+  d->counting_ = counting;
+  const Config& c = model.config();
+  if (counting != nullptr)
+    CountStreams(*counting);
+  else if (!d->OpenStreams(error))
+    return nullptr;
   d->max_context_ = max_context;
   d->max_chunk_ = std::max<std::uint32_t>(max_chunk, 1);
   d->mtp_enabled_ = enable_mtp && model.has_mtp();
@@ -386,9 +430,10 @@ std::unique_ptr<Decoder> Decoder::Create(
     const std::uint32_t layers = c.n_layer - c.leading_dense;
     d->pred_ids_ = reinterpret_cast<std::int32_t*>(d->Alloc(rows));
     d->pred_w_ = d->Alloc(rows);
-    bool ok = d->pred_ids_ != nullptr && d->pred_w_ != nullptr &&
-              hipHostMalloc(reinterpret_cast<void**>(&d->pred_pinned_),
-                            layers * rows * sizeof(std::int32_t)) == hipSuccess;
+    const bool pinned = AllocPinned(reinterpret_cast<void**>(&d->pred_pinned_),
+                                    layers * rows * sizeof(std::int32_t),
+                                    hipHostMallocDefault, counting);
+    bool ok = pinned && d->pred_ids_ != nullptr && d->pred_w_ != nullptr;
     for (std::uint32_t l = 0; ok && l < layers; ++l) {
       hipEvent_t event = nullptr;
       ok = hipEventCreateWithFlags(&event, hipEventDisableTiming) == hipSuccess;
@@ -405,8 +450,9 @@ std::unique_ptr<Decoder> Decoder::Create(
   if (shared_scratch) {
     d->scratch_ = std::move(shared_scratch);
   } else {
-    d->scratch_ = DecoderScratch::Create(model, max_context, d->max_chunk_,
-                                         error, d->spec_enabled_, slice);
+    d->scratch_ =
+        DecoderScratch::Create(model, max_context, d->max_chunk_, error,
+                               d->spec_enabled_, slice, counting);
     if (!d->scratch_)
       return nullptr;
   }
@@ -541,7 +587,8 @@ std::unique_ptr<Decoder> Decoder::Create(
   d->plan_tiles_ = s.plan_tiles;
   d->expert_plan_ = s.expert_plan;
   d->ones_ = s.ones;
-  d->embed_host_.resize(T * dm);
+  if (counting == nullptr)
+    d->embed_host_.resize(T * dm);
   if (d->dfly_ != nullptr && !d->AllocDfly()) {
     if (error)
       *error = "glm53: DFly2 drafter allocation failed";
