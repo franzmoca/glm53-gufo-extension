@@ -428,7 +428,7 @@ public:
         use_mtp_(use_mtp),
         mtp_drafts_(mtp_drafts),
         ram_share_bytes_(ram_share_bytes),
-        chunk_(PrefillChunk(model_->expert_store() != nullptr, max_context)),
+        chunk_(PrefillChunk(model_->streams_experts(), max_context)),
         eos_id_(model_->tokenizer().eos()),
         eot_id_(model_->tokenizer().Find(GlmTokens::kEndOfText)),
         user_id_(model_->tokenizer().Find(GlmTokens::kUser)),
@@ -1275,6 +1275,8 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
   // The store sizes its route buffers for the longest pass.
   load_options.max_batch_tokens =
       PrefillChunk(load_options.stream_experts, StreamedPass());
+  load_options.dfly_path = dfly_path;
+  load_options.dflash_path = dflash_path;
   if (const auto* bytes = ext::FindOption<std::int64_t>(
           options.provider_options, "--expert-cache-bytes")) {
     if (*bytes <= 0 || !load_options.stream_experts) {
@@ -1294,10 +1296,6 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     return nullptr;
   }
   if (use_dfly) {
-    if (!loaded->LoadDrafter(dfly_path, &load_error)) {
-      set_error("Failed to load the DFly2 drafter: " + load_error);
-      return nullptr;
-    }
     // The drafter's block bounds the drafts per pass.
     const auto block = static_cast<std::int64_t>(loaded->dfly()->block_size);
     if (!drafts_set)
@@ -1305,10 +1303,6 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     mtp_drafts_opt = std::min<std::int64_t>(mtp_drafts_opt, block - 1);
   }
   if (use_dflash) {
-    if (!loaded->LoadDflash(dflash_path, &load_error)) {
-      set_error("Failed to load the DFlash2 drafter: " + load_error);
-      return nullptr;
-    }
     const auto block = static_cast<std::int64_t>(loaded->dflash()->block_size);
     if (!drafts_set)
       mtp_drafts_opt = block - 1;
@@ -1346,21 +1340,21 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     // vision tower on demand for image prefill and unload it afterwards so the
     // expert cache keeps that memory during text generation.
     const bool vision_on_demand = encoder != nullptr &&
-                                  model->expert_store() != nullptr &&
+                                  model->streams_experts() &&
                                   options.vision_model_path.empty();
     if (encoder != nullptr && !vision_on_demand) {
       encoder->Upload();
       (void)encoder->identity();
     }
     const std::size_t ram_share =
-        model->expert_store() != nullptr
+        model->streams_experts()
             ? CheckpointBytes(model->config(), max_context, model->has_mtp())
             : 0;
     server::Logger::Info(
         "loader",
         "event=glm53_loaded resident_bytes=" +
-            std::to_string(model->weight_bytes()) + " stream_experts=" +
-            (model->expert_store() != nullptr ? "1" : "0") +
+            std::to_string(model->weight_bytes()) +
+            " stream_experts=" + (model->streams_experts() ? "1" : "0") +
             " prompt_cache_share_bytes=" + std::to_string(ram_share) +
             " context=" + std::to_string(max_context) + " mtp=" +
             (use_mtp && !use_drafter ? "on" : "off") + " dfly2_bytes=" +

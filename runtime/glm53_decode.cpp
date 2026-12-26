@@ -136,7 +136,7 @@ std::shared_ptr<DecoderScratch> DecoderScratch::Create(
   s->pool_stride = static_cast<std::uint32_t>(max_pools);
   s->router = s->Alloc(T * c.n_expert);
   s->weights = s->Alloc(T * c.n_expert_used);
-  if (model.expert_store() != nullptr) {
+  if (model.streams_experts()) {
     void* ids_host = nullptr;
     if (hipHostMalloc(&ids_host, T * c.n_expert_used * sizeof(std::int32_t),
                       hipHostMallocCoherent) == hipSuccess) {
@@ -377,10 +377,9 @@ std::unique_ptr<Decoder> Decoder::Create(
   }
   // Streamed experts are prepared on the host between layers, which a
   // captured graph cannot do.
-  if (model.expert_store() != nullptr)
+  if (model.streams_experts())
     d->use_graph_ = false;
-  if (auto* store = model.expert_store();
-      store != nullptr && !store->Tracing() &&
+  if (model.streams_experts() && !model.traces_experts() &&
       std::getenv("GLM53_NO_PREDICT") == nullptr) {
     const std::size_t rows =
         static_cast<std::size_t>(d->max_chunk_) * c.n_expert_used;
