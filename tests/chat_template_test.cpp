@@ -10,6 +10,7 @@
 #include <gufo/ext/json.hpp>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -22,6 +23,7 @@
 namespace {
 
 namespace glm = gufo::models::glm53;
+using gufo::ReasoningOptions;
 using gufo::ext::ChatMessage;
 using gufo::ext::ChatRequest;
 using gufo::ext::ChatRole;
@@ -217,6 +219,35 @@ std::string Diff(const std::string& got, const std::string& want) {
   };
   return "at byte " + std::to_string(i) + "\n  got:  " + around(got) +
          "\n  want: " + around(want);
+}
+
+std::string EffortLine(const ReasoningOptions& reasoning) {
+  ChatRequest request;
+  request.messages.emplace_back(ChatRole::kUser, "Hi");
+  request.reasoning = reasoning;
+  const std::string text = glm::RenderChat(request);
+  constexpr std::string_view kKey = "Reasoning Effort: ";
+  const std::size_t begin = text.find(kKey) + kKey.size();
+  return text.substr(begin, text.find('<', begin) - begin);
+}
+
+void CheckEffort() {
+  using E = gufo::ReasoningEffort;
+  const std::pair<std::optional<E>, std::string> cases[] = {
+      {std::nullopt, "High"}, {E::kMinimal, "Low"}, {E::kLow, "Low"},
+      {E::kMedium, "High"},   {E::kHigh, "High"},   {E::kXHigh, "Max"},
+      {E::kMax, "Max"}};
+  for (const auto& [effort, want] : cases) {
+    ReasoningOptions options;
+    options.effort = effort;
+    const std::string name =
+        effort ? "effort " + std::to_string(static_cast<int>(*effort))
+               : "effort unset";
+    Expect(EffortLine(options) == want, name + " renders " + want);
+    options.enabled = false;
+    Expect(EffortLine(options) == want,
+           name + " renders " + want + " with thinking off");
+  }
 }
 
 void CheckGoldens() {
@@ -421,6 +452,7 @@ void CheckImageParts() {
 
 int main() {
   try {
+    CheckEffort();
     CheckGoldens();
     CheckImageParts();
     CheckSpelledControls();

@@ -43,6 +43,20 @@ minimum, pads black at the bottom right and standardizes with the CLIP mean
 and std. Text attention is causal, so a prompt step may end inside an image
 (E25).
 
+### Reasoning effort
+
+The chat template knows three efforts, `low`, `high`, and `max`, and renders
+`Max` for any other value or for none. Gufo has six. The extension maps each
+to the nearest template effort, and a request with no effort gets `High`:
+
+| Gufo effort | none | `minimal` | `low` | `medium` | `high` | `xhigh` | `max` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Template | `High` | `Low` | `Low` | `High` | `High` | `Max` | `Max` |
+
+`Max` is opt-in. On one question it used 10.9 times the tokens of `High` for
+an answer 1.4 times as long. With thinking off, the effort line stays the
+same and the generation prompt closes its `<think>`.
+
 ## Model files
 
 From the GGUF headers ([gguf_bytes.py](../../../tools/glm53/gguf_bytes.py)),

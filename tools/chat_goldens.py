@@ -5,10 +5,11 @@
         tests/fixtures/chat_template.jinja tests/fixtures/chat_goldens.json
 
 Each case is rendered with `add_generation_prompt=True`. Request fields map to
-template variables as the extension maps them: `effort` to `reasoning_effort`,
-`preserve_thinking: false` to `clear_thinking: true`. The template has no
-switch for thinking off; the extension then closes the open `<think>`, which
-the C++ test appends to the golden.
+template variables as the extension maps them: `effort` (or none) through
+EFFORT to `reasoning_effort`, `preserve_thinking: false` to
+`clear_thinking: true`. The template has no switch for thinking off; the
+extension then closes the open `<think>`, which the C++ test appends to the
+golden.
 """
 import hashlib
 import json
@@ -18,6 +19,16 @@ from jinja2.exceptions import TemplateError
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 IMAGE = {"type": "image"}
+
+EFFORT = {
+    None: "high",
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "max",
+    "max": "max",
+}
 
 WEATHER = {
     "type": "function",
@@ -80,7 +91,7 @@ CASES = [
         "messages": [{"role": "user", "content": "Hi"}],
     },
     {
-        "name": "effort medium renders max",
+        "name": "effort medium",
         "effort": "medium",
         "messages": [{"role": "user", "content": "Hi"}],
     },
@@ -324,8 +335,7 @@ def main():
             "tools": tools,
             "add_generation_prompt": True,
         }
-        if "effort" in case:
-            variables["reasoning_effort"] = case["effort"]
+        variables["reasoning_effort"] = EFFORT[case.get("effort")]
         if case.get("preserve_thinking") is False:
             variables["clear_thinking"] = True
         cases.append(dict(case, rendered=template.render(**variables)))
