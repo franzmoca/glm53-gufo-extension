@@ -2589,7 +2589,10 @@ A B B A A B B A A B (A default, B `GLM53_ROUTED_PASS=1`), median and range of
 
 Greedy replies are identical in all 10 turns of all 10 servers. The same
 kernels compute every row from the same inputs, so the output checksum above
-is equal across plans. The KL oracle was not run. The GTT peak grows by
+is equal across plans. Decode-probe logits over a 6,113-token prompt
+(`--chunk 8192 --slice 2048 --stream-experts`) with E72 to E75 and
+`GLM53_ROUTED_PASS=1` are byte-identical to the build before E72: KL 0 at
+every position, top-1 agreement 1.000. The GTT peak grows by
 1,216 MiB at the 8,192-token pass (22,591 to 23,807 MiB; the pass-wide
 `mid_half_`, `y_`, and plan), which is why the knob is off by default.
 Slices of 4,096 tokens fill tiles the same way but gained only +1.7% to
@@ -2638,5 +2641,8 @@ depend on it. Median and range of the 3 servers:
 | 65 to 69 tokens of context | 24.19 to 27.04 tok/s | 24.20 to 27.07 tok/s | unchanged |
 
 Greedy replies are identical in all 10 turns of all servers, and the scores
-are bitwise equal in the standalone comparison. The KL oracle was not run.
+are bitwise equal in the standalone comparison. The logits are byte-identical
+to the build before E72 (the decode-probe run in E74).
+`tests/kpool_scores_test.cpp` checks these scores bit for bit against a host
+reference, and E72's prefill scores within their FP16 rounding.
 9/9 `glm53flash` test binaries pass, run directly.

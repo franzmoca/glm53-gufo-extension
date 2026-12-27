@@ -231,6 +231,8 @@ _glm53flash_test(bf16_wave "hip;gpu;gfx1151"
   LINK_LIBRARIES gufo_glm53flash_hip gufo_ext_core gufo_ext_hip)
 _glm53flash_test(screen_head "hip;gpu;gfx1151"
   LINK_LIBRARIES gufo_glm53flash_hip gufo_ext_core gufo_ext_hip)
+_glm53flash_test(kpool_scores "hip;gpu;gfx1151"
+  LINK_LIBRARIES gufo_glm53flash_hip gufo_ext_core gufo_ext_hip)
 _glm53flash_test(expert_gemv "hip;gpu;gfx1151"
   LINK_LIBRARIES gufo_glm53flash_hip gufo_ext_core gufo_ext_hip)
 _glm53flash_test(mmvq_typed "hip;gpu;gfx1151"
