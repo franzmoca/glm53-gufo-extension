@@ -198,6 +198,7 @@ expert reads; nothing else changes.
 - [EXPERIMENTS.md](docs/models/glm-5.3-flash/EXPERIMENTS.md): every
   optimization tried, kept or not, with its numbers.
 - [BACKLOG.md](docs/models/glm-5.3-flash/BACKLOG.md): open work.
+- [CHANGELOG.md](CHANGELOG.md): user-facing changes.
 
 ## License
 

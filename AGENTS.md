@@ -62,4 +62,24 @@ private paths, and describe fine-tunes by uploader and format, never by name.
 ## Development
 
 - Conventional Commits with a single-line message, scope `glm53`.
+- Add each user-facing change to the `Unreleased` section of
+  [CHANGELOG.md](CHANGELOG.md), linking its experiment or PR.
 - Use `gh` for GitHub operations after checking `gh auth status`.
+
+## Releasing
+
+A release is one `chore(glm53): release X.Y.Z` commit on `main` and its tag:
+
+1. Set `version` in `extension.json`, and move `Unreleased` in `CHANGELOG.md`
+   to `## X.Y.Z (YYYY-MM-DD)`, naming the pinned Gufo revision and the
+   extension API it needs. Leave an empty `Unreleased` above it.
+2. On the build at that pin, run the `glm53flash.*` tests and check that a
+   served greedy reply is the same with and without MTP drafting. Record the
+   results in the release PR.
+3. After the commit merges, tag it and push the tag:
+   `git tag -a vX.Y.Z -m X.Y.Z <commit> && git push origin vX.Y.Z`.
+   `.github/workflows/release.yml` checks the tag against `extension.json` and
+   publishes the changelog section as the GitHub release.
+
+Raise the minor version when the Gufo pin or the extension API requirement
+changes, and the patch version for fixes on the same pin.
