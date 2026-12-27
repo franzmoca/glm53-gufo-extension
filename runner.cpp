@@ -13,6 +13,7 @@
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/host_budget.hpp>
+#include <gufo/ext/memory_need.hpp>
 #include <gufo/ext/options.hpp>
 #include <gufo/ext/prompt_lookup.hpp>
 #include <gufo/ext/text.hpp>
@@ -33,6 +34,7 @@
 #include "runtime/glm53_draft_policy.hpp"
 #include "runtime/glm53_model.hpp"
 #include "runtime/glm53_mtp_sampling.hpp"
+#include "runtime/glm53_need.hpp"
 #include "runtime/tokenizer.hpp"
 #include "text_contract.hpp"
 #include "vision/encoder.hpp"
@@ -65,7 +67,23 @@ std::uint32_t StreamedPass() {
 std::uint32_t PrefillChunk(bool streamed, std::uint32_t max_context) {
   return streamed ? std::min(StreamedPass(), max_context) : kPrefillChunk;
 }
-constexpr std::size_t kBatchTransferStreams = 8;
+
+std::unique_ptr<ContinuationAdapter> MakeAdapter(std::shared_ptr<Model> model,
+                                                 std::uint32_t context,
+                                                 cache::Identity identity,
+                                                 std::uint32_t chunk,
+                                                 bool speculative) {
+  return std::make_unique<ContinuationAdapter>(std::move(model), context,
+                                               std::move(identity), chunk,
+                                               speculative, kPrefillChunk);
+}
+bool CountAdapterSlot(const Model& model, std::uint32_t context,
+                      std::uint32_t chunk, bool speculative,
+                      gufo::hip::LoadCount& count, std::string* error) {
+  return ContinuationAdapter::CountSlot(model, context, chunk, speculative,
+                                        kPrefillChunk, count, error);
+}
+
 constexpr std::uint32_t kDefaultMtpDrafts = 4;
 // A DFlash2 block pass on streamed Bartowski IQ3_XXS, Q4_K_M drafter with the
 // WMMA 2-bit screening head: one pass whatever the number of drafts it yields.
@@ -428,7 +446,7 @@ public:
         use_mtp_(use_mtp),
         mtp_drafts_(mtp_drafts),
         ram_share_bytes_(ram_share_bytes),
-        chunk_(PrefillChunk(model_->expert_store() != nullptr, max_context)),
+        chunk_(PrefillChunk(model_->streams_experts(), max_context)),
         eos_id_(model_->tokenizer().eos()),
         eot_id_(model_->tokenizer().Find(GlmTokens::kEndOfText)),
         user_id_(model_->tokenizer().Find(GlmTokens::kUser)),
@@ -453,9 +471,8 @@ public:
   CreateComponentCacheResources(cache::ResourceLedger& ledger,
                                 std::size_t ram) const override {
     (void)ram;
-    auto adapter = std::make_unique<ContinuationAdapter>(
-        model_, max_context_, component_identity_, chunk_, use_mtp_,
-        kPrefillChunk);
+    auto adapter = MakeAdapter(model_, max_context_, component_identity_,
+                               chunk_, use_mtp_);
     return hip::CreateHipComponentCacheResources(
         std::move(adapter), ledger,
         {[] { return CacheCeilingBytes(); },
@@ -1275,6 +1292,8 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
   // The store sizes its route buffers for the longest pass.
   load_options.max_batch_tokens =
       PrefillChunk(load_options.stream_experts, StreamedPass());
+  load_options.dfly_path = dfly_path;
+  load_options.dflash_path = dflash_path;
   if (const auto* bytes = ext::FindOption<std::int64_t>(
           options.provider_options, "--expert-cache-bytes")) {
     if (*bytes <= 0 || !load_options.stream_experts) {
@@ -1287,6 +1306,61 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
   }
 
   std::string load_error;
+  Config config;
+  if (!ReadConfig(*reader, &config, &load_error)) {
+    set_error("Failed to load GLM-5.3 Flash: " + load_error);
+    return nullptr;
+  }
+  std::uint32_t max_context = options.max_context;
+  if (max_context == 0) {
+    max_context =
+        std::min<std::uint32_t>(config.context_length, kDefaultContext);
+  }
+  if (max_context < 2 || max_context > config.context_length) {
+    set_error("GLM-5.3 Flash context out of range");
+    return nullptr;
+  }
+  std::shared_ptr<vision::Encoder> encoder;
+  try {
+    encoder = vision::Encoder::Open(options.model_path,
+                                    options.vision_model_path, config.d_model);
+  } catch (const std::exception& e) {
+    set_error(std::string("GLM-5.3 Flash runner init failed: ") + e.what());
+    return nullptr;
+  }
+  // When streaming experts without an explicit --mmproj, load the 1.16 GiB
+  // vision tower on demand for image prefill and unload it afterwards so the
+  // expert cache keeps that memory during text generation.
+  const bool vision_on_demand = encoder != nullptr &&
+                                load_options.stream_experts &&
+                                options.vision_model_path.empty();
+  load_options.on_planned =
+      [context = max_context,
+       chunk = PrefillChunk(load_options.stream_experts, max_context), use_mtp,
+       sessions = static_cast<std::uint32_t>(options.session_count),
+       vision_bytes = encoder != nullptr && !vision_on_demand
+                          ? gufo::hip::DeviceHeapBytes(encoder->WeightBytes())
+                          : std::uint64_t{0}](const Model& planned,
+                                              const LoadPlan& plan) {
+        gufo::hip::LoadCount count;
+        std::string error;
+        if (!CountAdapterSlot(planned, context, chunk, use_mtp, count,
+                              &error)) {
+          server::Logger::Warn(
+              "glm53",
+              "memory need not announced: counting a slot failed: " + error);
+          return;
+        }
+        ext::AnnounceNeed(
+            Need({.weight_bytes = plan.weight_bytes,
+                  .stage_bytes = plan.stage_bytes,
+                  .vision_bytes = vision_bytes,
+                  .scratch_bytes = count.buffers.bytes(),
+                  .scratch_host_bytes = count.buffers.host_bytes(),
+                  .session_bytes = count.state.bytes(),
+                  .session_host_bytes = count.state.host_bytes(),
+                  .sessions = sessions}));
+      };
   std::unique_ptr<Model> loaded =
       Model::Load(options.model_path, &load_error, load_options);
   if (!loaded) {
@@ -1294,10 +1368,6 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     return nullptr;
   }
   if (use_dfly) {
-    if (!loaded->LoadDrafter(dfly_path, &load_error)) {
-      set_error("Failed to load the DFly2 drafter: " + load_error);
-      return nullptr;
-    }
     // The drafter's block bounds the drafts per pass.
     const auto block = static_cast<std::int64_t>(loaded->dfly()->block_size);
     if (!drafts_set)
@@ -1305,10 +1375,6 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     mtp_drafts_opt = std::min<std::int64_t>(mtp_drafts_opt, block - 1);
   }
   if (use_dflash) {
-    if (!loaded->LoadDflash(dflash_path, &load_error)) {
-      set_error("Failed to load the DFlash2 drafter: " + load_error);
-      return nullptr;
-    }
     const auto block = static_cast<std::int64_t>(loaded->dflash()->block_size);
     if (!drafts_set)
       mtp_drafts_opt = block - 1;
@@ -1323,16 +1389,6 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     return nullptr;
   }
 
-  std::uint32_t max_context = options.max_context;
-  if (max_context == 0) {
-    max_context = std::min<std::uint32_t>(model->config().context_length,
-                                          kDefaultContext);
-  }
-  if (max_context < 2 || max_context > model->config().context_length) {
-    set_error("GLM-5.3 Flash context out of range");
-    return nullptr;
-  }
-
   std::string model_fingerprint = options.disk_cache.model_artifact_fingerprint;
   try {
     if (!options.disk_cache.directory.empty() && model_fingerprint.empty()) {
@@ -1340,27 +1396,19 @@ std::shared_ptr<ext::TextModelRunner> CreateGlm53TextRunner(
     }
     const std::string name(
         reader->GetMetadataString("general.name").value_or("GLM 5.3 Flash"));
-    auto encoder = vision::Encoder::Open(
-        options.model_path, options.vision_model_path, model->config().d_model);
-    // When streaming experts without an explicit --mmproj, load the 1.16 GiB
-    // vision tower on demand for image prefill and unload it afterwards so the
-    // expert cache keeps that memory during text generation.
-    const bool vision_on_demand = encoder != nullptr &&
-                                  model->expert_store() != nullptr &&
-                                  options.vision_model_path.empty();
     if (encoder != nullptr && !vision_on_demand) {
       encoder->Upload();
       (void)encoder->identity();
     }
     const std::size_t ram_share =
-        model->expert_store() != nullptr
+        model->streams_experts()
             ? CheckpointBytes(model->config(), max_context, model->has_mtp())
             : 0;
     server::Logger::Info(
         "loader",
         "event=glm53_loaded resident_bytes=" +
-            std::to_string(model->weight_bytes()) + " stream_experts=" +
-            (model->expert_store() != nullptr ? "1" : "0") +
+            std::to_string(model->weight_bytes()) +
+            " stream_experts=" + (model->streams_experts() ? "1" : "0") +
             " prompt_cache_share_bytes=" + std::to_string(ram_share) +
             " context=" + std::to_string(max_context) + " mtp=" +
             (use_mtp && !use_drafter ? "on" : "off") + " dfly2_bytes=" +

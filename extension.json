@@ -2,7 +2,7 @@
   "schema": 1,
   "name": "glm53flash",
   "version": "0.1.0",
-  "api_version": ">= 0.3.43",
+  "api_version": ">= 0.3.144",
   "entry": "glm53flash_register",
   "registration_target": "gufo_glm53flash",
   "depends": [],
@@ -102,6 +102,12 @@
       "role": "test"
     },
     "glm53flash_mtp_sampling_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "glm53flash_need_test": {
       "requires": [
         "testing"
       ],

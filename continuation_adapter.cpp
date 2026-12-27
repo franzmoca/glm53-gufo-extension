@@ -46,6 +46,11 @@ bool Covered(Coverage ranges, std::size_t end) {
   return frontier == end;
 }
 
+bool SpecEnabled(const Model& model, bool enable_mtp) {
+  return enable_mtp && (model.has_mtp() || model.dfly() != nullptr ||
+                        model.dflash() != nullptr);
+}
+
 }  // namespace
 
 class ContinuationAdapter::State final : public cache::Slot {
@@ -170,9 +175,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       max_chunk_(max_chunk),
       slice_(slice),
       enable_mtp_(enable_mtp && model_ && model_->has_mtp()),
-      enable_spec_(enable_mtp && model_ &&
-                   (model_->has_mtp() || model_->dfly() != nullptr ||
-                    model_->dflash() != nullptr)),
+      enable_spec_(model_ && SpecEnabled(*model_, enable_mtp)),
       identity_(std::move(identity)) {
   if (!model_ || identity_.empty() || context < 2) {
     throw std::invalid_argument("invalid GLM-5.3 Flash adapter configuration");
@@ -350,17 +353,38 @@ cache::Identity ContinuationAdapter::CompatibilityIdentity() const {
   return identity_;
 }
 
+std::unique_ptr<Decoder> ContinuationAdapter::MakeSession(
+    const Model& model, std::uint32_t context, std::uint32_t max_chunk,
+    bool enable_spec, std::uint32_t slice,
+    std::shared_ptr<DecoderScratch>* scratch, std::string* error,
+    gufo::hip::LoadCount* count) {
+  if (!*scratch) {
+    *scratch = DecoderScratch::Create(
+        model, context, max_chunk, error, enable_spec, slice,
+        count != nullptr ? &count->buffers : nullptr);
+    if (!*scratch)
+      return nullptr;
+  }
+  return Decoder::Create(model, context, error, max_chunk, *scratch,
+                         enable_spec, 0,
+                         count != nullptr ? &count->state : nullptr);
+}
+
+bool ContinuationAdapter::CountSlot(const Model& model, std::uint32_t context,
+                                    std::uint32_t max_chunk, bool enable_mtp,
+                                    std::uint32_t slice,
+                                    gufo::hip::LoadCount& count,
+                                    std::string* error) {
+  std::shared_ptr<DecoderScratch> scratch;
+  return MakeSession(model, context, max_chunk, SpecEnabled(model, enable_mtp),
+                     slice, &scratch, error, &count) != nullptr;
+}
+
 std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
     cache::MutationGuard& guard) {
   std::string error;
-  if (!shared_scratch_) {
-    shared_scratch_ = DecoderScratch::Create(*model_, context_, max_chunk_,
-                                             &error, enable_spec_, slice_);
-    if (!shared_scratch_)
-      throw std::runtime_error(error);
-  }
-  auto session = Decoder::Create(*model_, context_, &error, max_chunk_,
-                                 shared_scratch_, enable_spec_);
+  auto session = MakeSession(*model_, context_, max_chunk_, enable_spec_,
+                             slice_, &shared_scratch_, &error);
   if (!session)
     throw std::runtime_error(error);
   return std::make_unique<State>(*this, guard, std::move(session));

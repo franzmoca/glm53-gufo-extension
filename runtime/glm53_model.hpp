@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <gufo/ext/experimental/expert_stream.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <memory>
@@ -165,6 +166,18 @@ struct DflashWeights {
   std::uint64_t bytes = 0;
 };
 
+bool ReadConfig(const core::GgufReader& r, Config* c, std::string* error);
+
+class Model;
+
+/// What Load puts on the device beside the sessions, from the headers alone.
+struct LoadPlan {
+  /// hip::DeviceHeapBytes over the resident tensors and the drafter's.
+  std::uint64_t weight_bytes = 0;
+  /// expert_stream::StageBytes of the store; 0 for a resident load.
+  std::uint64_t stage_bytes = 0;
+};
+
 struct LoadOptions {
   /// Streams the routed experts (blk.3 to blk.44, and blk.45 when MTP is
   /// loaded and any attached .expert-tails file includes it) instead of
@@ -177,6 +190,13 @@ struct LoadOptions {
   std::uint64_t expert_cache_bytes = 0;
   /// Most tokens one forward routes at once (the decoder's max_chunk).
   std::uint32_t max_batch_tokens = 4096;
+  /// A DFly2 or DFlash2 drafter GGUF to load with the model.
+  std::filesystem::path dfly_path;
+  std::filesystem::path dflash_path;
+  /// Called once, after every header is read and before the first device
+  /// allocation.  `planned` holds no device memory, so only its shape queries
+  /// are valid.
+  std::function<void(const Model& planned, const LoadPlan& plan)> on_planned;
 };
 
 class Model {
@@ -202,7 +222,7 @@ public:
   }
   [[nodiscard]] const LayerWeights& mtp() const noexcept { return mtp_; }
   [[nodiscard]] bool has_mtp() const noexcept {
-    return mtp_.is_mtp && mtp_.eh_proj.ptr != nullptr;
+    return mtp_.is_mtp && mtp_.eh_proj.bytes != 0;
   }
   [[nodiscard]] const DeviceTensor& output_norm() const noexcept {
     return output_norm_;
@@ -227,6 +247,12 @@ public:
     }
     return -1;
   }
+  /// Whether the routed experts stream; set before the store exists.
+  [[nodiscard]] bool streams_experts() const noexcept {
+    return streams_experts_;
+  }
+  /// Whether GLM53_EXPERT_TRACE asks the store for a routing trace.
+  [[nodiscard]] bool traces_experts() const noexcept { return traces_experts_; }
   /// Whether a second drive serves the experts' tails (.expert-tails).
   [[nodiscard]] bool expert_tails() const noexcept { return expert_tails_; }
   /// Sizes the streamed expert cache to the host's available memory less
@@ -238,11 +264,7 @@ public:
   /// the mapped GGUF).
   void Embed(std::int32_t id, float* out) const;
 
-  /// Loads a DFly2 drafter GGUF for this model and uploads its weights.
-  bool LoadDrafter(const std::filesystem::path& path, std::string* error);
   [[nodiscard]] const DflyWeights* dfly() const noexcept { return dfly_.get(); }
-  /// Loads a DFlash2 drafter GGUF for this model and uploads its weights.
-  bool LoadDflash(const std::filesystem::path& path, std::string* error);
   [[nodiscard]] const DflashWeights* dflash() const noexcept {
     return dflash_.get();
   }
@@ -264,6 +286,8 @@ private:
   std::unique_ptr<expert_stream::Store> expert_store_;
   bool expert_tails_ = false;
   bool stream_mtp_experts_ = false;
+  bool streams_experts_ = false;
+  bool traces_experts_ = false;
   std::unique_ptr<DflyWeights> dfly_;
   std::unique_ptr<DflashWeights> dflash_;
 };

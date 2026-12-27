@@ -9,9 +9,11 @@
 #include <cstring>
 #include <fstream>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
+#include <gufo/ext/experimental/heap_placement.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/host_budget.hpp>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -54,7 +56,9 @@ std::vector<T> NumberArray(const core::GgufReader& r, std::string_view key,
   return out;
 }
 
-bool ParseConfig(const core::GgufReader& r, Config* c, std::string* error) {
+}  // namespace
+
+bool ReadConfig(const core::GgufReader& r, Config* c, std::string* error) {
   if (r.GetMetadataString("general.architecture").value_or("") != kArch) {
     if (error)
       *error = "glm53: GGUF architecture is not glm5-next";
@@ -125,6 +129,8 @@ bool ParseConfig(const core::GgufReader& r, Config* c, std::string* error) {
           : c->swiglu_clamp_exp;
   return true;
 }
+
+namespace {
 
 struct Pending {
   const core::GgufTensorInfo* info = nullptr;
@@ -321,6 +327,13 @@ bool TensorFile(const core::GgufReader& r, const core::GgufTensorInfo& t,
   return false;
 }
 
+std::uint64_t HeapBytes(const std::vector<Pending>& list) {
+  std::uint64_t bytes = 0;
+  for (const auto& u : list)
+    bytes += gufo::hip::DeviceHeapBytes(u.info->size_bytes);
+  return bytes;
+}
+
 // Allocates and uploads every queued tensor (one allocator for all of them).
 bool UploadQueued(Queue& q, const core::GgufReader& r,
                   std::vector<void*>* owned, std::uint64_t* total,
@@ -349,6 +362,22 @@ bool UploadQueued(Queue& q, const core::GgufReader& r,
   return uploader->Finish(error);
 }
 
+struct StagedDrafter {
+  std::unique_ptr<core::GgufReader> reader;
+  Queue queue;
+  std::uint64_t* bytes;
+};
+
+std::optional<StagedDrafter> StageDfly(const std::filesystem::path& path,
+                                       const Config& c,
+                                       std::unique_ptr<DflyWeights>* out,
+                                       std::string* error);
+
+std::optional<StagedDrafter> StageDflash(const std::filesystem::path& path,
+                                         const Config& c,
+                                         std::unique_ptr<DflashWeights>* out,
+                                         std::string* error);
+
 }  // namespace
 
 Model::~Model() {
@@ -364,7 +393,7 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
   if (m->reader_ == nullptr)
     return nullptr;
   const core::GgufReader& r = *m->reader_;
-  if (!ParseConfig(r, &m->config_, error))
+  if (!ReadConfig(r, &m->config_, error))
     return nullptr;
   m->tokenizer_ = Tokenizer::Load(r, error);
   if (m->tokenizer_ == nullptr)
@@ -391,14 +420,25 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
       !QueueLayer(q, c, c.n_layer, &m->mtp_)) {
     return nullptr;
   }
+  std::optional<StagedDrafter> drafter;
+  if (!options.dfly_path.empty() || !options.dflash_path.empty()) {
+    auto staged = !options.dfly_path.empty()
+                      ? StageDfly(options.dfly_path, c, &m->dfly_, error)
+                      : StageDflash(options.dflash_path, c, &m->dflash_, error);
+    if (!staged)
+      return nullptr;
+    drafter.emplace(std::move(*staged));
+  }
 
+  expert_stream::Layout layout;
+  expert_stream::Policy policy;
+  const std::string tails = gguf_path.string() + ".expert-tails";
   if (options.stream_experts) {
     // Stream the trunk's routed experts (blk.3 to blk.44). blk.45's routed
     // experts stream only with a 43-layer .expert-tails file: drafting runs
     // them at every step, serially, so their misses stall each draft (E51:
     // resident, greedy +1.9% for a 3.5 GiB smaller cache).
     const std::uint32_t trunk_moe_layers = c.n_layer - c.leading_dense;
-    const std::string tails = gguf_path.string() + ".expert-tails";
     const std::uint32_t tails_layers = PeekTailsLayers(tails);
     const bool has_mtp_tensors =
         c.nextn_layers > 0 && r.FindTensor("blk." + std::to_string(c.n_layer) +
@@ -409,7 +449,6 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
         trunk_moe_layers + (include_mtp_layer ? 1 : 0);
     m->stream_mtp_experts_ = include_mtp_layer && options.load_mtp;
 
-    expert_stream::Layout layout;
     layout.experts = c.n_expert;
     layout.top_k = c.n_expert_used;
     layout.pieces = 3;
@@ -481,7 +520,6 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
                                                  u.dst) != streamed.end();
                               }),
                list.end());
-    expert_stream::Policy policy;
     policy.cache_limit_bytes = options.expert_cache_bytes;
     policy.ranking = SeedRanking(c, gguf_path.string() + ".expert-histogram",
                                  moe_layers, &policy.ranking_source);
@@ -496,6 +534,18 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
     // hits instead of 92.5%, 11.58 -> 12.14 tok/s (E22). Decode and verify
     // batches never reach the cap.
     policy.use_cap = 256;
+    m->traces_experts_ = !policy.trace_path.empty();
+  }
+  m->streams_experts_ = options.stream_experts;
+  if (options.on_planned) {
+    options.on_planned(
+        *m, {.weight_bytes = HeapBytes(q.list()) +
+                             (drafter ? HeapBytes(drafter->queue.list()) : 0),
+             .stage_bytes = options.stream_experts
+                                ? expert_stream::StageBytes(layout, policy)
+                                : 0});
+  }
+  if (options.stream_experts) {
     m->expert_store_ = expert_stream::Store::Create(layout, policy);
     if (m->expert_store_ == nullptr) {
       if (error)
@@ -509,45 +559,35 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
       m->expert_tails_ = m->expert_store_->AttachTails(tails.c_str());
   }
 
-  std::uint64_t total = 0;
-  for (const auto& u : q.list())
-    total += u.info->size_bytes;
-  gufo::hip::WeightAllocator alloc(total);
-  auto uploader = gufo::hip::WeightUpload::Create(r.GetMappedRegions(), error);
-  if (uploader == nullptr)
-    return nullptr;
   m->owned_.reserve(q.list().size());
-  for (auto& u : q.list()) {
-    void* dev = nullptr;
-    if (const hipError_t e = alloc.Allocate(&dev, u.info->size_bytes);
-        e != hipSuccess) {
-      if (error) {
-        *error = "glm53: allocation failed for " + std::string(u.info->name) +
-                 ": " + hipGetErrorString(e);
-      }
-      return nullptr;
-    }
-    m->owned_.push_back(dev);
-    u.dst->ptr = dev;
-    if (!uploader->CopyMapped(u.info->data, u.info->size_bytes, dev, error)) {
-      return nullptr;
-    }
-  }
-  if (!uploader->Finish(error))
+  if (!UploadQueued(q, r, &m->owned_, &m->weight_bytes_, error))
     return nullptr;
-  m->weight_bytes_ = total;
+  if (drafter) {
+    std::uint64_t total = 0;
+    if (!UploadQueued(drafter->queue, *drafter->reader, &m->owned_, &total,
+                      error)) {
+      return nullptr;
+    }
+    *drafter->bytes = total;
+    m->weight_bytes_ += total;
+  }
   return m;
 }
 
-bool Model::LoadDrafter(const std::filesystem::path& path, std::string* error) {
+namespace {
+
+std::optional<StagedDrafter> StageDfly(const std::filesystem::path& path,
+                                       const Config& c,
+                                       std::unique_ptr<DflyWeights>* out,
+                                       std::string* error) {
   const auto fail = [&](const std::string& what) {
     if (error)
       *error = "glm53 dfly2: " + what;
-    return false;
+    return std::nullopt;
   };
   auto reader = core::GgufReader::OpenFile(path, error);
   if (reader == nullptr)
-    return false;
+    return std::nullopt;
   const core::GgufReader& r = *reader;
   if (r.GetMetadataString("general.architecture").value_or("") != "dfly2" ||
       r.GetMetadataString("dfly2.target_architecture").value_or("") != kArch) {
@@ -562,7 +602,6 @@ bool Model::LoadDrafter(const std::filesystem::path& path, std::string* error) {
   const auto flag = [&](std::string_view k) {
     return r.GetMetadataBool("dfly2." + std::string(k)).value_or(false);
   };
-  const Config& c = config_;
   const std::uint32_t n_layers = u32("block_count", 0);
   auto d = std::make_unique<DflyWeights>();
   d->block_size = u32("block_size", 0);
@@ -646,7 +685,7 @@ bool Model::LoadDrafter(const std::filesystem::path& path, std::string* error) {
                     q.Add(p + "ffn_up_shexp.weight", &L.ffn_up_shexp) &&
                     q.Add(p + "ffn_down_shexp.weight", &L.ffn_down_shexp);
     if (!ok)
-      return false;
+      return std::nullopt;
     if (L.ffn_gate_shexp.dims.size() != 2 ||
         L.ffn_gate_shexp.dims[1] != c.d_ff_shexp ||
         L.ffn_gate_exps.bytes % L.n_expert != 0) {
@@ -676,7 +715,7 @@ bool Model::LoadDrafter(const std::filesystem::path& path, std::string* error) {
                   q.Add(h + "block_rel_bias.weight", &d->ac_rel_bias) &&
                   q.Add(h + "block_sink.weight", &d->ac_sink);
   if (!ok)
-    return false;
+    return std::nullopt;
   constexpr int kF32 = 0;
   if (d->ac_gate_bias.type != kF32 || d->ac_rel_bias.type != kF32 ||
       d->ac_sink.type != kF32 || d->ac_gate_bias.dims.size() != 2 ||
@@ -687,24 +726,23 @@ bool Model::LoadDrafter(const std::filesystem::path& path, std::string* error) {
   }
   d->ac_slots = static_cast<std::uint32_t>(d->ac_gate_bias.dims[0]);
 
-  std::uint64_t total = 0;
-  if (!UploadQueued(q, r, &owned_, &total, error))
-    return false;
-  d->bytes = total;
-  weight_bytes_ += total;
-  dfly_ = std::move(d);
-  return true;
+  StagedDrafter staged{std::move(reader), std::move(q), &d->bytes};
+  *out = std::move(d);
+  return staged;
 }
 
-bool Model::LoadDflash(const std::filesystem::path& path, std::string* error) {
+std::optional<StagedDrafter> StageDflash(const std::filesystem::path& path,
+                                         const Config& c,
+                                         std::unique_ptr<DflashWeights>* out,
+                                         std::string* error) {
   const auto fail = [&](const std::string& what) {
     if (error)
       *error = "glm53 dflash2: " + what;
-    return false;
+    return std::nullopt;
   };
   auto reader = core::GgufReader::OpenFile(path, error);
   if (reader == nullptr)
-    return false;
+    return std::nullopt;
   const core::GgufReader& r = *reader;
   if (r.GetMetadataString("general.architecture").value_or("") != "dflash" ||
       r.FindTensor("selector_hidden.weight") == nullptr) {
@@ -713,7 +751,6 @@ bool Model::LoadDflash(const std::filesystem::path& path, std::string* error) {
   const auto u32 = [&](std::string_view k) {
     return r.GetMetadataUint32("dflash." + std::string(k)).value_or(0);
   };
-  const Config& c = config_;
   auto d = std::make_unique<DflashWeights>();
   const std::uint32_t n_layers = u32("block_count");
   const std::uint32_t dm = u32("embedding_length");
@@ -775,7 +812,7 @@ bool Model::LoadDflash(const std::filesystem::path& path, std::string* error) {
           q.Add(p + "ffn_down.weight", &L.wd) &&
           q.Add(p + "attn_conv_proj.weight", &L.aconv) &&
           q.Add(p + "ffn_conv_proj.weight", &L.fconv))) {
-      return false;
+      return std::nullopt;
     }
   }
   if (!(q.Add("fc.weight", &d->fc) &&
@@ -784,7 +821,7 @@ bool Model::LoadDflash(const std::filesystem::path& path, std::string* error) {
         q.Add("selector_hidden.weight", &d->sel_hidden) &&
         q.Add("selector_predecessor.weight", &d->sel_pred) &&
         q.Add("selector_successor.weight", &d->sel_succ))) {
-    return false;
+    return std::nullopt;
   }
   constexpr int kF32 = 0, kQ8_0 = 8, kQ4_K = 12, kQ6_K = 14;
   const auto codebook = [&](const DeviceTensor& t) {
@@ -799,14 +836,12 @@ bool Model::LoadDflash(const std::filesystem::path& path, std::string* error) {
       d->layers[0].aconv_base.type != kF32) {
     return fail("unexpected tensor shapes");
   }
-  std::uint64_t total = 0;
-  if (!UploadQueued(q, r, &owned_, &total, error))
-    return false;
-  d->bytes = total;
-  weight_bytes_ += total;
-  dflash_ = std::move(d);
-  return true;
+  StagedDrafter staged{std::move(reader), std::move(q), &d->bytes};
+  *out = std::move(d);
+  return staged;
 }
+
+}  // namespace
 
 bool Model::FitExpertCache(std::uint64_t headroom_bytes) {
   if (expert_store_ == nullptr)

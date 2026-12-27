@@ -1,0 +1,24 @@
+{
+  "root": "@GLM53FLASH_SOURCE_ROOT@",
+  "counted_by": "DecoderScratch::Alloc, Decoder::Alloc and AllocPinned (runtime/glm53_decode.cpp)",
+  "allowed": {
+    "kernels/rocm/glm53_gemv.hip.cpp": {
+      "split_scratch": [2, "kernel scratch, made by the first MTP verify after ready; within the 0.11 GiB measured from ready to peak"]
+    },
+    "kernels/rocm/mmq/glm53_ggml_stubs.hip.cpp": {
+      "glm53_pool_set_stream": [1, "the kernels' temporaries, from the pool during a pass"]
+    },
+    "kernels/rocm/mmq/glm53_mmq.hip.cpp": {
+      "glm53_hip_persistent_scratch_reserve_locked": [1, "persistent scratch on the null stream only, which no decoder uses"],
+      "glm53_mmq_check_sign_helpers": [1, "eight bytes, freed before the function returns"]
+    },
+    "runtime/glm53_decode.cpp": {
+      "Alloc": [2, "the walk itself: DecoderScratch::Alloc and Decoder::Alloc add up instead when given a sink"],
+      "AllocPinned": [1, "the walk itself: it adds up instead when given a sink"]
+    },
+    "vision/encoder.hip": {
+      "CheckBlas": [1, "the vision tower, counted by Encoder::WeightBytes when it loads with the model, else made for an image and freed after it"],
+      "Encode": [1, "an image's embedding, made by its request"]
+    }
+  }
+}
